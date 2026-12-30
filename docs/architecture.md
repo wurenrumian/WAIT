@@ -6,23 +6,23 @@
 
 - `w8 acp`：作为 ACP server 在 stdio 上跑 JSON-RPC 2.0（NDJSON：一行一条 UTF-8）。被 Orca 以 omp 身份拉起。
 - 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`--version`（伪装成 omp 19.x）。
-- 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。
-- 退出/取消：session/cancel 中断在途 HTTP 流；子进程（shell、MCP）经 Job Object 随父进程退出。
+- 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。协议层采用**全双工异步消息环**（独立 reader loop + pending request map + cancellation），避免 `session/request_permission` 等待审批期间阻塞 `session/cancel` 导致死锁。
+- 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。
 
 ## 分层
 
 | 层 | 语言 | 职责 |
 |---|---|---|
-| 协议 / 编排 | C# (.NET 10, NativeAOT) | ACP JSON-RPC 帧层与状态机；配置加载（JSONC、分层合并、`$schema` 校验）；模型客户端（HttpClient + SSE 流式）；上下文策略（截断、shake、prune、compaction、token 预算）；MCP 客户端（子进程 stdio JSON-RPC，lazy）；权限规则引擎；会话 JSONL + reduction 条目；Orca / Magpie 投影（models.yml、方言文本）；code-mode（Jint） |
-| 系统原语 | C++（C ABI 库，约 10–15 个导出） | 进程创建与进程树杀掉（Windows Job Object；Unix `setsid`/`killpg`）；文件锁与原子替换；大文件流式读 / 编码探测；grep/glob 遍历 + PCRE2 JIT；图片解码/缩放/编码（Windows WIC；macOS ImageIO；Linux libjpeg-turbo/可选 stb）；可选 QuickJS-ng 引擎 |
+| 协议 / 编排 / v0 系统原语 | C# (.NET 10, NativeAOT) | ACP 全双工 JSON-RPC 帧层与状态机；配置加载（JSONC、分层合并、`$schema` 校验）；模型客户端（HttpClient + SSE 流式：OpenAI Completions / OpenAI Responses / Anthropic / Google）；上下文策略（截断、cache-aware prune/shake、compaction、token 预算）；MCP 客户端（stdio + Streamable HTTP，lazy）；权限规则引擎；会话 JSONL + reduction 条目；Orca 方言层与 Magpie 只读兼容导入；v0 系统原语（Win32 `LibraryImport`：Job Object、原子替换、WIC 图片缩放、`SearchValues`/正则 grep）；code-mode（Jint） |
+| 可选原生热点（按需下沉） | C++（C ABI 库，按基准触发） | 当四场景内存或延迟压测证明 C# 实现不达标时，再通过既定接口下沉 grep/PCRE2 JIT 或跨平台图片编解码（macOS ImageIO / Linux libjpeg-turbo）；Windows 侧强制使用 MSVC / `clang-cl`，**禁止混用 MSYS2 MinGW 工具链与 NativeAOT MSVC CRT** |
 
-边界规则：C++ 只暴露 C ABI（UTF-8 `char*` + 长度 + 回调表），不跨层传协议对象；输出走回调/句柄流式回传；C++ 线程回调 C# 经 pinned delegate/GCHandle；每平台编一份核心库，按 RID 打包。NativeAOT 不支持 C++/CLI，只走纯 C ABI + `LibraryImport`。
+边界规则：若引入 C++ 核心库，只暴露纯 C ABI（UTF-8 `char*` + 长度 + 回调表），不跨层传协议对象；输出走回调/句柄流式回传；C++ 线程回调 C# 经 pinned delegate/GCHandle；每平台按 RID 打包。NativeAOT 不支持 C++/CLI，只走纯 C ABI + `LibraryImport`。
 
-## C++ 核心 vs 纯 C# 的取舍
+## C# 直调 Win32 vs 独立 C++ 核心的取舍
 
-- C# 全托管也能做（`Process.Kill(entireProcessTree)`、`FileSystemEnumerable` + GeneratedRegex、ImageSharp），但热点（grep、图片解码、进程树）系统调用密集，放 C++ 更稳更可控，也方便以后接 ConPTY。
-- 接口留替换点：`IProcessRunner`、`ISearchEngine`、`IImageCodec`；哪块成瓶颈就换实现。
-- 不做的部分（含 JSON/YAML/HTTP/编排）一律在 C#；C++ 核心保持无状态、只做系统原语和高频计算。
+- v0（M0–M2）**先用纯 C# 10 NativeAOT + 直接 Win32 `LibraryImport`** 实现 Job Object 进程树管理、原子文件替换、WIC 图片解码缩放（避开 ImageSharp 的 Split License）以及 `SearchValues` / `[GeneratedRegex]` grep，省去早期 MSBuild + CMake + PCRE2 跨工具链磨合成本。
+- 关键热点统一抽象在 `IProcessRunner`、`ISearchEngine`、`IImageCodec` 接口后；跑完四场景内存/性能基准后，**仅把实测不达标的热点下沉到 C++**（或未来接 ConPTY 时启用）。
+- 协议、JSON/YAML、HTTP、策略、编排一律留在 C#。
 
 ## 内存纪律
 
@@ -35,7 +35,7 @@
 
 ## Shell 策略
 
-- `shell: "auto"` 默认：Windows 上探测到 Git Bash（`C:\Program Files\Git\bin\bash.exe` 等；`bash --version` 含 msys；注意 `C:\Windows\System32\bash.exe` 是 WSL 启动器，不算）就用它，需设 `MSYS_NO_PATHCONV=1`；没有则 `cmd /c`。Linux/macOS 用 `/bin/sh -c`。
+- `shell: "auto"` 默认：Windows 上探测到 Git Bash（`C:\Program Files\Git\bin\bash.exe` 等；`bash --version` 含 `msys` 或 `cygwin`；注意 `C:\Windows\System32\bash.exe` 是 WSL 启动器，不算）就用它，需设 `MSYS_NO_PATHCONV=1`；没有则 `cmd /c`。Linux/macOS 用 `/bin/sh -c`。
 - 显式配置可指定 `cmd` / `powershell` / `pwsh` / `git-bash` / 绝对路径；`pwsh` 仅在显式配置时使用。
 - 工具名 `shell`（不叫 bash）；system prompt 里声明当前 shell 种类，模型按对应语法写命令。
 - 无 PTY：管道执行一次性命令；PTY 留作以后需要交互式工具时再评估（C++ 核心接 ConPTY）。
@@ -43,15 +43,27 @@
 ## code-mode
 
 - 动机：工具（尤其 MCP）多时逐个暴露 JSON schema 吃上下文；改为 `mcp_search`（按需查工具签名）+ `code_execute`（沙箱里跑 JS，调用注入绑定 `mcp.<server>.<tool>(args)`，支持 await）。
-- 引擎：C# 侧 Jint（纯托管；限额 API：TimeoutInterval / MaxStatements / MemoryLimit / 递归；无原生依赖；核心包已验证 NativeAOT）。接口 `ICodeEngine` 留替换（将来可换子进程 V8/QuickJS）。
-- 绑定：启动注入每个 MCP 工具的包装函数；console.log 截断；输出走同一套溢出/截断管线；每次 MCP 调用发子 `tool_call` 事件。
+- 引擎：C# 侧 Jint（纯托管解释器，无 `Reflection.Emit`；限额 API：TimeoutInterval / MaxStatements / MemoryLimit / 递归）。接口 `ICodeEngine` 留替换（将来可换子进程 V8/QuickJS）。
+- NativeAOT 绑定约束：**禁止把动态 CLR 对象直接通过反射 interop 暴露给 JS**（NativeAOT trimming 易失效）；改用 Jint 原生 `ObjectInstance` / `ClrFunction`（纯 `JsValue`）手工构造 `mcp.<server>.<tool>` 树；并将 `CancellationToken` 透传进每个异步 MCP 调用，防止远端 I/O 挂起绕过语句超时。
+- 绑定行为：console.log 截断；输出走同一套溢出/截断管线；每次 MCP 调用发子 `tool_call` 事件。
 - 配置：`codeMode: { enabled, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }`。
 
 ## 模型与 HTTP
 
 - `HttpClient` / `SocketsHttpHandler`（TLS 用系统 Schannel），SSE 逐段解析，流式映射到 ACP `session/update`。
-- Provider：OpenAI-compatible（默认接 Magpie gateway 的 `/v1`）+ Anthropic 原生；密钥走环境变量。
-- 模型列表与 Orca：Orca 读 omp 的 `~/.omp/agent/models.yml` / `config.yml` 作为模型配置；运行时从自己的配置投影出这份文件（见 [Orca 兼容](./orca-compat.md)）。
+- 多协议适配器（按模型的 `api` 字段路由，覆盖本机 Magpie gateway `http://127.0.0.1:3425/v1` 实测的 4 种接口）：
+  - `openai-completions`（`/v1/chat/completions`）
+  - `openai-responses`（`/v1/responses`，Magpie 下多款主力模型依赖）
+  - `anthropic-messages`（`/v1/messages`）
+  - `google-generative-ai`（按需支持）
+- 透传 provider 级兼容选项：无鉴权模式（`auth: "none"`）、`promptCacheSessionHeader`（如 Magpie 的 `x-session-affinity`，保证网关路由与 prompt cache 亲和）、`thinking.effort` 映射；需要密钥时走环境变量。
+- 模型列表与 Orca：Orca 通过 ACP `session/new` 返回的 `models` 字段获取模型列表；运行时**只读导入** `~/.omp/agent/models.yml` 与 `config.yml`（Magpie 维护）作为兼容输入源，不再覆写 `models.yml`（见 [Orca 兼容](./orca-compat.md)）。
+
+## MCP 客户端
+
+- 传输：v0 同时支持 **stdio 子进程** 与 **Streamable HTTP**（覆盖 Magpie 本地 hub `http://127.0.0.1:3425/mcp/magpie/hub/omp`）。
+- 能力声明：`initialize` 返回 `agentCapabilities.mcpCapabilities: { http: true }`，避免 Orca 过滤掉 HTTP MCP。
+- 生命周期：stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。
 
 ## 启动 / 宿主接口（Orca 侧）
 
@@ -68,6 +80,6 @@
 
 ## 依赖清单（候选）
 
-- C#：.NET 10 SDK、System.Text.Json（源生成）、Jint、ImageSharp（备选：WIC P/Invoke）
-- C++：Win32（Job Object、重叠 IO、WIC、锁）；PCRE2；wildmatch（或自写 glob）；nlohmann/json 或 Glaze；libcurl（仅当 C++ 需要 HTTP 时，否则不用）；PCRE2/RE2 二选一；utf8proc/uni-algo（可选）
-- 不引入：vcpkg 全家桶、SQLite、tree-sitter（v0）、任何 JS 运行时（除 Jint）
+- C#（v0 必需）：.NET 10 SDK、System.Text.Json（源生成）、Win32 `LibraryImport`（Job Object / 原子替换 / WIC COM）、轻量 YAML 读取器（用于只读解析 Magpie `models.yml`/`config.yml`，无反射/AOT 兼容）、Jint（M3 `codeMode`）
+- C++（按需下沉，v0 不强制）：MSVC / `clang-cl` 工具链 + PCRE2（仅当 C# grep 实测不达标时）；v1 跨平台按需引入 ImageIO / libjpeg-turbo
+- 不引入：ImageSharp（Split License）、MSYS2/MinGW 混链、vcpkg 全家桶、SQLite、tree-sitter（v0）、任何 V8/Node/Bun 运行时

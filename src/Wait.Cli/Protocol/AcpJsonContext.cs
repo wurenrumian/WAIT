@@ -1,0 +1,41 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Wait.Cli.Protocol;
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    WriteIndented = false)]
+[JsonSerializable(typeof(JsonRpcRequestEnvelope))]
+[JsonSerializable(typeof(JsonRpcNotificationEnvelope))]
+[JsonSerializable(typeof(JsonRpcResponseEnvelope))]
+[JsonSerializable(typeof(JsonRpcErrorObject))]
+[JsonSerializable(typeof(InitializeParams))]
+[JsonSerializable(typeof(InitializeResponse))]
+[JsonSerializable(typeof(SessionNewParams))]
+[JsonSerializable(typeof(SessionNewResponse))]
+[JsonSerializable(typeof(SessionPromptParams))]
+[JsonSerializable(typeof(SessionPromptResponse))]
+[JsonSerializable(typeof(SessionCancelParams))]
+[JsonSerializable(typeof(SessionSetModelParams))]
+[JsonSerializable(typeof(SessionSetModelResponse))]
+[JsonSerializable(typeof(SessionUpdateNotification))]
+[JsonSerializable(typeof(AcpSessionUpdate))]
+[JsonSerializable(typeof(RequestPermissionParams))]
+[JsonSerializable(typeof(RequestPermissionResponse))]
+[JsonSerializable(typeof(SessionBusyErrorData))]
+[JsonSerializable(typeof(DetailsErrorData))]
+[JsonSerializable(typeof(ShellRawOutput))]
+[JsonSerializable(typeof(TraceRecord))]
+[JsonSerializable(typeof(OmpMcpFile))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(JsonElement))]
+public sealed partial class AcpJsonContext : JsonSerializerContext
+{
+    public static JsonElement ToElement<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    {
+        return JsonSerializer.SerializeToElement(value, typeInfo);
+    }
+}

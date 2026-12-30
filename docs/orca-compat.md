@@ -34,25 +34,31 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 ### 启动
 
-- 命令：`omp acp [--plugin-dir <dir>]... [--model <m>]`；带技能时 `--plugin-dir` 指向技能目录（`pluginDirs`）；Orca 自己插件也走 `--plugin-dir`。
+- 命令：`omp acp [--plugin-dir <dir>]... [--model <m>]`；核对 `lGm`/`iGm` 确认 `--plugin-dir` 主要来自 Orca 的 `skillRoots`（技能目录），而非重度依赖 Orca 自身 TS 扩展。
 - env：`PI_NO_PTY=1`；`PI_CODING_AGENT_DIR`（omp agent 目录，默认 `~/.omp/agent`；支持 `PI_PROFILE`/`OMP_PROFILE` 映射到 `~/.omp/profiles/<p>/agent`）。
 - 指令：`--append-system-prompt=<临时文件>`（读文件、并入系统提示）。
-- 版本：`--version` 解析；`minimumVersions: ["17.0.5"]`；特性门控 18.1.9（模型选择器解析）、19.3.0（等所有 provider）等 —— **报 19.x** 走新版分支。
-- 模型发现：`kind: "session"`，`listingNamesConfiguredModel: true`，`argsInSessionFolder: (dir, args) => [...args, "--session-dir", dir]`（可能带该参数列会话/模型）。
-- 模型配置文件（Orca 直接读）：`PI_CODING_AGENT_DIR`（或 profile 目录）下的 `models.yml` / `models.yaml` / `config.yml` / `config.yaml`。
+- 版本：`--version` 解析；`minimumVersions: ["17.0.5"]`；特性门控 18.1.9（模型选择器解析）、18.12.6（`ownMcpServers` 读取）、19.3.0（等所有 provider）等 —— **报 19.x** 走新版分支。
+- 模型发现：`kind: "session"`，`listingNamesConfiguredModel: true`，`argsInSessionFolder: (dir, args) => [...args, "--session-dir", dir]`。**Orca 从 ACP `session/new` 响应的 `models`（`{ availableModels, currentModelId }`）与 `configOptions` 获取模型列表**。
+- `modelConfigFiles`（`models.yml` / `models.yaml` / `config.yml` / `config.yaml`）：在 `omp` 上主要用于计算 discovery 缓存指纹（文件变动触发重新列模型），并非由 Orca 直接解析 YAML 渲染模型列表。
 - 会话历史：Orca 的 `transcriptImport` / `sessionHistory` 读 omp 的会话存储（`~/.omp/agent/sessions/<编码cwd>/*.jsonl`）；v0 不写该格式 → 仅丢 Orca 的搜索/历史导入，不影响聊天。
-- 技能根 / instructions / 自有 MCP 配置：Orca 有 `skillRoots`、`instructions`、`ownMcpServers` 读取逻辑（`~/.omp/agent/mcp.json`、`.mcp.json`、`.omp/mcp.json` 等）。
+- 自有 MCP 去重（`$Fi` / `dtP`）：版本 ≥ `18.12.6` 时，Orca 会读取 `~/.omp/agent/mcp.json` / `.omp/mcp.json` 作为 `ownMcpServers` 并在传给 `session/new` 的 `mcpServers` 里按名称去重；同时 `dtP` 会按 `agentCapabilities.mcpCapabilities.http` 过滤 HTTP MCP。因此 `w8` 需声明 `mcpCapabilities: { http: true }` 并只读兼容 `~/.omp/agent/mcp.json`。
+- 权限模式：`omp` 适配器在 Orca 源码里**未定义 `permissionModeConfig`**（与 `antigravity`/`kimi` 不同），UI 切换权限模式的具体生效方式待 M0 实测记录。
 
-### 方言（QBm）必做约定
+### 方言（QBm）精确契约（已从源码核对正则与字段）
 
-- **忙碌**：JSON-RPC error `-32003`，data 满足 `{ reason: "session_busy" }`。
-- **模型切换**：Orca 发文本命令 `/model <id>`；拒绝判定：回复以 `Unknown ACP model: ` 开头；无模型：`No model selected.`；解析从版本 18.1.9 起支持选择器。
-- **上下文报告 `/context`**：首行 `Context window: <N> tokens (<P>% used)`，其后每类一行 `  <name> [progressbar] <p>% <N> tokens`；类名如 `Auto-compact buf`、`Free` 会被映射。
-- **压缩回执**：解析 `compaction failed: ...`、skipped、`tokensBefore`/`tokensAfter`。
-- **plan 结束回复**：`planEndsReply: true`（收到 plan 更新视为本轮结束）。
-- **工具卡片**：`normalizeToolUpdate`；`write` → `Write` 名称规范化。
-- **失败分类**：`Provider request failed: ...`（限流/用量识别）；`authenticationRequired`；`sessionLost`；通知 `_omp/retry/end`。
-- **会话转向（sessionSteering）**：live。
+- **协议版本**：`initialize` 响应必须返回 `protocolVersion: 1`（整数 `1`，`Tet = 1`，否则 Orca 直接断连）。
+- **忙碌**：JSON-RPC error `-32003`，data 满足 `{ reason: "session_busy" }`（配合 Orca `B2r` 重试队列）。
+- **模型切换**：
+  - 文本命令 `/model <id>`：成功回复必须精确匹配 `/^Model set to (\S+)\.$/`；未知模型以 `Unknown model: ` 开头；无 API key 含 `No API key`。
+  - ACP RPC 拒绝：错误码 `-32603` 且 `data.details` 以 `Unknown ACP model: ` 或 `No model selected.` 开头。
+- **上下文报告 `/context`（`GBm`）**：
+  - 首行严格匹配 `/^Context window: (\d+) tokens \((\d+)% used\)$/u`（纯数字无逗号）。
+  - 明细行严格匹配 `/^ {2}(\S.*?) +\[[\u2588\u2591]+\] +\d+% +(\d+) tokens$/u`（精确 2 个前导空格、必须用 `[█░]` 进度条，且至少一项未映射类别 token > 0；任一行不匹配整份返回 `null`）；`Auto-compact buf` 与 `Free` 会被映射。
+- **压缩回执（`jwC` / `qwC`）**：成功匹配 `/^Compaction complete\. Tokens: (\d+) -> (\d+) /`（**注意末尾必须有空格**）；失败/跳过匹配 `compaction failed`、`nothing to compact` / `already compacted`。
+- **plan 结束回复**：`planEndsReply: true` —— 在 `replying` 阶段收到非空 `plan` 更新会把状态切到 `wakeup-after-reply`，下一次 `tool_call` 或文本会触发新 UI 气泡边界；发送 `plan` 需避开正文中途无意拆段。
+- **工具卡片**：`normalizeToolUpdate`（`UwC`）对 `$ ` 开头的 shell 输出做去重与 `exitCode` 提取（直接给结构化 `rawOutput: { stdout, stderr, exitCode }` 更稳）；`write` 带 `rawInput.path` → 规范化为 `Write`。
+- **失败分类**：`Provider request failed: ...`（限流/用量识别）；`authenticationRequired`（`-32603` 且 `data.details` 以 `No API key found for ` 开头）；`sessionLost`（`-32603` 且 `data.details` 为 `ACP cancel cleanup timed out` 或 `Unsupported ACP session: <id>`）；通知 `_omp/retry/end`。
+- **会话转向（`sessionSteering: live` / `QYt`）**：仅当 `session/new` 返回 `_meta.steering.supported === true` 时启用，Orca 发扩展方法 `_session/steering`（`{ sessionId, prompt }`），期待 `{ outcome: "injected" | "promptRequired" | "failed" }`；v0 未实现时不要声明 `_meta.steering`。
 - **技能描述**：工具/命令名以 `skill:` 开头时取描述。
 
 ### chat UI 消费的 session/update
@@ -63,14 +69,14 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 `initialize`（clientCapabilities 含 `elicitation.form`）、`session/new`（cwd、mcpServers）、`session/prompt`、`session/cancel`、`session/load`（恢复）；反向请求 `session/request_permission`（allow_once/allow_always/reject_once/reject_always）。
 
-- 帧格式：NDJSON，每行一个 JSON-RPC 2.0 消息（源码有 "NDJSON line exceeds max" 上限）。
+- 帧格式：NDJSON，每行一个 JSON-RPC 2.0 消息（默认上限 16 MiB，`gDr = 16*1024*1024`）。
 - 工具调用字段：`toolCallId`、`title`、`kind`（read/edit/execute/search/think/fetch/other）、`status`、`content`、`locations`（文件 chip）。
 
-## 与 Orca 共享状态的约定
+## 与 Orca / Magpie 共享状态的约定
 
-- **模型配置投影**：运行时从自己的 `config.jsonc` 生成 `~/.omp/agent/models.yml`（若 `PI_CODING_AGENT_DIR` 指向别处则写那里）。Orca 从该文件读模型列表/efforts。
-- **Magpie 模型切换**：Magpie 写 `~/.omp/agent/config.yml` 的 `modelRoles`（`magpie ls` 认可）。运行时启动时读 `modelRoles.default` 作为兼容输入；与自己的 `model` 冲突时，以「后写者为准」或配置里显式 precedence（实现时定，记入 TASKS）。
-- **项目内配置**：`~/.config/wait/config.jsonc` 为真源；omp 目录下只放投影/兼容输入。
+- **只读兼容，不覆写 `~/.omp/agent/`**：本机 `~/.omp/agent/models.yml` 与 `mcp.json` 由 Magpie 维护，`config.yml` 的 `modelRoles.default` 也由 Magpie 写入。`w8` 启动时将其作为**只读兼容输入**（`config.jsonc` 优先级更高），绝不反写 `models.yml`，避免与 Magpie 互相覆盖。
+- **模型列表出口**：统一通过 ACP `session/new` 的 `models` 字段返回给 Orca（不再靠写 `models.yml` 投影）。
+- **项目内配置**：`~/.config/wait/config.jsonc` 为唯一真源；如需与本机 omp 环境彻底隔离，可通过 `agentDefaultEnv.omp` 单独指定 `PI_CODING_AGENT_DIR`。
 
 ## 设置示例（Orca 侧）
 
@@ -78,9 +84,9 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - `agentDefaultEnv.omp`（按需）：`PI_CODING_AGENT_DIR`
 - `agentDefaultArgs.omp`（按需）：`["--no-update-check"]` 等（w8 接受并忽略未知参数）
 
-## 待验证（spike）
+## 待验证（M0 spike）
 
-1. Orca 启动 omp 时的真实 argv / env / stdin 消息（打日志，确认 `--append-system-prompt`、`--session-dir`、`--plugin-dir`、`PI_CODING_AGENT_DIR` 是否都出现）。
-2. 模型列表到底走 ACP session 还是读 `models.yml`（两样都实现前，先看请求日志）。
-3. Orca 对 `--plugin-dir`（Orca 自身扩展）的依赖：忽略后哪些 UI 特性缺失（预计：composer draft、ask/plan review 元数据、subagent 统计）。
-4. `/context`、`/model` 解析正则的精确格式（从 orcad-server 的 `JwC`/`qwC`/`GBm`/`$Ri` 等函数再核对）。
+1. Orca 启动 omp 时的真实 argv / env / stdin 消息（打日志，确认 `--append-system-prompt`、`--session-dir`、`--plugin-dir`、`--model`、`PI_CODING_AGENT_DIR` 与 `session/new.mcpServers` 实际内容）。
+2. `session/new` 返回 `models: { availableModels, currentModelId }` 与 `configOptions`（含 effort）在 Orca UI 下拉框中的渲染细节。
+3. Orca UI 切换权限模式（ask / accept-edits / auto / full-access）时对 omp 壳的实际影响（是否全在 Orca 侧拦截 `session/request_permission`）。
+4. `session/request_permission` 挂起期间用户点击 Cancel（`session/cancel`）的双工取消行为。

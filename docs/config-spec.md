@@ -2,7 +2,7 @@
 
 - 文件：`~/.config/wait/config.jsonc`（用户级）+ 项目内 `.wait/config.jsonc`（向上查找，多个逐级合并）+ `--config <file>` overlay。
 - 格式：JSONC（允许注释与尾逗号）+ `$schema`（发布我们自己的 schema 供编辑器补全/校验）。
-- 分层优先级（高 → 低）：managed（预留，占位） > 项目（从根到当前目录逐级） > 用户 > 默认值。对象深合并；数组默认替换（`permissions` 规则数组按序拼接，后者优先）。
+- 分层优先级（高 → 低）：managed（预留，占位） > 项目（从当前目录向上，更近层优先） > 用户 > omp/Magpie 只读兼容输入 > 默认值。对象深合并；普通数组默认替换；**`permissions` 规则数组按优先级从高到低前置拼接（高优先级层排在前面），匹配时一律先匹配先生效（first-match-wins）**。
 - 未知顶层键：忽略并 warning；`lsp`、`plugins`、`plugin`、`formatter`、`snapshots`、`watcher`、`share`、`policies` 明确忽略（可直接抄 OpenCode 配置不报错）。
 - 命令：`w8 config dump [--json]` 打印最终合并结果与来源；`w8 config schema` 打印 JSON Schema。
 - 环境变量可覆盖：`WAIT_CONFIG`（overlay 路径）、`WAIT_MODEL`（默认模型）等（v0 最少）。
@@ -25,8 +25,8 @@
 | `tool_output` | object | `{ maxLineChars: 768, inlineMaxBytes: 51200, headBytes: 20480, tailBytes: 20480, tailLines: 500 }` |
 | `images` | object | `{ noAutoResize: false, maxDimension: 1568, maxBytes: 524288, evictionStep: 0.25, blockImages: false }` |
 | `codeMode` | object | `{ enabled: false, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }` |
-| `providers` | object | 模型提供方（见下）；`baseURL` 默认指向 Magpie gateway 的 `/v1` 时走 OpenAI-compatible |
-| `models` | object | 模型表：`id → { provider, name, contextWindow, maxOutput, vision, efforts? }` |
+| `providers` | object | 模型提供方（见下）；支持 `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、无鉴权（`auth: "none"`）与 `promptCacheSessionHeader` |
+| `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
 | `websearch` | object | 占位，v0 可不实现 |
 
 ### agents
@@ -35,15 +35,15 @@
 "agents": {
   "build": {
     "description": "Default coding agent",
-    "mode": "primary",            // primary | subagent
-    "model": "magpie/auto",
+    "mode": "primary",            // primary（v0）；subagent 占位，v0 忽略不报错
+    "model": "magpie/auto/deepseek-v4.1-flash",
     "system": "extra instructions…",
     "permissions": [ { "action": "edit", "resource": "**", "effect": "ask" } ]
   }
 }
 ```
 
-### permissions（有序规则，先匹配先生效）
+### permissions（有序规则，高优先级层置顶，先匹配先生效）
 
 ```jsonc
 "permissions": [
@@ -55,8 +55,10 @@
 ]
 ```
 
+- 合并顺序：最终规则列表为 `[agent.permissions, managed, project(近→远), user, defaults]`，按序扫描，**命中第一条即生效（first-match-wins）**；这样项目级规则不会被用户级 `**` 兜底吞掉。
 - `action`: `read | edit | shell | webfetch | mcp | …`（v0 实现 read/edit/shell/mcp）。
 - `resource`: glob（路径、命令前缀、`<server>/<tool>`）；`effect`: `allow | ask | deny`。ask 走 ACP `session/request_permission`。
+- 虚拟路径例外：当前会话自身的溢出日志 `local://<N>.log` 由 `read` 内置沙箱校验（仅限 `^\d+\.log$`），默认放行且不触发工作区外权限弹窗。
 
 ### mcp（唯一扩展点）
 
@@ -64,28 +66,51 @@
 "mcp": {
   "timeout": 30000,
   "servers": {
-    "github": { "type": "local", "command": ["npx", "-y", "@modelcontextprotocol/server-github"], "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" }, "enabled": true },
+    "github": { "type": "local",  "command": ["npx", "-y", "@modelcontextprotocol/server-github"], "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" }, "enabled": true },
+    "magpie": { "type": "remote", "url": "http://127.0.0.1:3425/mcp/magpie/hub/omp", "enabled": true },
     "docs":   { "type": "remote", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer {env:DOCS_TOKEN}" }, "enabled": false }
   }
 }
 ```
 
-- `command` 可引用 `{env:NAME}` 插值；`enabled:false` 不加载。启动为子进程（stdio）或 HTTP；lazy + 空闲回收；每个 server 独立权限与超时。
+- 传输支持：`local`（stdio 子进程）与 `remote` / `http`（Streamable HTTP，兼容 `~/.omp/agent/mcp.json` 的 `"type": "http"` 写法）。`command` / `headers` 支持 `{env:NAME}` 插值；`enabled: false` 不加载。
+- 多源合并优先级（按 server 名称去重）：`config.jsonc`（`mcp.servers`） > ACP `session/new` 传入的 `mcpServers` > `~/.omp/agent/mcp.json`（及项目 `.omp/mcp.json`）只读兼容输入。这样既保证 `config.jsonc` 覆盖权，又避免 Orca `ownMcpServers` 去重导致 Magpie hub 两头漏载。
 
 ### providers / models
 
 ```jsonc
 "providers": {
-  "magpie": { "type": "openai-compatible", "baseURL": "http://127.0.0.1:<port>/v1", "apiKeyEnv": "MAGPIE_API_KEY" },
-  "anthropic": { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" }
+  "magpie": {
+    "api": "openai-completions",
+    "baseURL": "http://127.0.0.1:3425/v1",
+    "auth": "none",
+    "promptCacheSessionHeader": "x-session-affinity"
+  },
+  "anthropic": { "api": "anthropic-messages", "apiKeyEnv": "ANTHROPIC_API_KEY" }
 },
 "models": {
-  "magpie/auto": { "provider": "magpie", "name": "Auto", "contextWindow": 200000, "maxOutput": 16000, "vision": true }
+  "magpie/auto/deepseek-v4.1-flash": {
+    "provider": "magpie",
+    "api": "openai-completions",
+    "name": "DeepSeek V4.1 Flash",
+    "contextWindow": 1048576,
+    "maxOutput": 393216,
+    "vision": true,
+    "thinking": { "mode": "effort", "efforts": ["low", "high", "max"] }
+  },
+  "magpie/auto/gpt-6.3-astra": {
+    "provider": "magpie",
+    "api": "openai-responses",
+    "name": "GPT-6.3 Astra",
+    "contextWindow": 922000,
+    "maxOutput": 128000,
+    "vision": true,
+    "thinking": { "mode": "effort", "efforts": ["low", "medium", "high"] }
+  }
 }
 ```
 
-- 投影：`w8` 启动时生成 `~/.omp/agent/models.yml`（或 `PI_CODING_AGENT_DIR` 下）供 Orca 模型选择器读取；格式对齐 omp（见 orca-compat.md）。
-- 兼容输入：读 `~/.omp/agent/config.yml` 的 `modelRoles.default`（Magpie 写入）作为模型选择的兼容来源。
+- 兼容输入（只读，不回写）：启动时从 `PI_CODING_AGENT_DIR`（默认 `~/.omp/agent`）**只读导入** `models.yml`（Magpie 维护的路由模型表）和 `config.yml` 的 `modelRoles.default` 作为低优先级兼容输入；`config.jsonc` 显式配置的同名 provider/model/default 优先生效。**`w8` 不再覆写 `~/.omp/agent/models.yml`**，避免与 Magpie 互相覆盖。
 
 ### shell
 

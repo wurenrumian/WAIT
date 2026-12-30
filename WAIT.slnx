@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Wait.Cli/Wait.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Wait.Tests/Wait.Tests.csproj" />
+  </Folder>
+</Solution>

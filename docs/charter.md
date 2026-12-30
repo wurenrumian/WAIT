@@ -10,7 +10,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - 208 个导出里大量是不做的方向：LSP、tree-sitter/AST 编辑、桌面自动化/Chromium/剪贴板/键盘、音频/TTS/WebRTC、PDF/sixel/mermaid/svg 渲染、向量索引、SQLite 家族等。
 - Orca 的 chat UI 只对少数内置 harness 支持好，Orca 1.4.327 的原生 chat（ACP）只认 22 个硬编码 agent id，不能注册自定义 ACP。
 
-于是做一个「借壳」的极简运行时：以 Orca 的 omp 适配器接入 chat UI，行为与上下文策略学 omp，配置语义学 OpenCode，扩展只留 MCP，用 C# + 少量 C++ 替换 TS + Rust，把内存打下一个量级。
+于是做一个「借壳」的极简运行时：以 Orca 的 omp 适配器接入 chat UI，行为与上下文策略学 omp，配置语义学 OpenCode，扩展只留 MCP，用 C# NativeAOT（必要时局部 C++）替换 TS + Rust，把内存打下一个量级。
 
 ## 定位
 
@@ -19,7 +19,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - **配置模型**：OpenCode 形状的 `config.jsonc`（JSONC + `$schema` + permissions + `mcp.servers`），分层合并。
 - **扩展能力**：只有 MCP（stdio / HTTP 服务器）。没有插件系统，没有进程内 JS/TS 扩展 API。
 - **上下文节省**：照搬 omp 的分层策略（截断/落盘、图片缩放与淘汰、每轮修剪、shake、soft compaction）。
-- **语言**：C# NativeAOT 主程序 + 小型 C++ 核心库（进程、文件系统、grep、图片等热点）。
+- **语言**：C# 10 NativeAOT 主程序 + 直接 Win32 `LibraryImport`（Job Object / WIC）；热点留 C ABI 接口，实测过不了门禁再按需下沉 C++ 核心库。
 - **平台**：Windows-first（win-x64），之后按 RID 补 linux-x64 / osx-arm64；不做交叉编译。
 - **集成**：Orca（模型列表、会话、`/model`、`/context` 等）与 Magpie（OpenAI 兼容 gateway；Library 写入 instructions/MCP/skills）。
 

@@ -27,20 +27,28 @@
 
 实现：图片存盘为压缩 blob，发送时逐张解码（1568² RGBA ≈ 10 MB/张峰值，一次一张）。Windows 用 WIC。
 
-## 第 3 层：每轮修剪（零模型调用）
+## 第 3 层：缓存感知的成批修剪（零模型调用）
+
+**缓存门禁（Cache-Aware Gate）**：任何会改写已发送历史前缀的 reduction 都会导致该点之后的 LLM prefix prompt cache 失效。因此第 3 层的全部三项策略**不在缓存热态下每轮改写前缀**，而是统一受同一门禁控制：仅当估算缓存已自然过期（TTL 失效）、刚切换模型/系统提示、接近上下文阈值，或用户显式触发 `/shake` 时成批执行一次；热态轮次只依赖第 1 层进门前截断与第 2 层图片预处理。
 
 | 机制 | 触发 | 行为 |
 |---|---|---|
-| `supersedeReads` | 同一文件被重读（且旧读取过期） | 清掉旧副本，只留最新 |
-| `dropUseless` | 空搜索结果、超时 wait 等 | 替换为 `[Uneventful result elided]`（占位，不删记录） |
-| `pruneToolOutputs` | 工具输出过时且可省 | 保护最近 40k tokens、至少省 20k 才动手、<50 token 不动；占位 `[Output truncated - N tokens]`；仅在 suffix 小或缓存已失效时做（缓存感知） |
+| `supersedeReads` | 同一文件被重读（且旧读取已过期，通过缓存门禁） | 清掉旧副本，只留最新 |
+| `dropUseless` | 空搜索结果、超时 wait 等（通过缓存门禁，或入账前直接精简） | 替换为 `[Uneventful result elided]`（占位，不删记录） |
+| `pruneToolOutputs` | 工具输出过时且可省（通过缓存门禁） | 保护最近 40k tokens、至少省 20k 才动手、<50 token 不动；占位 `[Output truncated - N tokens]` |
 
 ## 第 4 层：shake（零模型调用，渐进）
 
 - 顺序：先删 dead-weight（无用内容）→ 大工具输出 → 大代码/XML 块 → 旧 reasoning（thinking）块，替换为可恢复的 `local://N.log` 溢出引用（必要处带“可用 read 取回”提示）。
-- 保护：最近 20k tokens、ask/技能结果；节省不足时跳过（不制造碎片）。
-- 手动：`/shake [elide|images|thinking]` 更激进；`/shake` 在自动方法列表里排第 4。
+- 保护：最近 20k tokens、ask/技能结果；自动 shake 同样走缓存门禁，节省不足时跳过（不制造碎片）。
+- 手动：`/shake [elide|images|thinking]` 强制执行（忽略缓存门禁）；`/shake` 在自动方法列表里排第 4。
 - 记录：以 reduction 条目追加到当前分支，会话原文不动。
+
+### 跨 Provider 回放不变量（防止上游 400）
+
+回放 reduction 生成发往模型的消息序列时，必须强制满足：
+1. **工具调用成对合法**：绝不删除带对应 `tool_result` 的 `tool_use`（反之亦然）；修剪只替换 `tool_result` 正文为占位文本或 `local://N.log` 引用。
+2. **思考块安全边界**：Anthropic 启用 extended thinking 时的签名 `thinking`/`redacted_thinking` 块与 OpenAI Responses API 的 encrypted reasoning item，仅允许在**已完成的历史 assistant turn** 上整段剥离，绝不在当前工具循环的未完成 turn 中截断或局部修改。
 
 ## 第 5 层：soft compaction（v1，调模型一次）
 
@@ -70,7 +78,7 @@
 
 - 每行一条事件：`{type:"message"|"tool_call"|"tool_result"|"reduction"|"compaction"|"meta", ...}`。
 - `reduction` 条目：`{id, kind:"shake"|"prune"|"supersede"|"drop", targetEventId(s), replacement:{text|ref}, tokensBefore, tokensAfter, createdAt}`；回放时按序重写当前窗口。
-- 溢出日志：`~/.config/wait/sessions/<...>/logs/N.log`（`local://N.log` 对应），只增不改。
+- 溢出日志：`~/.config/wait/sessions/<...>/logs/N.log`（`local://N.log` 对应），只增不改。`read` 工具解析 `local://` 时强制校验文件名匹配 `^\d+\.log$`（拒绝 `..` 与任何路径分隔符），仅限读当前会话目录，且默认免权限弹窗。
 - 与 omp 的会话文件**兼容性**：v0 不追求（Orca 搜索/导入会降级）；v1 可另存一份 omp JSONL 供 Orca 的 `sessionHistory`/`transcriptImport` 使用。
 
 ## Token 估算
