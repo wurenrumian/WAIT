@@ -1,0 +1,513 @@
+using System.Text.Json;
+using Wait.Cli.Config;
+using Wait.Cli.Protocol;
+using Wait.Cli.Tools;
+using Wait.Cli.Tools.Mcp;
+using Wait.Cli.Transport;
+using Xunit;
+
+namespace Wait.Tests.Tools;
+
+public sealed class McpResolveTests
+{
+    [Fact]
+    public void MergePriorityDedupDisabledAndNormalization()
+    {
+        var envVar = "W8_MCP_TEST_" + Guid.NewGuid().ToString("N");
+        Environment.SetEnvironmentVariable(envVar, "secret-token");
+        try
+        {
+            var config = new WaitConfig
+            {
+                Mcp = new McpConfig
+                {
+                    Timeout = 1234,
+                    Servers = new Dictionary<string, McpServerConfig>
+                    {
+                        ["shared"] = new()
+                        {
+                            Type = "local",
+                            Command = new List<string> { "cfg-exe", "--flag" },
+                            Enabled = true,
+                            TimeoutMs = 999,
+                        },
+                        ["disabled-cfg"] = new()
+                        {
+                            Type = "remote",
+                            Url = "http://cfg-disabled/mcp",
+                            Enabled = false,
+                        },
+                        ["cfg-only"] = new()
+                        {
+                            Type = "remote",
+                            Url = "http://cfg-only/mcp",
+                            Headers = new Dictionary<string, string>
+                            {
+                                ["Authorization"] = "Bearer {env:" + envVar + "}",
+                            },
+                        },
+                    },
+                },
+            };
+
+            var session = new List<AcpMcpServer>
+            {
+                new("shared", Type: "http", Url: "http://session/shared"),
+                new("disabled-cfg", Type: "http", Url: "http://session/disabled"),
+                new("session-only", Type: "http", Url: "http://session/only", Headers: new Dictionary<string, string> { ["X-S"] = "1" }),
+                new("session-stdio", Type: "local", Command: "sess-exe", Args: new List<string> { "a", "b" }, Env: new Dictionary<string, string> { ["K"] = "V" }),
+            };
+
+            var compat = new OmpCompatSnapshot(null, null, [], [], new Dictionary<string, OmpMcpEntry>
+            {
+                ["shared"] = new(Type: "http", Url: "http://compat/shared"),
+                ["session-only"] = new(Type: "http", Url: "http://compat/session-only"),
+                ["omp-http"] = new(Type: "http", Url: "http://compat/http"),
+                ["omp-local"] = new(Type: "stdio", Command: "omp-exe", Args: new List<string> { "-y", "pkg" }, Env: new Dictionary<string, string> { ["O"] = "1" }),
+                ["omp-disabled"] = new(Type: "http", Url: "http://compat/disabled", Disabled: true),
+                ["omp-remote"] = new(Type: "remote", Url: "http://compat/remote"),
+            });
+
+            var specs = McpManager.ResolveServers(config, compat, session);
+
+            Assert.Equal(
+                new List<string> { "shared", "cfg-only", "session-only", "session-stdio", "omp-http", "omp-local", "omp-remote" },
+                specs.Select(s => s.Name).ToArray());
+
+            var shared = specs[0];
+            Assert.False(shared.IsRemote);
+            Assert.Equal(new List<string> { "cfg-exe", "--flag" }, shared.Args);
+            Assert.Equal(999, shared.TimeoutMs);
+
+            var cfgOnly = specs[1];
+            Assert.True(cfgOnly.IsRemote);
+            Assert.Equal("http://cfg-only/mcp", cfgOnly.Url);
+            Assert.Equal("Bearer secret-token", cfgOnly.Headers["Authorization"]);
+            Assert.Equal(1234, cfgOnly.TimeoutMs);
+
+            var sessionOnly = specs[2];
+            Assert.True(sessionOnly.IsRemote);
+            Assert.Equal("http://session/only", sessionOnly.Url);
+            Assert.Equal("1", sessionOnly.Headers["X-S"]);
+            Assert.Equal(1234, sessionOnly.TimeoutMs);
+
+            var sessionStdio = specs[3];
+            Assert.False(sessionStdio.IsRemote);
+            Assert.Equal(new List<string> { "sess-exe", "a", "b" }, sessionStdio.Args);
+            Assert.Equal("V", sessionStdio.Environment["K"]);
+
+            var ompHttp = specs[4];
+            Assert.True(ompHttp.IsRemote);
+            Assert.Equal(1234, ompHttp.TimeoutMs);
+
+            var ompLocal = specs[5];
+            Assert.False(ompLocal.IsRemote);
+            Assert.Equal(new List<string> { "omp-exe", "-y", "pkg" }, ompLocal.Args);
+            Assert.Equal("1", ompLocal.Environment["O"]);
+
+            Assert.True(specs[6].IsRemote);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(envVar, null);
+        }
+    }
+
+    [Fact]
+    public void Resolution_DefaultTimeoutAndEmptySources()
+    {
+        var config = new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    ["a"] = new() { Type = "remote", Url = "http://localhost/mcp" },
+                },
+            },
+        };
+
+        var specs = McpManager.ResolveServers(config, McpTestData.EmptyCompat(), []);
+
+        Assert.Single(specs);
+        Assert.Equal(30000, specs[0].TimeoutMs);
+        Assert.Equal(30000, McpManager.ResolveServers(new WaitConfig(), null, null).Count == 0 ? 30000 : 0);
+    }
+}
+
+public sealed class McpStdioTests
+{
+    private sealed class StdioTestContext : IAsyncDisposable
+    {
+        public McpManager Manager { get; private set; } = null!;
+        public ToolRegistry Registry { get; } = new();
+        public TraceLogger Trace { get; } = new(null);
+        public FakeProcessRunner Runner { get; private set; } = null!;
+
+        public static async Task<StdioTestContext> CreateAsync(
+            Func<FakeChildProcess, int, Task> script,
+            WaitConfig config,
+            McpManagerOptions? options = null,
+            IReadOnlyList<AcpMcpServer>? session = null)
+        {
+            var context = new StdioTestContext();
+            context.Runner = new FakeProcessRunner(script);
+            context.Manager = await McpManager.CreateAsync(
+                config,
+                McpTestData.EmptyCompat(),
+                session ?? [],
+                context.Registry,
+                context.Runner,
+                context.Trace,
+                options);
+            return context;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Manager is not null)
+            {
+                await Manager.DisposeAsync();
+            }
+
+            Trace.Dispose();
+        }
+    }
+
+    private static WaitConfig Config(string name = "alpha", int timeoutMs = 3000)
+    {
+        return new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    [name] = new()
+                    {
+                        Type = "local",
+                        Command = new List<string> { "fake-mcp", "--root" },
+                        TimeoutMs = timeoutMs,
+                    },
+                },
+            },
+        };
+    }
+
+    private static Func<FakeChildProcess, int, Task> Script(
+        Func<FakeChildProcess, int, string, JsonElement?, JsonElement?, string?> handler) =>
+        (process, index) => TestStdioServer.RunAsync(process, (_, method, parameters, id) => handler(process, index, method, parameters, id));
+
+    private static string InitResult() =>
+        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}";
+
+    [Fact]
+    public async Task Stdio_RegistersToolsWithPaginationSchemaAndPermissions()
+    {
+        var initializeParams = new List<JsonElement>();
+        var listParams = new List<JsonElement?>();
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    if (parameters.HasValue) initializeParams.Add(parameters.Value.Clone());
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    listParams.Add(parameters?.Clone());
+                    var cursor = parameters.HasValue && parameters.Value.TryGetProperty("cursor", out var c) ? c.GetString() : null;
+                    if (cursor == "p1")
+                    {
+                        return TestStdioServer.Result(id,
+                            "{\"tools\":[{\"name\":\"second\",\"description\":\"Second tool\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}]}");
+                    }
+
+                    return TestStdioServer.Result(id,
+                        "{\"tools\":[{\"name\":\"first\",\"description\":\"First tool\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"}}}}],\"nextCursor\":\"p1\"}");
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config());
+
+        Assert.Equal(new List<string> { "alpha" }, context.Manager.ServerNames);
+        Assert.Empty(context.Manager.Warnings);
+        Assert.Equal(2, await context.Manager.ConnectedToolCountAsync());
+        Assert.Equal(1, context.Runner.StartCount);
+
+        var start = context.Runner.Starts[0];
+        Assert.Equal("fake-mcp", start.FileName);
+        Assert.Equal(new List<string> { "--root" }, start.Args);
+
+        Assert.True(context.Registry.TryGet("alpha/first", out var first));
+        Assert.Equal("First tool", first.Description);
+        Assert.Equal("mcp", first.PermissionAction);
+        Assert.Equal("alpha/first", first.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
+        using (var schema = JsonDocument.Parse(first.ParametersJsonSchema))
+        {
+            Assert.Equal("number", schema.RootElement.GetProperty("properties").GetProperty("a").GetProperty("type").GetString());
+        }
+
+        Assert.True(context.Registry.TryGet("alpha/second", out var second));
+        Assert.Equal("Second tool", second.Description);
+
+        Assert.Equal(2, listParams.Count);
+        Assert.False(listParams[0].HasValue);
+        Assert.Equal("p1", listParams[1]!.Value.GetProperty("cursor").GetString());
+
+        Assert.Single(initializeParams);
+        Assert.Equal("2025-03-26", initializeParams[0].GetProperty("protocolVersion").GetString());
+        Assert.Equal("w8", initializeParams[0].GetProperty("clientInfo").GetProperty("name").GetString());
+        Assert.Equal("19.4.0", initializeParams[0].GetProperty("clientInfo").GetProperty("version").GetString());
+    }
+
+    [Fact]
+    public async Task Stdio_ToolsCallMapsTextImagesAndIsError()
+    {
+        JsonElement? capturedCall = null;
+        var pngBytes = new byte[] { 1, 2, 3, 4 };
+        var pngBase64 = Convert.ToBase64String(pngBytes);
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id,
+                        "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo tool\"}]}");
+                case "tools/call":
+                    capturedCall = parameters?.Clone();
+                    return TestStdioServer.Result(id,
+                        "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}," +
+                        "{\"type\":\"image\",\"data\":\"" + pngBase64 + "\",\"mimeType\":\"image/png\"}," +
+                        "{\"type\":\"text\",\"text\":\"world\"}],\"isError\":true}");
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config());
+        Assert.True(context.Registry.TryGet("alpha/echo", out var tool));
+        Assert.Equal("""{"type":"object","properties":{}}""", tool.ParametersJsonSchema);
+
+        var invocation = McpTestData.Invocation("{\"message\":\"hi\",\"n\":2}");
+        var result = await tool.ExecuteAsync(invocation, CancellationToken.None);
+
+        Assert.Equal("hello\nworld", result.Output);
+        Assert.True(result.IsError);
+        Assert.NotNull(result.Images);
+        var image = Assert.Single(result.Images!);
+        Assert.Equal("image/png", image.MimeType);
+        Assert.Equal(pngBytes, image.Data);
+
+        Assert.NotNull(capturedCall);
+        Assert.Equal("echo", capturedCall!.Value.GetProperty("name").GetString());
+        var arguments = capturedCall.Value.GetProperty("arguments");
+        Assert.Equal("hi", arguments.GetProperty("message").GetString());
+        Assert.Equal(2, arguments.GetProperty("n").GetInt32());
+    }
+
+    [Fact]
+    public async Task Stdio_ToolsCallTimeoutReturnsErrorResult()
+    {
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"slow\",\"description\":\"Slow\"}]}");
+                case "tools/call":
+                    return null; // never responds
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config(timeoutMs: 120));
+        Assert.True(context.Registry.TryGet("alpha/slow", out var tool));
+
+        var result = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Contains("timed out", result.Output);
+        // Initial attempt + one reconnect retry.
+        Assert.Equal(2, context.Runner.StartCount);
+    }
+
+    [Fact]
+    public async Task Stdio_IdleReapKillsProcessAndNextCallReconnects()
+    {
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\"}]}");
+                case "tools/call":
+                    return TestStdioServer.Result(id, "{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}");
+                default:
+                    return null;
+            }
+        });
+
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var options = new McpManagerOptions
+        {
+            Clock = () => now,
+            IdleTimeoutMs = 60_000,
+            IdleReapIntervalMs = 3_600_000,
+        };
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config(), options);
+        Assert.True(context.Registry.TryGet("alpha/ping", out var tool));
+        Assert.Equal(1, context.Runner.StartCount);
+
+        var first = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.Equal("pong", first.Output);
+        var process1 = context.Runner.Processes[0];
+        Assert.False(process1.Killed);
+
+        // Advance past the idle threshold and reap explicitly.
+        now = now.AddSeconds(120);
+        Assert.Equal(1, await context.Manager.ReapIdleAsync());
+        Assert.True(process1.Killed);
+        Assert.True(process1.Disposed);
+
+        // Next call transparently starts a fresh process.
+        var second = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.Equal("pong", second.Output);
+        Assert.False(second.IsError);
+        Assert.Equal(2, context.Runner.StartCount);
+        var process2 = context.Runner.Processes[1];
+        Assert.False(process2.Killed);
+
+        // Idle expiry is also detected lazily on the next call (no explicit reap needed).
+        now = now.AddSeconds(120);
+        var third = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.Equal("pong", third.Output);
+        Assert.Equal(3, context.Runner.StartCount);
+        Assert.True(process2.Killed);
+        Assert.False(context.Runner.Processes[2].Killed);
+    }
+
+    [Fact]
+    public async Task Stdio_ToolCallFailureReconnectsAndRetriesOnce()
+    {
+        var script = Script((process, index, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"flaky\",\"description\":\"Flaky\"}]}");
+                case "tools/call":
+                    if (index == 0)
+                    {
+                        process.SimulateExit();
+                        return null;
+                    }
+
+                    return TestStdioServer.Result(id, "{\"content\":[{\"type\":\"text\",\"text\":\"recovered\"}]}");
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config());
+        Assert.True(context.Registry.TryGet("alpha/flaky", out var tool));
+
+        var result = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+
+        Assert.False(result.IsError);
+        Assert.Equal("recovered", result.Output);
+        Assert.Equal(2, context.Runner.StartCount);
+        Assert.True(context.Runner.Processes[0].HasExited);
+    }
+
+    [Fact]
+    public async Task CreateAsync_FailuresBecomeWarningsAndDisposeKillsChildren()
+    {
+        var failingScript = Script((process, _, method, parameters, id) =>
+        {
+            // Immediately close the stream: handshake fails.
+            process.SimulateExit();
+            return null;
+        });
+
+        var runner = new FakeProcessRunner(async (process, index) =>
+        {
+            if (index == 0)
+            {
+                await failingScript(process, index);
+                return;
+            }
+
+            await TestStdioServer.RunAsync(process, (_, method, parameters, id) =>
+            {
+                switch (method)
+                {
+                    case "initialize":
+                        return TestStdioServer.Result(id, InitResult());
+                    case "notifications/initialized":
+                        return null;
+                    case "tools/list":
+                        return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"good\",\"description\":\"Good\"}]}");
+                    default:
+                        return null;
+                }
+            });
+        });
+
+        var config = new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    ["broken"] = new() { Type = "local", Command = new List<string> { "bad-mcp" }, TimeoutMs = 1000 },
+                    ["no-url"] = new() { Type = "remote", Url = "" },
+                    ["working"] = new() { Type = "local", Command = new List<string> { "good-mcp" }, TimeoutMs = 1000 },
+                },
+            },
+        };
+
+        var registry = new ToolRegistry();
+        using var trace = new TraceLogger(null);
+        var manager = await McpManager.CreateAsync(
+            config,
+            McpTestData.EmptyCompat(),
+            [],
+            registry,
+            runner,
+            trace,
+            new McpManagerOptions { IdleTimeoutMs = 60_000, IdleReapIntervalMs = 3_600_000 });
+
+        Assert.Equal(new List<string> { "working" }, manager.ServerNames);
+        Assert.Equal(2, manager.Warnings.Count);
+        Assert.Contains(manager.Warnings, w => w.Contains("broken", StringComparison.Ordinal));
+        Assert.Contains(manager.Warnings, w => w.Contains("no-url", StringComparison.Ordinal));
+        Assert.Equal(1, await manager.ConnectedToolCountAsync());
+        Assert.True(registry.TryGet("working/good", out _));
+
+        var workingProcess = runner.Processes[1];
+        Assert.False(workingProcess.Killed);
+        await manager.DisposeAsync();
+        Assert.True(workingProcess.Killed);
+    }
+}
