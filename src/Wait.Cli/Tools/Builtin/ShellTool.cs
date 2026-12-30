@@ -1,0 +1,105 @@
+using System.Text;
+using System.Text.Json;
+using Wait.Cli.Config;
+using Wait.Cli.Platform;
+using Wait.Cli.Platform.Windows;
+using Wait.Cli.Protocol;
+
+namespace Wait.Cli.Tools.Builtin;
+
+public sealed class ShellTool : ITool
+{
+    private const int TitleCommandLimit = 60;
+
+    private readonly WaitConfig _config;
+    private readonly IProcessRunner _processRunner;
+
+    public ShellTool(WaitConfig config, IProcessRunner processRunner)
+    {
+        _config = config;
+        _processRunner = processRunner;
+    }
+
+    public string Name => "shell";
+
+    public string Description => "Run a shell command and return stdout, stderr, and the exit code.";
+
+    public string ParametersJsonSchema =>
+        """{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"timeout_ms":{"type":"integer","minimum":1,"description":"Timeout in milliseconds"}},"required":["command"]}""";
+
+    public string PermissionAction => "shell";
+
+    public string PermissionResource(JsonElement arguments, string cwd) =>
+        ToolArguments.TryReadString(arguments, "command");
+
+    public async Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
+    {
+        var args = invocation.Arguments;
+        if (!ToolArguments.IsObject(args))
+        {
+            return ToolArguments.Error("Arguments must be a JSON object.");
+        }
+
+        if (!ToolArguments.TryGetRequiredString(args, "command", out var command, out var error))
+        {
+            return ToolArguments.Error(error);
+        }
+
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return ToolArguments.Error("Argument 'command' must not be empty.");
+        }
+
+        if (!ToolArguments.TryGetOptionalInt(args, "timeout_ms", out var timeoutOpt, out error))
+        {
+            return ToolArguments.Error(error);
+        }
+
+        if (timeoutOpt is <= 0)
+        {
+            return ToolArguments.Error("Argument 'timeout_ms' must be >= 1.");
+        }
+
+        var shell = BuiltinTools.ResolveShell(_config);
+        var timeoutMs = timeoutOpt ?? shell.TimeoutMs;
+        var result = await _processRunner.RunShellAsync(
+            shell,
+            command,
+            invocation.Cwd,
+            ct,
+            timeoutMs).ConfigureAwait(false);
+
+        var builder = new StringBuilder();
+        builder.Append(result.Stdout);
+        if (result.Stderr.Length > 0)
+        {
+            builder.Append("\n[stderr]\n").Append(result.Stderr);
+        }
+
+        if (result.TimedOut)
+        {
+            builder.Append("\n[timed out after ").Append(timeoutMs).Append("ms]");
+        }
+        else if (result.Cancelled)
+        {
+            builder.Append("\n[cancelled]");
+        }
+
+        if (result.ExitCode != 0)
+        {
+            builder.Append("\n[exit code: ").Append(result.ExitCode).Append(']');
+        }
+
+        var rawOutput = AcpJsonContext.ToElement(
+            new ShellRawOutput(result.Stdout, result.Stderr, result.ExitCode),
+            AcpJsonContext.Default.ShellRawOutput);
+
+        var titleCommand = command.Length <= TitleCommandLimit ? command : command[..TitleCommandLimit];
+        return new ToolResult(
+            builder.ToString(),
+            IsError: result.ExitCode != 0 || result.TimedOut || result.Cancelled,
+            Title: $"shell: {titleCommand}",
+            Kind: "execute",
+            RawOutput: rawOutput);
+    }
+}

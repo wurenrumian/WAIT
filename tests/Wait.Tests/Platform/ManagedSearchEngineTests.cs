@@ -1,0 +1,141 @@
+using System.Text;
+using Wait.Cli.Platform.Windows;
+using Xunit;
+
+namespace Wait.Tests.Platform;
+
+public sealed class ManagedSearchEngineTests
+{
+    private static void WriteFile(string root, string relativePath, string content)
+    {
+        var full = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllText(full, content, new UTF8Encoding(false));
+    }
+
+    private static void WriteBytes(string root, string relativePath, byte[] content)
+    {
+        var full = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllBytes(full, content);
+    }
+
+    private static TempDirectory CreateTree()
+    {
+        var temp = new TempDirectory("w8-search-");
+        WriteFile(temp.Root, "src/a.cs", "Alpha\nbeta\ngamma\nALPHA\nbeta2\n");
+        WriteFile(temp.Root, "src/readme.md", "readme\n");
+        WriteFile(temp.Root, "src/deep/b.cs", "class B {}\n");
+        WriteFile(temp.Root, "tests/b.txt", "alpha beta\n");
+        WriteFile(temp.Root, "tests/t.cs", "Alpha test\n");
+        WriteFile(temp.Root, "node_modules/pkg/x.cs", "Alpha\n");
+        WriteFile(temp.Root, "bin/x.cs", "Alpha\n");
+        WriteFile(temp.Root, "obj/x.cs", "Alpha\n");
+        WriteFile(temp.Root, ".git/config", "Alpha\n");
+        WriteFile(temp.Root, ".vs/x.cs", "Alpha\n");
+        WriteFile(temp.Root, "out/x.cs", "Alpha\n");
+        return temp;
+    }
+
+    [Fact]
+    public void Glob_ExcludesBuildAndVcsDirectories_AndIsDeterministic()
+    {
+        using var temp = CreateTree();
+        var engine = new ManagedSearchEngine();
+
+        var matches = engine.Glob(temp.Root, "*.cs");
+
+        Assert.Equal(new[] { "src/a.cs", "src/deep/b.cs", "tests/t.cs" }, matches);
+    }
+
+    [Fact]
+    public void Glob_SupportsDoubleStarBracesAndMaxResults()
+    {
+        using var temp = CreateTree();
+        var engine = new ManagedSearchEngine();
+
+        Assert.Equal(new[] { "src/a.cs", "src/deep/b.cs" }, engine.Glob(temp.Root, "src/**/*.cs"));
+        Assert.Equal(new[] { "src/a.cs", "src/readme.md" }, engine.Glob(temp.Root, "src/*.{cs,md}"));
+        Assert.Equal(new[] { "src/a.cs", "src/deep/b.cs", "tests/t.cs" }, engine.Glob(temp.Root, "**/*.cs"));
+        Assert.Single(engine.Glob(temp.Root, "*.cs", maxResults: 1));
+        Assert.Empty(engine.Glob(temp.Root, "*.nomatch"));
+        Assert.Empty(engine.Glob(temp.Combine("does-not-exist"), "*.cs"));
+        Assert.Contains("src/deep", engine.Glob(temp.Root, "src/**"));
+    }
+
+    [Fact]
+    public void Grep_LiteralCaseSensitiveAndInsensitive()
+    {
+        using var temp = CreateTree();
+        var engine = new ManagedSearchEngine();
+
+        var sensitive = engine.Grep(temp.Root, "Alpha", null, isRegex: false, caseSensitive: true, contextLines: 0);
+        Assert.Equal(new[] { ("src/a.cs", 1, "Alpha"), ("tests/t.cs", 1, "Alpha test") }, sensitive.Select(m => (m.Path, m.LineNumber, m.Line)));
+
+        var insensitive = engine.Grep(temp.Root, "alpha", null, isRegex: false, caseSensitive: false, contextLines: 0);
+        Assert.Equal(
+            new[] { ("src/a.cs", 1, "Alpha"), ("src/a.cs", 4, "ALPHA"), ("tests/b.txt", 1, "alpha beta"), ("tests/t.cs", 1, "Alpha test") },
+            insensitive.Select(m => (m.Path, m.LineNumber, m.Line)));
+    }
+
+    [Fact]
+    public void Grep_RegexContextIncludeAndLimit()
+    {
+        using var temp = CreateTree();
+        var engine = new ManagedSearchEngine();
+
+        var regex = engine.Grep(temp.Root, "^beta\\d*$", null, isRegex: true, caseSensitive: true, contextLines: 0);
+        Assert.Equal(new[] { ("src/a.cs", 2, "beta"), ("src/a.cs", 5, "beta2") }, regex.Select(m => (m.Path, m.LineNumber, m.Line)));
+
+        var withContext = engine.Grep(temp.Root, "gamma", null, isRegex: false, caseSensitive: true, contextLines: 1);
+        Assert.Equal(
+            new[] { ("src/a.cs", 2, "beta"), ("src/a.cs", 3, "gamma"), ("src/a.cs", 4, "ALPHA") },
+            withContext.Select(m => (m.Path, m.LineNumber, m.Line)));
+
+        var filtered = engine.Grep(temp.Root, "alpha", "*.txt", isRegex: false, caseSensitive: false, contextLines: 0);
+        Assert.Equal(new[] { ("tests/b.txt", 1, "alpha beta") }, filtered.Select(m => (m.Path, m.LineNumber, m.Line)));
+
+        var limited = engine.Grep(temp.Root, "Alpha", null, isRegex: false, caseSensitive: false, contextLines: 0, maxResults: 2);
+        Assert.Equal(2, limited.Count);
+        Assert.Equal(("src/a.cs", 1), (limited[0].Path, limited[0].LineNumber));
+        Assert.Equal(("src/a.cs", 4), (limited[1].Path, limited[1].LineNumber));
+    }
+
+    [Fact]
+    public void Grep_SkipsBinaryAndLargeFiles_AndInvalidRegexThrows()
+    {
+        using var temp = new TempDirectory("w8-grep-");
+        WriteBytes(temp.Root, "bin.dat", Encoding.UTF8.GetBytes("Alpha\0Beta"));
+        WriteFile(temp.Root, "text.txt", "Alpha\n");
+        var big = new byte[5 * 1024 * 1024 + 10];
+        Array.Fill(big, (byte)'a');
+        WriteBytes(temp.Root, "big.txt", big);
+
+        var engine = new ManagedSearchEngine();
+        var alphaMatches = engine.Grep(temp.Root, "Alpha", null, isRegex: false, caseSensitive: true, contextLines: 0);
+        Assert.Equal(new[] { ("text.txt", 1) }, alphaMatches.Select(m => (m.Path, m.LineNumber)));
+
+        var bigMatches = engine.Grep(temp.Root, "aaaa", null, isRegex: true, caseSensitive: true, contextLines: 0);
+        Assert.Empty(bigMatches);
+
+        Assert.ThrowsAny<ArgumentException>(() =>
+            engine.Grep(temp.Root, "(", null, isRegex: true, caseSensitive: true, contextLines: 0));
+    }
+
+    [Fact]
+    public void GitIgnore_RootRulesAreApplied()
+    {
+        using var temp = new TempDirectory("w8-ignore-");
+        WriteFile(temp.Root, ".gitignore", "*.log\n!keep.log\nbuild/\n");
+        WriteFile(temp.Root, "a.log", "x\n");
+        WriteFile(temp.Root, "keep.log", "x\n");
+        WriteFile(temp.Root, "sub/b.log", "x\n");
+        WriteFile(temp.Root, "build/x.cs", "x\n");
+        WriteFile(temp.Root, "src/c.cs", "x\n");
+
+        var engine = new ManagedSearchEngine();
+
+        Assert.Equal(new[] { "keep.log" }, engine.Glob(temp.Root, "*.log"));
+        Assert.Equal(new[] { "src/c.cs" }, engine.Glob(temp.Root, "*.cs"));
+    }
+}

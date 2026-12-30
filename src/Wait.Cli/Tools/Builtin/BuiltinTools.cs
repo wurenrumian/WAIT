@@ -1,0 +1,29 @@
+using Wait.Cli.Config;
+using Wait.Cli.Platform;
+using Wait.Cli.Platform.Windows;
+
+namespace Wait.Cli.Tools.Builtin;
+
+public static class BuiltinTools
+{
+    public static void RegisterAll(
+        ToolRegistry registry,
+        WaitConfig config,
+        IProcessRunner processRunner,
+        IAtomicFileStore fileStore,
+        IImageCodec imageCodec,
+        ISearchEngine searchEngine)
+    {
+        registry.Register(new ReadTool(config, imageCodec));
+        registry.Register(new WriteTool(fileStore));
+        registry.Register(new EditTool(fileStore));
+        registry.Register(new GlobTool(searchEngine));
+        registry.Register(new GrepTool(searchEngine, config));
+        registry.Register(new ShellTool(config, processRunner));
+    }
+
+    public static ShellPlan ResolveShell(WaitConfig config)
+    {
+        return ShellResolver.Resolve(config.Shell ?? new ShellConfig());
+    }
+}
