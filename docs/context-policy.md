@@ -1,0 +1,78 @@
+# 上下文节省策略（照搬 omp 的分层）
+
+来源：omp 文档 `docs/compaction.md`、`docs/settings.md` 与本机 config（727 键）核对；默认值均为 omp 默认。
+
+核心原则：**原始内容永不改写**。所有修剪都记成会话里的 reduction 条目，回放时生效；切到旧分支（如 `/tree`）时缩减自然不生效。溢出物可再被 `read` 读回（`local://N.log`）。
+
+## 第 1 层：工具输出进门之前
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `read` 默认行数 | 300 行 | 超过只给前 300 行 + 提示；完整文件可再读指定范围 |
+| `read.summarize`（代码结构摘要） | omp 开 | **v0 不做**（依赖 tree-sitter）；用行数上限代替 |
+| shell 输出每行 | ≤768 字符 | 超长行截断 |
+| shell 输出体积 | >50 KB 落盘 | 内联只留头 20 KB + 尾 20 KB / 500 行，中间给 `local://N.log` |
+| grep 默认上限 | 300 条（omp 默认） | 超出提示扩大范围/改模式 |
+
+## 第 2 层：图片
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `images.noAutoResize` | false | 自动缩放 |
+| 缩放阈值 | >1568 px 或 >500 KiB | 按 1568 长边等比缩放，编码后 ≤500 KiB（JPEG/WebP，按模型能力） |
+| `images.evictionStep` | 0.25 | 超 provider 图片数上限时按 25% 步进淘汰最旧图片（避免每来一张就破坏 prompt cache）；0 = 只丢超出数 |
+| `images.blockImages` | false | true 时从不发图给模型 |
+| `images.describeForTextModels` | — | 文本模型：用 vision 模型先描述再喂；v1 可选 |
+| `read image?q=` | — | 走 vision 角色（v1 可选） |
+
+实现：图片存盘为压缩 blob，发送时逐张解码（1568² RGBA ≈ 10 MB/张峰值，一次一张）。Windows 用 WIC。
+
+## 第 3 层：每轮修剪（零模型调用）
+
+| 机制 | 触发 | 行为 |
+|---|---|---|
+| `supersedeReads` | 同一文件被重读（且旧读取过期） | 清掉旧副本，只留最新 |
+| `dropUseless` | 空搜索结果、超时 wait 等 | 替换为 `[Uneventful result elided]`（占位，不删记录） |
+| `pruneToolOutputs` | 工具输出过时且可省 | 保护最近 40k tokens、至少省 20k 才动手、<50 token 不动；占位 `[Output truncated - N tokens]`；仅在 suffix 小或缓存已失效时做（缓存感知） |
+
+## 第 4 层：shake（零模型调用，渐进）
+
+- 顺序：先删 dead-weight（无用内容）→ 大工具输出 → 大代码/XML 块 → 旧 reasoning（thinking）块，替换为可恢复的 `local://N.log` 溢出引用（必要处带“可用 read 取回”提示）。
+- 保护：最近 20k tokens、ask/技能结果；节省不足时跳过（不制造碎片）。
+- 手动：`/shake [elide|images|thinking]` 更激进；`/shake` 在自动方法列表里排第 4。
+- 记录：以 reduction 条目追加到当前分支，会话原文不动。
+
+## 第 5 层：soft compaction（v1，调模型一次）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `compaction.auto` | true | 自动触发 |
+| `compaction.keepRecentTokens` | 20000 | 保留最近原文 |
+| 触发阈值 | `window − max(16384, 15% of window)` | 封顶 690,000 tokens（`maxTokens`） |
+| 预留 | `reserveMinTokens: 16384`, `reservePercent: 15` | 对应 `Auto-compact buf` |
+| 时机 | 工具循环内部阶段也检查；可后台预启动摘要，到阈值接入 | |
+| 配置指令 | `compactionInstructions`（omp 有） | 摘要提示 |
+
+- Orca 侧事件：`compaction_update`（开始/结束）与 `compaction_summary_chunk`（摘要流）；回执文本格式见 orca-compat（`compaction failed:`、`tokensBefore/tokensAfter`）。
+
+## 第 6 层：不实现（留档）
+
+- **snapcompact**：把旧历史渲染成密集位图喂给视觉模型 — 需要字体渲染 + 视觉模型成本，不做。
+- **remote / provider 原生压缩**：依赖 provider 特性，不做。
+- **Stencil Spotlight**：云服务，不做。
+- **read.summarize / tree-sitter 结构摘要**：v0 不做；如以后做，只做读文件时的结构摘要（不引入 LSP）。
+
+## 会话存储格式（JSONL，草案）
+
+```
+~/.config/wait/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl
+```
+
+- 每行一条事件：`{type:"message"|"tool_call"|"tool_result"|"reduction"|"compaction"|"meta", ...}`。
+- `reduction` 条目：`{id, kind:"shake"|"prune"|"supersede"|"drop", targetEventId(s), replacement:{text|ref}, tokensBefore, tokensAfter, createdAt}`；回放时按序重写当前窗口。
+- 溢出日志：`~/.config/wait/sessions/<...>/logs/N.log`（`local://N.log` 对应），只增不改。
+- 与 omp 的会话文件**兼容性**：v0 不追求（Orca 搜索/导入会降级）；v1 可另存一份 omp JSONL 供 Orca 的 `sessionHistory`/`transcriptImport` 使用。
+
+## Token 估算
+
+- 优先用模型返回的 usage；没有时按 `chars/4`（英文）与 UTF-8 字符数混合估算；`countTokens` 类精确分词 v0 不做（不引 heavy tokenizer）。

@@ -4,4 +4,4 @@ build/
 out/
 .vs/
 *.user
-tmp/
+/tmp/
