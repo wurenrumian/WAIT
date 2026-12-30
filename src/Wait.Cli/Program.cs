@@ -15,6 +15,11 @@ if (args.Length > 0 && args[0] == "config")
     return ConfigCommand.Run(args[1..], Console.Out);
 }
 
+if (args.Length > 0 && args[0] == "bench")
+{
+    return BenchCommand.Run(args[1..], Console.Out);
+}
+
 var parsed = ArgParser.Parse(args);
 var dialect = new OrcaOmpDialect();
 
@@ -144,5 +149,6 @@ static void PrintHelp(IAcpDialect dialect)
     Console.WriteLine("  w8 config dump [--json] | config schema");
     Console.WriteLine("  w8 doctor");
     Console.WriteLine("  w8 memory [--json]");
+    Console.WriteLine("  w8 bench [all|idle|text|images|codemode] [--json] [--quick]");
     Console.WriteLine("  w8 --version");
 }
