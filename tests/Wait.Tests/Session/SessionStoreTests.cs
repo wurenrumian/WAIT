@@ -1,0 +1,557 @@
+using System.Text;
+using System.Text.Json;
+using Wait.Cli.Providers;
+using Wait.Cli.Session;
+using Xunit;
+
+namespace Wait.Tests.Session;
+
+public sealed class SessionStoreTests : IDisposable
+{
+    private readonly string _root;
+
+    public SessionStoreTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "wait-session-tests-" + Guid.NewGuid().ToString("N")[..12]);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root))
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private string CreateCwd(string name)
+    {
+        var cwd = Path.Combine(_root, "work", name);
+        Directory.CreateDirectory(cwd);
+        return cwd;
+    }
+
+    [Fact]
+    public void Create_Append_Reopen_RoundTripsEntriesAndRawMessages()
+    {
+        var cwd = CreateCwd("proj-a");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string filePath;
+        IReadOnlyList<ChatMessage> rawBefore;
+
+        using (var store = SessionStore.Create(
+                   sessionsRoot,
+                   cwd,
+                   meta: new Dictionary<string, string> { ["model"] = "magpie/test-a" }))
+        {
+            sessionId = store.SessionId;
+            filePath = store.FilePath;
+
+            Assert.Matches(@"^\d{8}-\d{6}_[0-9a-f]{8}$", sessionId);
+            Assert.Equal(Path.GetFullPath(cwd), store.Cwd);
+            Assert.True(Directory.Exists(store.SessionDirectory));
+            Assert.True(Directory.Exists(store.LogsDirectory));
+            Assert.True(File.Exists(store.FilePath));
+            Assert.Empty(store.LoadWarnings);
+            Assert.Empty(store.Reductions);
+
+            var meta = Assert.Single(store.Entries);
+            Assert.Equal("meta", meta.Type);
+            Assert.Equal(sessionId, meta.Meta!["sessionId"]);
+            Assert.Equal(Path.GetFullPath(cwd), meta.Meta!["cwd"]);
+            Assert.True(meta.Meta!.ContainsKey("createdAt"));
+            Assert.Equal("magpie/test-a", meta.Meta!["model"]);
+
+            var imageBytes = new byte[] { 1, 2, 3, 4 };
+            var userImage = new SessionImage { MimeType = "image/png", DataBase64 = Convert.ToBase64String(imageBytes) };
+            var toolImage = new SessionImage { MimeType = "image/jpeg", DataBase64 = Convert.ToBase64String(new byte[] { 9, 8 }) };
+
+            var userId = store.AppendUserMessage("hello", [userImage]);
+            var assistantId = store.AppendAssistantMessage(
+                "hi",
+                thinking: "thought",
+                thinkingSignature: "sig",
+                encryptedReasoning: "enc",
+                toolCalls: [new SessionToolCall { CallId = "call_1", Name = "read", ArgumentsJson = "{\"path\":\"a\"}" }]);
+            var toolId = store.AppendToolResult("call_1", "read", "file body", isError: false, images: [toolImage]);
+            var encryptedOnlyId = store.AppendAssistantMessage(null, encryptedReasoning: "enc2");
+            store.AppendCompaction("summary", 100, 40);
+
+            Assert.Equal(6, store.Entries.Count);
+            Assert.StartsWith("evt-", userId);
+            Assert.NotEqual(userId, assistantId);
+            Assert.NotEqual(assistantId, toolId);
+
+            rawBefore = store.BuildRawMessages("sys");
+            Assert.Equal(5, rawBefore.Count); // system + 4 messages; compaction skipped
+            Assert.Equal("system", rawBefore[0].Id);
+            Assert.Equal(ChatRole.System, rawBefore[0].Role);
+            Assert.Equal("sys", Assert.IsType<TextPart>(Assert.Single(rawBefore[0].Parts)).Text);
+
+            var user = rawBefore[1];
+            Assert.Equal(userId, user.Id);
+            Assert.Equal(ChatRole.User, user.Role);
+            Assert.Equal(2, user.Parts.Count);
+            Assert.Equal("hello", Assert.IsType<TextPart>(user.Parts[0]).Text);
+            var decodedUserImage = Assert.IsType<ImagePart>(user.Parts[1]);
+            Assert.Equal("image/png", decodedUserImage.MimeType);
+            Assert.Equal(imageBytes, decodedUserImage.Data);
+
+            var assistant = rawBefore[2];
+            Assert.Equal(assistantId, assistant.Id);
+            Assert.Equal(ChatRole.Assistant, assistant.Role);
+            Assert.Equal(3, assistant.Parts.Count);
+            var thinking = Assert.IsType<ThinkingPart>(assistant.Parts[0]);
+            Assert.Equal("thought", thinking.Text);
+            Assert.Equal("sig", thinking.Signature);
+            Assert.Equal("enc", thinking.EncryptedData);
+            Assert.Equal("hi", Assert.IsType<TextPart>(assistant.Parts[1]).Text);
+            var toolUse = Assert.IsType<ToolUsePart>(assistant.Parts[2]);
+            Assert.Equal("call_1", toolUse.CallId);
+            Assert.Equal("read", toolUse.Name);
+            Assert.Equal("{\"path\":\"a\"}", toolUse.ArgumentsJson);
+
+            var tool = rawBefore[3];
+            Assert.Equal(toolId, tool.Id);
+            Assert.Equal(ChatRole.Tool, tool.Role);
+            var toolResult = Assert.IsType<ToolResultPart>(Assert.Single(tool.Parts));
+            Assert.Equal("call_1", toolResult.CallId);
+            Assert.Equal("file body", toolResult.Content);
+            Assert.False(toolResult.IsError);
+            var decodedToolImage = Assert.Single(toolResult.Images!);
+            Assert.Equal("image/jpeg", decodedToolImage.MimeType);
+            Assert.Equal(new byte[] { 9, 8 }, decodedToolImage.Data);
+
+            var encryptedOnly = rawBefore[4];
+            Assert.Equal(encryptedOnlyId, encryptedOnly.Id);
+            var enc = Assert.IsType<ThinkingPart>(Assert.Single(encryptedOnly.Parts));
+            Assert.Equal("", enc.Text);
+            Assert.Null(enc.Signature);
+            Assert.Equal("enc2", enc.EncryptedData);
+        }
+
+        using var reopened = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(reopened);
+        Assert.Empty(reopened!.LoadWarnings);
+        Assert.Equal(sessionId, reopened.SessionId);
+        Assert.Equal(filePath, reopened.FilePath);
+        Assert.Equal(Path.GetFullPath(cwd), reopened.Cwd);
+        Assert.Equal(6, reopened.Entries.Count);
+        Assert.Empty(reopened.Reductions);
+
+        var rawAfter = reopened.BuildRawMessages("sys");
+        AssertRawEqual(rawBefore, rawAfter);
+
+        var rawWithoutSystem = reopened.BuildRawMessages();
+        Assert.Equal(rawBefore.Count - 1, rawWithoutSystem.Count);
+        Assert.Equal(ChatRole.User, rawWithoutSystem[0].Role);
+    }
+
+    [Fact]
+    public void Open_FindsById_AndOpenLatest_PicksNewestForCwd()
+    {
+        var cwd = CreateCwd("proj-b");
+        var otherCwd = CreateCwd("proj-other");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+
+        using (var first = SessionStore.Create(sessionsRoot, cwd, sessionId: "20240101-000000_aaaaaaaa"))
+        {
+            first.AppendUserMessage("older");
+        }
+
+        string newerId;
+        using (var second = SessionStore.Create(sessionsRoot, cwd, sessionId: "20250101-000000_bbbbbbbb"))
+        {
+            newerId = second.SessionId;
+            second.AppendUserMessage("newer");
+        }
+
+        using (var other = SessionStore.Create(sessionsRoot, otherCwd, sessionId: "20260101-000000_cccccccc"))
+        {
+            other.AppendUserMessage("other cwd");
+        }
+
+        using var latest = SessionStore.OpenLatest(sessionsRoot, cwd);
+        Assert.NotNull(latest);
+        Assert.Equal(newerId, latest!.SessionId);
+        Assert.Contains(latest.Entries, e => e.Text == "newer");
+
+        using var byId = SessionStore.Open(sessionsRoot, "20240101-000000_aaaaaaaa");
+        Assert.NotNull(byId);
+        Assert.Contains(byId!.Entries, e => e.Text == "older");
+
+        using var byIdWithSuffix = SessionStore.Open(sessionsRoot, newerId + ".jsonl");
+        Assert.NotNull(byIdWithSuffix);
+        Assert.Equal(newerId, byIdWithSuffix!.SessionId);
+
+        Assert.Null(SessionStore.Open(sessionsRoot, "does-not-exist"));
+        Assert.Null(SessionStore.Open(Path.Combine(_root, "missing-root"), newerId));
+        Assert.Null(SessionStore.OpenLatest(sessionsRoot, CreateCwd("proj-empty")));
+        Assert.Null(SessionStore.OpenLatest(Path.Combine(_root, "missing-root"), cwd));
+    }
+
+    [Fact]
+    public void Open_CrashTruncatedLine_IsSkippedAndLaterAppendSurvivesReopen()
+    {
+        var cwd = CreateCwd("proj-crash");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string path;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd))
+        {
+            sessionId = store.SessionId;
+            path = store.FilePath;
+            store.AppendUserMessage("first");
+        }
+
+        // Simulate a crash that left a half-written JSON line without trailing newline.
+        const string truncated = "{\"type\":\"message\",\"id\":\"broken\",\"role\":\"user\",\"text\":\"tr";
+        File.AppendAllText(path, truncated, Encoding.UTF8);
+        var corruptSnapshot = File.ReadAllText(path);
+
+        using (var reopened = SessionStore.Open(sessionsRoot, sessionId))
+        {
+            Assert.NotNull(reopened);
+            Assert.NotEmpty(reopened!.LoadWarnings);
+            Assert.Equal(2, reopened.Entries.Count); // meta + first
+            Assert.DoesNotContain(reopened.Entries, e => e.Id == "broken");
+            Assert.Contains(reopened.Entries, e => e.Text == "first");
+            Assert.Contains(reopened.Entries, e => e.Text == "first" && e.Id.StartsWith("evt-", StringComparison.Ordinal));
+
+            reopened.AppendUserMessage("after crash");
+        }
+
+        var afterAppend = File.ReadAllText(path);
+        Assert.StartsWith(corruptSnapshot, afterAppend, StringComparison.Ordinal); // append-only, prefix intact
+        Assert.EndsWith("\n", afterAppend);
+
+        using var third = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(third);
+        Assert.NotEmpty(third!.LoadWarnings);
+        Assert.Equal(3, third.Entries.Count); // meta + first + after crash (bad line still skipped)
+        Assert.Equal("first", third.Entries[1].Text);
+        Assert.Equal("after crash", third.Entries[2].Text);
+        Assert.DoesNotContain(third.Entries, e => e.Id == "broken");
+    }
+
+    [Fact]
+    public void Open_FileWithoutTrailingNewline_AppendSeparatesLinesAndReopensCleanly()
+    {
+        var cwd = CreateCwd("proj-nonewline");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string path;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd))
+        {
+            sessionId = store.SessionId;
+            path = store.FilePath;
+            store.AppendUserMessage("one");
+        }
+
+        // Valid complete JSON line but with the final '\n' stripped (legacy writer / manual edit).
+        var content = File.ReadAllText(path).TrimEnd('\n');
+        File.WriteAllText(path, content, new UTF8Encoding(false));
+        Assert.False(File.ReadAllText(path).EndsWith('\n'));
+
+        using (var reopened = SessionStore.Open(sessionsRoot, sessionId))
+        {
+            Assert.NotNull(reopened);
+            Assert.Empty(reopened!.LoadWarnings);
+            Assert.Equal(2, reopened.Entries.Count);
+            reopened.AppendUserMessage("two");
+        }
+
+        var lines = File.ReadAllLines(path);
+        Assert.Equal(3, lines.Length);
+        Assert.All(lines, line =>
+        {
+            using var doc = JsonDocument.Parse(line);
+            Assert.True(doc.RootElement.TryGetProperty("type", out _));
+        });
+
+        using var third = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(third);
+        Assert.Empty(third!.LoadWarnings);
+        Assert.Equal(3, third.Entries.Count);
+        Assert.Equal("two", third.Entries[2].Text);
+    }
+
+    [Fact]
+    public void AppendReduction_PersistsRawOriginal_AndReopensWithSameReductions()
+    {
+        var cwd = CreateCwd("proj-reduction");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string userId;
+        string assistantId;
+        string toolId;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd))
+        {
+            sessionId = store.SessionId;
+            userId = store.AppendUserMessage("original user text");
+            assistantId = store.AppendAssistantMessage(
+                "original assistant text",
+                thinking: "long thinking",
+                toolCalls: [new SessionToolCall { CallId = "c1", Name = "read", ArgumentsJson = "{}" }]);
+            toolId = store.AppendToolResult("c1", "read", "big output");
+
+            var reduction = new ReductionEntry(
+                "red-1",
+                "prune",
+                [userId, assistantId, toolId],
+                ReplacementText: "brief",
+                ReplacementRef: null,
+                DropPartKinds: ["thinking"],
+                TokensBefore: 100,
+                TokensAfter: 20,
+                CreatedAt: 1_700_000_000_000);
+            var eventId = store.AppendReduction(reduction);
+
+            Assert.StartsWith("evt-", eventId);
+            Assert.NotEqual("red-1", eventId);
+            var inMemory = Assert.Single(store.Reductions);
+            Assert.Equal("red-1", inMemory.Id);
+            Assert.Equal("prune", inMemory.Kind);
+            Assert.Equal<IReadOnlyList<string>>([userId, assistantId, toolId], inMemory.TargetEventIds);
+            Assert.Equal("brief", inMemory.ReplacementText);
+            Assert.Null(inMemory.ReplacementRef);
+            Assert.Equal<IReadOnlyList<string>>(["thinking"], inMemory.DropPartKinds!);
+            Assert.Equal(100, inMemory.TokensBefore);
+            Assert.Equal(20, inMemory.TokensAfter);
+            Assert.Equal(1_700_000_000_000, inMemory.CreatedAt);
+
+            // Raw replay is untouched by reductions.
+            var raw = store.BuildRawMessages();
+            var rawUser = raw.Single(m => m.Id == userId);
+            Assert.Equal("original user text", Assert.IsType<TextPart>(Assert.Single(rawUser.Parts)).Text);
+            var rawAssistant = raw.Single(m => m.Id == assistantId);
+            Assert.Contains(rawAssistant.Parts, p => p is ThinkingPart);
+            Assert.Contains(rawAssistant.Parts, p => p is TextPart { Text: "original assistant text" });
+            Assert.Contains(rawAssistant.Parts, p => p is ToolUsePart { CallId: "c1" });
+        }
+
+        using var reopened = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(reopened);
+        var persisted = Assert.Single(reopened!.Reductions);
+        Assert.Equal("red-1", persisted.Id);
+        Assert.Equal("prune", persisted.Kind);
+        Assert.Equal<IReadOnlyList<string>>([userId, assistantId, toolId], persisted.TargetEventIds);
+        Assert.Equal("brief", persisted.ReplacementText);
+        Assert.Null(persisted.ReplacementRef);
+        Assert.Equal<IReadOnlyList<string>>(["thinking"], persisted.DropPartKinds!);
+        Assert.Equal(100, persisted.TokensBefore);
+        Assert.Equal(20, persisted.TokensAfter);
+        Assert.Equal(1_700_000_000_000, persisted.CreatedAt);
+
+        // Original entries remain intact on disk.
+        var fileText = File.ReadAllText(reopened.FilePath);
+        Assert.Contains("original user text", fileText);
+        Assert.Contains("original assistant text", fileText);
+        Assert.Contains("big output", fileText);
+        Assert.Contains("\"type\":\"reduction\"", fileText);
+
+        var rawAfter = reopened.BuildRawMessages();
+        Assert.Contains(rawAfter, m => m.Id == userId && m.Parts.OfType<TextPart>().Single().Text == "original user text");
+        Assert.Contains(rawAfter, m => m.Id == toolId && m.Parts.OfType<ToolResultPart>().Single().Content == "big output");
+
+        // Applying the replayed reduction on top yields the trimmed view without mutating raw messages.
+        var applied = ReductionReplayer.Apply(rawAfter, reopened.Reductions);
+        var appliedAssistant = applied.Single(m => m.Id == assistantId);
+        Assert.DoesNotContain(appliedAssistant.Parts, p => p is ThinkingPart);
+        Assert.Equal("brief", appliedAssistant.Parts.OfType<TextPart>().Single().Text);
+        Assert.Single(appliedAssistant.Parts.OfType<ToolUsePart>());
+        var appliedTool = applied.Single(m => m.Id == toolId);
+        Assert.Equal("brief", appliedTool.Parts.OfType<ToolResultPart>().Single().Content);
+        ReductionReplayer.ValidateInvariants(applied);
+    }
+
+    [Fact]
+    public void UnknownTypeLine_IsToleratedAndSkipped()
+    {
+        var cwd = CreateCwd("proj-unknown");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string path;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd))
+        {
+            sessionId = store.SessionId;
+            path = store.FilePath;
+            store.AppendUserMessage("known");
+        }
+
+        File.AppendAllText(
+            path,
+            "{\"type\":\"future_event\",\"id\":\"f1\",\"text\":\"ignore me\"}\n",
+            new UTF8Encoding(false));
+
+        using var reopened = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(reopened);
+        Assert.Empty(reopened!.LoadWarnings);
+        Assert.DoesNotContain(reopened.Entries, e => e.Type == "future_event");
+        Assert.Contains(reopened.Entries, e => e.Text == "known");
+        Assert.Equal(2, reopened.Entries.Count);
+    }
+
+    [Fact]
+    public void Create_RejectsPathTraversalSessionIds_AndDuplicateCreate()
+    {
+        var cwd = CreateCwd("proj-invalid");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+
+        Assert.Throws<ArgumentException>(() => SessionStore.Create(sessionsRoot, cwd, sessionId: "../escape"));
+        Assert.Throws<ArgumentException>(() => SessionStore.Create(sessionsRoot, cwd, sessionId: "a/b"));
+        Assert.Throws<ArgumentException>(() => SessionStore.Create(sessionsRoot, cwd, sessionId: "a\\b"));
+        Assert.Throws<ArgumentException>(() => SessionStore.Create(sessionsRoot, cwd, sessionId: "   "));
+
+        using var store = SessionStore.Create(sessionsRoot, cwd, sessionId: "fixed-id");
+        var ex = Assert.Throws<IOException>(() => SessionStore.Create(sessionsRoot, cwd, sessionId: "fixed-id"));
+        Assert.Contains("already exists", ex.Message);
+    }
+
+    [Fact]
+    public void ResolveRoot_PrefersOverride_ThenEnv_ThenUserProfileDefault()
+    {
+        var previous = Environment.GetEnvironmentVariable("WAIT_SESSION_DIR");
+        try
+        {
+            var overrideDir = Path.Combine(_root, "override");
+            Assert.Equal(Path.GetFullPath(overrideDir), SessionStore.ResolveRoot(overrideDir));
+
+            var envDir = Path.Combine(_root, "env-sessions");
+            Environment.SetEnvironmentVariable("WAIT_SESSION_DIR", envDir);
+            Assert.Equal(Path.GetFullPath(envDir), SessionStore.ResolveRoot(null));
+            Assert.Equal(Path.GetFullPath(envDir), SessionStore.ResolveRoot(""));
+            Assert.Equal(Path.GetFullPath(overrideDir), SessionStore.ResolveRoot(overrideDir));
+
+            Environment.SetEnvironmentVariable("WAIT_SESSION_DIR", null);
+            var expected = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".config",
+                "wait",
+                "sessions");
+            Assert.Equal(expected, SessionStore.ResolveRoot(null));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WAIT_SESSION_DIR", previous);
+        }
+    }
+
+    [Fact]
+    public void ConcurrentAppends_AreThreadSafe_AndAllPersisted()
+    {
+        var cwd = CreateCwd("proj-concurrent");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        using var store = SessionStore.Create(sessionsRoot, cwd);
+
+        Parallel.For(0, 40, i =>
+        {
+            if (i % 2 == 0)
+            {
+                store.AppendUserMessage("u" + i);
+            }
+            else
+            {
+                store.AppendAssistantMessage("a" + i);
+            }
+        });
+
+        Assert.Equal(41, store.Entries.Count);
+        Assert.Equal(41, store.Entries.Select(e => e.Id).Distinct().Count());
+
+        using var reopened = SessionStore.Open(sessionsRoot, store.SessionId);
+        Assert.NotNull(reopened);
+        Assert.Equal(41, reopened!.Entries.Count);
+        Assert.Equal(41, reopened.Entries.Select(e => e.Id).Distinct().Count());
+        Assert.Empty(reopened.LoadWarnings);
+    }
+
+    [Fact]
+    public void Dispose_ThenAppend_ThrowsObjectDisposed()
+    {
+        var cwd = CreateCwd("proj-dispose");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        var store = SessionStore.Create(sessionsRoot, cwd);
+        store.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => store.AppendUserMessage("nope"));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendAssistantMessage("nope"));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendToolResult("c", "t", "o"));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendMeta(new Dictionary<string, string>()));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendReduction(new ReductionEntry("r", "shake", ["x"], null, null, null, 0, 0, 0)));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendCompaction("s", 0, 0));
+    }
+
+    private static void AssertRawEqual(IReadOnlyList<ChatMessage> expected, IReadOnlyList<ChatMessage> actual)
+    {
+        Assert.Equal(expected.Count, actual.Count);
+        for (var i = 0; i < expected.Count; i++)
+        {
+            Assert.Equal(expected[i].Id, actual[i].Id);
+            Assert.Equal(expected[i].Role, actual[i].Role);
+            Assert.Equal(expected[i].Parts.Count, actual[i].Parts.Count);
+            for (var p = 0; p < expected[i].Parts.Count; p++)
+            {
+                AssertPartEqual(expected[i].Parts[p], actual[i].Parts[p]);
+            }
+        }
+    }
+
+    private static void AssertPartEqual(ContentPart expected, ContentPart actual)
+    {
+        switch (expected)
+        {
+            case TextPart text:
+                Assert.Equal(text, Assert.IsType<TextPart>(actual));
+                break;
+            case ThinkingPart thinking:
+                Assert.Equal(thinking, Assert.IsType<ThinkingPart>(actual));
+                break;
+            case ImagePart image:
+                var actualImage = Assert.IsType<ImagePart>(actual);
+                Assert.Equal(image.MimeType, actualImage.MimeType);
+                Assert.Equal(image.Data, actualImage.Data);
+                Assert.Equal(image.Ref, actualImage.Ref);
+                break;
+            case ToolUsePart toolUse:
+                Assert.Equal(toolUse, Assert.IsType<ToolUsePart>(actual));
+                break;
+            case ToolResultPart toolResult:
+                var actualResult = Assert.IsType<ToolResultPart>(actual);
+                Assert.Equal(toolResult.CallId, actualResult.CallId);
+                Assert.Equal(toolResult.Content, actualResult.Content);
+                Assert.Equal(toolResult.IsError, actualResult.IsError);
+                if (toolResult.Images is null)
+                {
+                    Assert.Null(actualResult.Images);
+                }
+                else
+                {
+                    Assert.NotNull(actualResult.Images);
+                    Assert.Equal(toolResult.Images.Count, actualResult.Images!.Count);
+                    for (var i = 0; i < toolResult.Images.Count; i++)
+                    {
+                        Assert.Equal(toolResult.Images[i].MimeType, actualResult.Images[i].MimeType);
+                        Assert.Equal(toolResult.Images[i].Data, actualResult.Images[i].Data);
+                    }
+                }
+
+                break;
+            default:
+                Assert.Fail("Unexpected content part type: " + expected.GetType().Name);
+                break;
+        }
+    }
+}
