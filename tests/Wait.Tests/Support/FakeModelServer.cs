@@ -1,0 +1,232 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+
+namespace Wait.Tests.Support;
+
+/// <summary>
+/// Minimal local HTTP/1.1 server (TcpListener-based, no admin URL ACL needed) that scripts
+/// OpenAI-completions SSE responses for integration tests.
+/// </summary>
+public sealed class FakeModelServer : IAsyncDisposable
+{
+    public sealed record RecordedRequest(string Method, string Path, string Body);
+
+    private readonly TcpListener _listener;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _acceptLoop;
+    private readonly Queue<string> _queuedSse = new();
+    private readonly Lock _gate = new();
+
+    public int Port { get; }
+    public string BaseUrl => $"http://127.0.0.1:{Port}/v1";
+    public List<RecordedRequest> Requests { get; } = [];
+
+    public FakeModelServer()
+    {
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _acceptLoop = Task.Run(AcceptLoopAsync);
+    }
+
+    public void EnqueueSse(string sseBody)
+    {
+        lock (_gate)
+        {
+            _queuedSse.Enqueue(sseBody);
+        }
+    }
+
+    public static string Sse(params string[] dataLines) =>
+        string.Concat(dataLines.Select(d => $"data: {d}\n\n")) + "data: [DONE]\n\n";
+
+    public static string TextResponse(string text, int promptTokens = 10, int completionTokens = 5)
+    {
+        var delta = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            @object = "chat.completion.chunk",
+            choices = new[] { new { index = 0, delta = new { content = text }, finish_reason = (string?)null } },
+        });
+        var finish = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = new[] { new { index = 0, delta = new { }, finish_reason = "stop" } },
+        });
+        var usage = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = Array.Empty<object>(),
+            usage = new { prompt_tokens = promptTokens, completion_tokens = completionTokens },
+        });
+        return Sse(delta, finish, usage);
+    }
+
+    public static string ToolCallResponse(string callId, string toolName, string argumentsJson)
+    {
+        var call = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new
+                    {
+                        tool_calls = new[]
+                        {
+                            new
+                            {
+                                index = 0,
+                                id = callId,
+                                type = "function",
+                                function = new { name = toolName, arguments = argumentsJson },
+                            },
+                        },
+                    },
+                    finish_reason = (string?)null,
+                },
+            },
+        });
+        var finish = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = new[] { new { index = 0, delta = new { }, finish_reason = "tool_calls" } },
+        });
+        var usage = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = Array.Empty<object>(),
+            usage = new { prompt_tokens = 20, completion_tokens = 8 },
+        });
+        return Sse(call, finish, usage);
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+
+            _ = Task.Run(() => HandleClientAsync(client));
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var reader = new StreamReader(stream, new UTF8Encoding(false), false, 8192, leaveOpen: true);
+                var requestLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (string.IsNullOrEmpty(requestLine))
+                {
+                    return;
+                }
+
+                var parts = requestLine.Split(' ');
+                var method = parts.Length > 0 ? parts[0] : "GET";
+                var path = parts.Length > 1 ? parts[1] : "/";
+
+                var contentLength = 0;
+                string? line;
+                while (!string.IsNullOrEmpty(line = await reader.ReadLineAsync().ConfigureAwait(false)))
+                {
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(line["Content-Length:".Length..].Trim(), out var parsedLength))
+                    {
+                        contentLength = parsedLength;
+                    }
+                }
+
+                var body = string.Empty;
+                if (contentLength > 0)
+                {
+                    var buffer = new char[contentLength];
+                    var read = 0;
+                    while (read < contentLength)
+                    {
+                        var n = await reader.ReadAsync(buffer.AsMemory(read, contentLength - read)).ConfigureAwait(false);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+
+                        read += n;
+                    }
+
+                    body = new string(buffer, 0, read);
+                }
+
+                lock (_gate)
+                {
+                    Requests.Add(new RecordedRequest(method, path, body));
+                }
+
+                if (method == "POST" && path.EndsWith("/chat/completions", StringComparison.Ordinal))
+                {
+                    string sse;
+                    lock (_gate)
+                    {
+                        sse = _queuedSse.Count > 0 ? _queuedSse.Dequeue() : TextResponse("");
+                    }
+
+                    var payload = Encoding.UTF8.GetBytes(sse);
+                    var header = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(header).ConfigureAwait(false);
+                    await stream.WriteAsync(payload).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    var payload = Encoding.UTF8.GetBytes("{\"data\":[]}");
+                    var header = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(header).ConfigureAwait(false);
+                    await stream.WriteAsync(payload).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Best-effort test server.
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _cts.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            _listener.Stop();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+
+        _cts.Dispose();
+    }
+}

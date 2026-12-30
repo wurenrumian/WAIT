@@ -344,7 +344,11 @@ public sealed class SessionStore : IDisposable
         }
     }
 
-    public string AppendCompaction(string summary, long tokensBefore, long tokensAfter)
+    public string AppendCompaction(
+        string summary,
+        long tokensBefore,
+        long tokensAfter,
+        IReadOnlyList<string>? targetEventIds = null)
     {
         ArgumentNullException.ThrowIfNull(summary);
         var entry = new SessionLogEntry
@@ -353,6 +357,7 @@ public sealed class SessionStore : IDisposable
             Text = summary,
             TokensBefore = tokensBefore,
             TokensAfter = tokensAfter,
+            TargetEventIds = targetEventIds is { Count: > 0 } ? new List<string>(targetEventIds) : null,
         };
         return AppendEntry(entry);
     }

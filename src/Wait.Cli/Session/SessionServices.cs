@@ -1,0 +1,33 @@
+using Wait.Cli.Config;
+using Wait.Cli.Dialect;
+using Wait.Cli.Platform;
+using Wait.Cli.Tools;
+using Wait.Cli.Tools.Commands;
+using Wait.Cli.Tools.Skills;
+using Wait.Cli.Transport;
+using Wait.Cli.Providers;
+
+namespace Wait.Cli.Session;
+
+/// <summary>
+/// Shared process-wide services wired by Program for real ACP sessions.
+/// </summary>
+public sealed class SessionServices
+{
+    public required IAcpDialect Dialect { get; init; }
+    public required WaitConfig Config { get; init; }
+    public required ModelCatalog Catalog { get; init; }
+    public required OmpCompatSnapshot Compat { get; init; }
+    public required SessionLaunchContext Launch { get; init; }
+    public required TraceLogger Trace { get; init; }
+    public required ModelRouter Router { get; init; }
+    public required ToolRegistry BuiltinTools { get; init; }
+    public required IProcessRunner ProcessRunner { get; init; }
+    public required IImageCodec ImageCodec { get; init; }
+    public required IAtomicFileStore FileStore { get; init; }
+    public required PermissionEngine Permissions { get; init; }
+    public required ShellPlan Shell { get; init; }
+    public required IReadOnlyList<SkillInfo> Skills { get; init; }
+    public required IReadOnlyList<CommandInfo> Commands { get; init; }
+    public string? SessionRootOverride { get; init; }
+}

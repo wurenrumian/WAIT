@@ -90,6 +90,11 @@ public sealed record SessionPromptResponse(
 public sealed record SessionCancelParams(
     string SessionId);
 
+public sealed record SessionLoadParams(
+    string SessionId,
+    string? Cwd = null,
+    List<AcpMcpServer>? McpServers = null);
+
 public sealed record SessionSetModelParams(
     string SessionId,
     string ModelId);
@@ -105,6 +110,14 @@ public sealed record AcpToolContentItem(
     string Type,
     AcpContentBlock? Content = null);
 
+public sealed record AcpCommandInfo(
+    string Name,
+    string Description);
+
+public sealed record AcpCompactionSummaryEntry(
+    string Type,
+    string Text);
+
 public sealed record AcpSessionUpdate(
     string SessionUpdate,
     AcpContentBlock? Content = null,
@@ -117,7 +130,12 @@ public sealed record AcpSessionUpdate(
     List<AcpToolContentItem>? ToolContent = null,
     List<AcpToolLocation>? Locations = null,
     long? Used = null,
-    long? Size = null);
+    long? Size = null,
+    string? UpdatedAt = null,
+    List<AcpCommandInfo>? AvailableCommands = null,
+    string? CompactionId = null,
+    string? Error = null,
+    List<AcpCompactionSummaryEntry>? Summary = null);
 
 public sealed record SessionUpdateNotification(
     string SessionId,
@@ -162,6 +180,10 @@ public sealed record TraceRecord(
     string Timestamp,
     string Direction,
     string Message);
+
+public sealed record OmpRetryEndParams(
+    bool Success,
+    string? FinalError = null);
 
 public sealed record OmpMcpFile(
     Dictionary<string, OmpMcpEntry>? McpServers = null);

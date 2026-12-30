@@ -26,7 +26,11 @@ public interface IAcpDialect
     string FormatUnknownModelReply(string modelId);
     string FormatContextReport(long windowTokens, IReadOnlyList<ContextCategory> categories);
     string FormatCompactionComplete(long tokensBefore, long tokensAfter, string summaryHint = "Context compacted.");
+    string FormatCompactionFailed(string reason);
     string NormalizeToolName(string name, bool hasPathInput);
+
+    JsonRpcException CreateProviderRequestFailedError(string message, int? retryAfterMs = null);
+    JsonRpcException CreateNoApiKeyError(string providerOrEnv);
 }
 
 /// <summary>
@@ -68,6 +72,30 @@ public sealed class OrcaOmpDialect : IAcpDialect
             AcpJsonContext.Default.DetailsErrorData);
         return new JsonRpcException(-32603, $"Unsupported ACP session: {sessionId}", data);
     }
+
+    // Orca failure classifier (TwC): /Provider request failed: ([\s\S]+)/ and retry-after-ms=...
+    public JsonRpcException CreateProviderRequestFailedError(string message, int? retryAfterMs = null)
+    {
+        var detail = $"Provider request failed: {message}";
+        if (retryAfterMs is > 0)
+        {
+            detail += $" (retry-after-ms={retryAfterMs})";
+        }
+
+        var data = AcpJsonContext.ToElement(new DetailsErrorData(detail), AcpJsonContext.Default.DetailsErrorData);
+        return new JsonRpcException(-32603, detail, data);
+    }
+
+    // Orca authenticationRequired: /No API key found for /
+    public JsonRpcException CreateNoApiKeyError(string providerOrEnv)
+    {
+        var detail = $"No API key found for {providerOrEnv}";
+        var data = AcpJsonContext.ToElement(new DetailsErrorData(detail), AcpJsonContext.Default.DetailsErrorData);
+        return new JsonRpcException(-32603, detail, data);
+    }
+
+    public string FormatCompactionFailed(string reason) =>
+        string.IsNullOrWhiteSpace(reason) ? "compaction failed" : $"compaction failed: {reason.Trim()}";
 
     // Must match JwC: /^Model set to (\S+)\.$/
     public string FormatModelSetReply(string modelId) => $"Model set to {modelId}.";

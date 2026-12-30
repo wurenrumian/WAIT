@@ -15,7 +15,8 @@ public sealed record ParsedCli(
     CliCommandKind Kind,
     SessionLaunchContext Launch,
     string? TraceFile,
-    bool TraceStderr);
+    bool TraceStderr,
+    bool MemoryJson = false);
 
 public static class ArgParser
 {
@@ -27,6 +28,7 @@ public static class ArgParser
         string? model = null;
         string? traceFile = Environment.GetEnvironmentVariable("WAIT_TRACE_FILE");
         var traceStderr = false;
+        var memoryJson = false;
 
         if (args.Length == 0)
         {
@@ -34,7 +36,8 @@ public static class ArgParser
                 CliCommandKind.Help,
                 new SessionLaunchContext(args, pluginDirs, sessionDir, appendSystemPrompt, model),
                 traceFile,
-                traceStderr);
+                traceStderr,
+                memoryJson);
         }
 
         var kind = CliCommandKind.Help;
@@ -113,6 +116,12 @@ public static class ArgParser
                 continue;
             }
 
+            if (arg == "--json" && kind == CliCommandKind.Memory)
+            {
+                memoryJson = true;
+                continue;
+            }
+
             // Unknown flags (e.g. --no-update-check from Orca) are intentionally ignored.
         }
 
@@ -120,7 +129,8 @@ public static class ArgParser
             kind,
             new SessionLaunchContext(args, pluginDirs, sessionDir, appendSystemPrompt, model),
             traceFile,
-            traceStderr);
+            traceStderr,
+            memoryJson);
     }
 
     private static bool TryConsumeOption(string[] args, ref int index, string optionName, out string value)

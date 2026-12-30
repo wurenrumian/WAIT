@@ -1,0 +1,1030 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Wait.Cli.Config;
+using Wait.Cli.Context;
+using Wait.Cli.Dialect;
+using Wait.Cli.Protocol;
+using Wait.Cli.Providers;
+using Wait.Cli.Tools;
+using Wait.Cli.Tools.Mcp;
+using Wait.Cli.Transport;
+
+namespace Wait.Cli.Session;
+
+/// <summary>
+/// Per-session runtime: append-only JSONL store, reduction entries, compaction, permission
+/// decisions and the multi-step model ↔ tool loop.
+/// </summary>
+public sealed class SessionRuntime : IAsyncDisposable
+{
+    private const int MaxToolSteps = 50;
+    private const int MaxRequestImages = 8;
+
+    private readonly SessionServices _svc;
+    private readonly SessionManager _manager;
+    private readonly SessionStore _store;
+    private readonly OverflowStore _overflow;
+    private readonly ToolRegistry _registry;
+    private readonly McpManager? _mcp;
+    private readonly PermissionCoordinator _permissions;
+    private readonly ToolOutputTruncator _truncator;
+    private readonly ImagePipeline _images;
+    private readonly ReductionPlanner _planner;
+    private readonly CacheAwareGate _gate;
+    private readonly List<ReductionEntry> _reductions;
+    private readonly string _systemPrompt;
+    private readonly Lock _turnLock = new();
+
+    private CancellationTokenSource? _activeTurnCts;
+    private ResolvedModel? _model;
+    private string _modelId = string.Empty;
+    private string? _effort;
+    private bool _titleSet;
+    private bool _modelOrSystemChanged;
+    private DateTimeOffset? _lastModelRequestAt;
+    private DateTimeOffset? _lastReductionAt;
+    private long _lastInputTokens;
+    private long _lastOutputTokens;
+    private long _estimatedTokens;
+    private int _stepCounter;
+
+    public string SessionId => _store.SessionId;
+    public string Cwd { get; }
+    public string SessionDirectory => _store.SessionDirectory;
+    public string? ModelId => _modelId;
+    public ModelCatalog Catalog => _svc.Catalog;
+    public IReadOnlyList<ReductionEntry> Reductions => _reductions;
+    public ResolvedModel? Model => _model;
+
+    public SessionRuntime(
+        SessionServices services,
+        SessionManager manager,
+        SessionStore store,
+        ToolRegistry registry,
+        McpManager? mcp,
+        ResolvedModel? model,
+        string? effort)
+    {
+        _svc = services;
+        _manager = manager;
+        _store = store;
+        _registry = registry;
+        _mcp = mcp;
+        _model = model;
+        _modelId = model?.Id ?? string.Empty;
+        _effort = effort;
+        Cwd = store.Cwd;
+        _overflow = new OverflowStore(store.LogsDirectory);
+        _permissions = new PermissionCoordinator(services.Permissions);
+        _truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
+        _images = new ImagePipeline(services.Config.Images!, services.ImageCodec, _overflow);
+        _planner = new ReductionPlanner(services.Config, _overflow);
+        _gate = new CacheAwareGate();
+        _reductions = [.. store.Reductions];
+        _systemPrompt = SystemPromptBuilder.Build(
+            services.Config,
+            services.Launch,
+            Cwd,
+            services.Shell,
+            services.Skills,
+            mcp?.ServerNames ?? [],
+            services.Commands);
+        _estimatedTokens = TokenEstimator.Estimate(_systemPrompt);
+    }
+
+    public bool TrySetModel(string selector)
+    {
+        var match = _svc.Catalog.Find(selector);
+        if (match is null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            _modelOrSystemChanged = true;
+        }
+
+        _model = match;
+        _modelId = match.Id;
+        return true;
+    }
+
+    public void SetEffort(string? effort) => _effort = effort;
+
+    public static async Task<SessionRuntime> OpenAsync(
+        SessionServices services,
+        SessionManager manager,
+        string cwd,
+        string? existingSessionId,
+        List<AcpMcpServer> incomingMcp,
+        CancellationToken ct)
+    {
+        var root = SessionStore.ResolveRoot(services.SessionRootOverride);
+        SessionStore store;
+        if (!string.IsNullOrEmpty(existingSessionId))
+        {
+            var opened = SessionStore.Open(root, existingSessionId);
+            if (opened is null)
+            {
+                throw services.Dialect.CreateUnsupportedSessionError(existingSessionId);
+            }
+
+            store = opened;
+        }
+        else
+        {
+            store = SessionStore.Create(root, cwd);
+        }
+
+        // Session tool registry = builtin tools (shared instances) + per-session MCP proxy tools.
+        var registry = new ToolRegistry();
+        foreach (var tool in services.BuiltinTools.All)
+        {
+            registry.Register(tool);
+        }
+
+        McpManager? mcp = null;
+        if (services.Compat is not null)
+        {
+            try
+            {
+                mcp = await McpManager.CreateAsync(
+                    services.Config,
+                    services.Compat,
+                    incomingMcp,
+                    registry,
+                    services.ProcessRunner,
+                    services.Trace,
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                services.Trace.Log("mcp", $"MCP init failed: {ex.Message}");
+            }
+        }
+
+        var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
+        return new SessionRuntime(services, manager, store, registry, mcp, initialModel, effort: null);
+    }
+
+    public IEnumerable<AcpCommandInfo> BuildAvailableCommands()
+    {
+        yield return new AcpCommandInfo("model", "Show or switch the current model");
+        yield return new AcpCommandInfo("context", "Show context window usage");
+        yield return new AcpCommandInfo("shake", "Elide stale context: /shake [elide|images|thinking]");
+        yield return new AcpCommandInfo("compact", "Summarize older turns: /compact [focus]");
+        foreach (var command in _svc.Commands)
+        {
+            yield return new AcpCommandInfo(command.Name, command.Description);
+        }
+    }
+
+    public async Task<string> ExecuteTurnAsync(
+        List<AcpContentBlock> promptBlocks,
+        CancellationToken ct)
+    {
+        var promptText = ExtractPromptText(promptBlocks).Trim();
+        var promptImages = ExtractImages(promptBlocks);
+        if (promptImages.Count > 0)
+        {
+            promptImages = PrepareImagesForStorage(promptImages);
+        }
+
+        _store.AppendUserMessage(promptText, ToSessionImages(promptImages));
+        _estimatedTokens += TokenEstimator.Estimate(promptText) + promptImages.Count * 1024;
+
+        // Slash commands are handled locally and never reach the model.
+        if (promptText.StartsWith('/'))
+        {
+            var slash = await TryHandleSlashAsync(promptText, ct).ConfigureAwait(false);
+            if (slash is not null)
+            {
+                return slash;
+            }
+        }
+
+        return await RunToolLoopAsync(promptText, ct).ConfigureAwait(false);
+    }
+
+    public bool TryBeginTurn(CancellationToken outerCt, out CancellationTokenSource turnCts)
+    {
+        lock (_turnLock)
+        {
+            if (_activeTurnCts is not null)
+            {
+                turnCts = null!;
+                return false;
+            }
+
+            _activeTurnCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            turnCts = _activeTurnCts;
+            return true;
+        }
+    }
+
+    public void EndTurn(CancellationTokenSource cts)
+    {
+        lock (_turnLock)
+        {
+            if (ReferenceEquals(_activeTurnCts, cts))
+            {
+                _activeTurnCts = null;
+            }
+        }
+
+        cts.Dispose();
+    }
+
+    public void CancelActiveTurn()
+    {
+        lock (_turnLock)
+        {
+            _activeTurnCts?.Cancel();
+        }
+    }
+
+    // ---------------- slash commands ----------------
+
+    private async Task<string?> TryHandleSlashAsync(string text, CancellationToken ct)
+    {
+        var commandLine = text.Split('\n', 2)[0].Trim();
+        if (commandLine == "/model" || commandLine.StartsWith("/model ", StringComparison.Ordinal))
+        {
+            var arg = commandLine.Length > 6 ? commandLine[6..].Trim() : string.Empty;
+            var reply = string.IsNullOrEmpty(arg)
+                ? $"Current model: {_modelId}"
+                : TrySetModel(arg)
+                    ? _svc.Dialect.FormatModelSetReply(_modelId)
+                    : _svc.Dialect.FormatUnknownModelReply(arg);
+            await SendTextAsync(reply, ct).ConfigureAwait(false);
+            return "end_turn";
+        }
+
+        if (commandLine == "/context")
+        {
+            await SendTextAsync(BuildContextReport(), ct).ConfigureAwait(false);
+            return "end_turn";
+        }
+
+        if (commandLine == "/shake" || commandLine.StartsWith("/shake ", StringComparison.Ordinal))
+        {
+            var arg = commandLine.Length > 6 ? commandLine[6..].Trim().ToLowerInvariant() : string.Empty;
+            var mode = arg switch
+            {
+                "elide" => ShakeMode.Elide,
+                "images" => ShakeMode.Images,
+                "thinking" => ShakeMode.Thinking,
+                _ => ShakeMode.All,
+            };
+            var view = BuildViewMessages();
+            var before = TokenEstimator.EstimateMessages(view, _systemPrompt);
+            var planned = _planner.PlanShake(view, _reductions, mode);
+            foreach (var entry in planned)
+            {
+                _store.AppendReduction(entry);
+                _reductions.Add(entry);
+            }
+
+            if (planned.Count > 0)
+            {
+                _lastReductionAt = DateTimeOffset.UtcNow;
+            }
+
+            var afterView = BuildViewMessages();
+            var after = TokenEstimator.EstimateMessages(afterView, _systemPrompt);
+            await SendTextAsync(
+                planned.Count == 0
+                    ? "Nothing to shake."
+                    : $"Shaken: saved {Math.Max(0, before - after)} tokens ({planned.Count} reductions). Estimated context: {after} tokens.",
+                ct).ConfigureAwait(false);
+            return "end_turn";
+        }
+
+        if (commandLine == "/compact" || commandLine.StartsWith("/compact ", StringComparison.Ordinal))
+        {
+            var focus = commandLine.Length > 8 ? commandLine[8..].Trim() : null;
+            var reply = await CompactAsync(manual: true, focus, ct).ConfigureAwait(false);
+            if (reply is not null)
+            {
+                await SendTextAsync(reply, ct).ConfigureAwait(false);
+            }
+
+            return "end_turn";
+        }
+
+        return null;
+    }
+
+    private string BuildContextReport()
+    {
+        var view = BuildViewMessages();
+        var historyTokens = TokenEstimator.EstimateMessages(view);
+        var systemTokens = TokenEstimator.Estimate(_systemPrompt);
+        var toolsTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
+        var window = _model?.ContextWindow ?? 200_000;
+        var reserve = Math.Max(_svc.Config.Compaction!.ReserveMinTokens, (long)(window * _svc.Config.Compaction.ReservePercent / 100.0));
+        var used = systemTokens + historyTokens + toolsTokens;
+        var free = Math.Max(0, window - used - reserve);
+
+        return _svc.Dialect.FormatContextReport(window, [
+            new ContextCategory("System", systemTokens),
+            new ContextCategory("Tools", toolsTokens),
+            new ContextCategory("Messages", historyTokens),
+            new ContextCategory("Auto-compact buf", reserve),
+            new ContextCategory("Free", free),
+        ]);
+    }
+
+    private string FormatToolsForEstimate()
+    {
+        var sb = new StringBuilder();
+        foreach (var spec in _registry.ToSpecs())
+        {
+            sb.Append(spec.Name).Append(':').Append(spec.Description).Append(spec.ParametersJsonSchema);
+        }
+
+        return sb.ToString();
+    }
+
+    // ---------------- tool loop ----------------
+
+    private async Task<string> RunToolLoopAsync(string userPrompt, CancellationToken ct)
+    {
+        if (_model is null)
+        {
+            throw _svc.Dialect.CreateNoModelSelectedError();
+        }
+
+        var model = _model;
+        var provider = _svc.Catalog.ProviderFor(model)
+            ?? throw _svc.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
+        var specs = _registry.ToSpecs();
+
+        for (var step = 0; step < MaxToolSteps; step++)
+        {
+            ct.ThrowIfCancellationRequested();
+            _stepCounter++;
+
+            await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
+            if (await TryAutoCompactAsync(model, ct).ConfigureAwait(false))
+            {
+                // Re-read model/provider after compaction (no changes, just clarity).
+                model = _model!;
+                provider = _svc.Catalog.ProviderFor(model)!;
+            }
+
+            var view = BuildViewMessagesWithImages();
+            var request = new ModelRequest(
+                model,
+                provider,
+                _systemPrompt,
+                view,
+                specs,
+                SessionId,
+                _effort,
+                MaxOutputTokens: model.MaxOutput > 0 ? model.MaxOutput : null);
+
+            var text = new StringBuilder();
+            var thinking = new StringBuilder();
+            string? signature = null;
+            string? encrypted = null;
+            var calls = new List<PendingToolCall>();
+            string stopReason = "end_turn";
+
+            _lastModelRequestAt = DateTimeOffset.UtcNow;
+            _modelOrSystemChanged = false;
+
+            try
+            {
+                await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    switch (ev)
+                    {
+                        case TextDeltaEvent td:
+                            text.Append(td.Text);
+                            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                                SessionUpdate: "agent_message_chunk",
+                                Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
+                            break;
+                        case ThoughtDeltaEvent th:
+                            thinking.Append(th.Text);
+                            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                                SessionUpdate: "agent_thought_chunk",
+                                Content: new AcpContentBlock("text", Text: th.Text)), ct).ConfigureAwait(false);
+                            break;
+                        case ThinkingCompletedEvent tc:
+                            signature = tc.Signature ?? signature;
+                            encrypted = tc.EncryptedJson ?? encrypted;
+                            break;
+                        case ToolCallStartEvent ts:
+                            EnsureCall(calls, ts.Index).CallId = ts.CallId;
+                            EnsureCall(calls, ts.Index).Name = ts.Name;
+                            break;
+                        case ToolCallArgsDeltaEvent ta:
+                            EnsureCall(calls, ta.Index).Args.Append(ta.ArgumentsDelta);
+                            break;
+                        case ToolCallEndEvent:
+                            break;
+                        case UsageEvent usage:
+                            _lastInputTokens = usage.InputTokens;
+                            _lastOutputTokens = usage.OutputTokens;
+                            break;
+                        case CompletedEvent done:
+                            stopReason = done.StopReason;
+                            break;
+                        case ModelErrorEvent err:
+                            throw new ProviderRequestException(err.Message, errorCode: err.Code, retryable: err.Retryable, retryAfterMs: err.RetryAfterMs);
+                    }
+                }
+            }
+            catch (ProviderRequestException pex)
+            {
+                if (!string.IsNullOrEmpty(pex.Message) && pex.Retryable)
+                {
+                    await _manager.SendRetryEndAsync(SessionId, $"Provider request failed: {pex.Message}", ct).ConfigureAwait(false);
+                }
+
+                throw;
+            }
+
+            var assistantText = text.ToString();
+            var assistantThinking = thinking.Length > 0 ? thinking.ToString() : null;
+            var toolCalls = calls
+                .Where(c => !string.IsNullOrEmpty(c.CallId) || !string.IsNullOrEmpty(c.Name))
+                .Select(c => new SessionToolCall
+                {
+                    CallId = string.IsNullOrEmpty(c.CallId) ? $"call_{_stepCounter}_{c.Index}" : c.CallId,
+                    Name = c.Name,
+                    ArgumentsJson = c.Args.Length == 0 ? "{}" : c.Args.ToString(),
+                })
+                .ToList();
+
+            _store.AppendAssistantMessage(
+                string.IsNullOrEmpty(assistantText) ? null : assistantText,
+                assistantThinking,
+                signature,
+                encrypted,
+                toolCalls.Count > 0 ? toolCalls : null);
+
+            _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+
+            if (toolCalls.Count == 0)
+            {
+                await SendUsageUpdateAsync(ct).ConfigureAwait(false);
+                await SendTitleIfNeededAsync(userPrompt, ct).ConfigureAwait(false);
+                return NormalizeStopReason(stopReason, model);
+            }
+
+            // Execute tool calls sequentially, preserving tool_use/tool_result pairing.
+            for (var i = 0; i < toolCalls.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                await ExecuteToolCallAsync(toolCalls[i], ct).ConfigureAwait(false);
+            }
+
+            _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        }
+
+        await SendTextAsync("\n[Stopped: maximum tool steps reached.]", ct).ConfigureAwait(false);
+        return "max_turn_requests";
+    }
+
+    private static string NormalizeStopReason(string stopReason, ResolvedModel model) => stopReason switch
+    {
+        "max_tokens" => "max_tokens",
+        "refusal" => "refusal",
+        "cancelled" => "cancelled",
+        _ => model is not null ? "end_turn" : "end_turn",
+    };
+
+    private static PendingToolCall EnsureCall(List<PendingToolCall> calls, int index)
+    {
+        while (calls.Count <= index)
+        {
+            calls.Add(new PendingToolCall { Index = calls.Count });
+        }
+
+        return calls[index];
+    }
+
+    private sealed class PendingToolCall
+    {
+        public int Index { get; init; }
+        public string CallId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public StringBuilder Args { get; } = new();
+    }
+
+    private async Task ExecuteToolCallAsync(SessionToolCall call, CancellationToken ct)
+    {
+        JsonElement args;
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(call.ArgumentsJson) ? "{}" : call.ArgumentsJson);
+            args = doc.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            args = AcpJsonContext.ToElement(
+                new Dictionary<string, string>(),
+                AcpJsonContext.Default.DictionaryStringString);
+        }
+
+        var rawInput = args;
+        var hasTool = _registry.TryGet(call.Name, out var tool);
+        var displayName = _svc.Dialect.NormalizeToolName(call.Name, HasPath(args));
+        var title = tool?.Name == "shell"
+            ? $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}"
+            : $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}";
+        var kind = tool?.PermissionAction switch
+        {
+            "read" => "read",
+            "edit" => "edit",
+            "shell" => "execute",
+            "mcp" => "other",
+            _ => "other",
+        };
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call",
+            ToolCallId: call.CallId,
+            Title: title,
+            Kind: kind,
+            Status: "pending",
+            RawInput: rawInput), ct).ConfigureAwait(false);
+
+        if (tool is null)
+        {
+            await CompleteToolCallAsync(call, $"Unknown tool: {call.Name}", isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var action = tool.PermissionAction;
+        var resource = tool.PermissionResource(args, Cwd);
+        var permissionCall = new AcpPermissionToolCall(call.CallId, title, kind, "pending", rawInput);
+
+        PermissionOutcomeKind outcome;
+        try
+        {
+            outcome = await _permissions.AuthorizeAsync(
+                action,
+                resource,
+                call.Name,
+                permissionCall,
+                (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await CompleteToolCallAsync(call, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
+        if (outcome == PermissionOutcomeKind.Cancelled)
+        {
+            await CompleteToolCallAsync(call, "[Permission request cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None).ConfigureAwait(false);
+            throw new OperationCanceledException(ct);
+        }
+
+        if (outcome == PermissionOutcomeKind.Deny)
+        {
+            await CompleteToolCallAsync(call, $"Permission denied: {action} {resource}", isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
+            return;
+        }
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call_update",
+            ToolCallId: call.CallId,
+            Status: "in_progress"), ct).ConfigureAwait(false);
+
+        ToolResult result;
+        try
+        {
+            var invocation = new ToolInvocation
+            {
+                CallId = call.CallId,
+                Arguments = args,
+                SessionId = SessionId,
+                Cwd = Cwd,
+                LogsDirectory = _overflow.LogsDirectory,
+            };
+            result = await tool.ExecuteAsync(invocation, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await CompleteToolCallAsync(call, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            result = new ToolResult($"Tool '{call.Name}' failed: {ex.Message}", IsError: true);
+        }
+
+        var truncated = _truncator.Truncate(result.Output ?? string.Empty);
+        var images = result.Images is { Count: > 0 } ? PrepareImagesForStorage(result.Images) : null;
+        await CompleteToolCallAsync(call, truncated.Text, result.IsError, images, result.RawOutput, ct).ConfigureAwait(false);
+    }
+
+    private async Task CompleteToolCallAsync(
+        SessionToolCall call,
+        string output,
+        bool isError,
+        IReadOnlyList<ImagePart>? images,
+        JsonElement? rawOutput,
+        CancellationToken ct)
+    {
+        _store.AppendToolResult(call.CallId, call.Name, output, isError, ToSessionImages(images));
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call_update",
+            ToolCallId: call.CallId,
+            Status: isError ? "failed" : "completed",
+            ToolContent: [new AcpToolContentItem("content", new AcpContentBlock("text", Text: output))],
+            RawOutput: rawOutput), ct).ConfigureAwait(false);
+    }
+
+    // ---------------- context management ----------------
+
+    private List<ChatMessage> BuildRawMessages()
+    {
+        List<ChatMessage> raw = [.. _store.BuildRawMessages()];
+        // Apply latest compaction: drop summarized ids and prepend summary message.
+        var compaction = _store.Entries.LastOrDefault(e => e.Type == SessionEventTypes.Compaction && e.Id != "");
+        if (compaction is not null && compaction.TargetEventIds is { Count: > 0 })
+        {
+            var summarized = compaction.TargetEventIds.ToHashSet(StringComparer.Ordinal);
+            var kept = raw.Where(m => !summarized.Contains(m.Id)).ToList();
+            var summaryText = compaction.Text ?? compaction.Meta?.GetValueOrDefault("summary") ?? string.Empty;
+            kept.Insert(0, new ChatMessage(
+                compaction.Id,
+                ChatRole.User,
+                [new TextPart($"[Conversation summary of earlier turns]\n{summaryText}")]));
+            raw = kept;
+        }
+
+        return raw;
+    }
+
+    private IReadOnlyList<ChatMessage> BuildViewMessages()
+    {
+        IReadOnlyList<ChatMessage> raw = BuildRawMessages();
+        return _reductions.Count == 0 ? raw : ReductionReplayer.Apply(raw, _reductions);
+    }
+
+    private List<ChatMessage> BuildViewMessagesWithImages()
+    {
+        IReadOnlyList<ChatMessage> view = BuildViewMessages();
+        // Evict oldest images if a request exceeds the per-request image budget.
+        var images = view.SelectMany(m => m.Parts.OfType<ImagePart>()).ToList();
+        if (images.Count > MaxRequestImages)
+        {
+            var evictions = _planner.PlanImageEviction(view, _reductions, MaxRequestImages);
+            foreach (var entry in evictions)
+            {
+                _store.AppendReduction(entry);
+                _reductions.Add(entry);
+            }
+
+            if (evictions.Count > 0)
+            {
+                _lastReductionAt = DateTimeOffset.UtcNow;
+                view = ReductionReplayer.Apply(BuildRawMessages(), _reductions);
+            }
+        }
+
+        // Return a copy with blocked images replaced when configured.
+        var cfg = _svc.Config.Images!;
+        if (cfg.BlockImages)
+        {
+            return view.Select(m => m with
+            {
+                Parts = m.Parts.Select(p => p is ImagePart ? (ContentPart)new TextPart("[image blocked]") : p).ToList(),
+            }).ToList();
+        }
+
+        return view.ToList();
+    }
+
+    private List<ImagePart> PrepareImagesForStorage(IReadOnlyList<ImagePart> images)
+    {
+        var prepared = _images.Prepare(images, out var warning);
+        if (warning is not null)
+        {
+            _svc.Trace.Log("images", warning);
+        }
+
+        return prepared?.ToList() ?? [];
+    }
+
+    private static List<SessionImage>? ToSessionImages(IReadOnlyList<ImagePart>? images)
+    {
+        if (images is null || images.Count == 0)
+        {
+            return null;
+        }
+
+        return images.Select(i => new SessionImage
+        {
+            MimeType = i.MimeType,
+            DataBase64 = Convert.ToBase64String(i.Data),
+        }).ToList();
+    }
+
+    private async Task MaybeAutoReduceAsync(ResolvedModel model, CancellationToken ct)
+    {
+        var cfg = _svc.Config.Compaction!;
+        var window = model.ContextWindow;
+        var trigger = Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
+        var view = BuildViewMessages();
+        var currentTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
+        var gateInput = new CacheGateInput(
+            DateTimeOffset.UtcNow,
+            _lastModelRequestAt,
+            _modelOrSystemChanged,
+            currentTokens,
+            window,
+            _lastReductionAt);
+        if (!_gate.ShouldRunAuto(gateInput))
+        {
+            return;
+        }
+
+        var nearLimit = currentTokens >= trigger * 0.9;
+        var planned = _planner.PlanAuto(view, _reductions, window, nearLimit);
+        foreach (var entry in planned)
+        {
+            _store.AppendReduction(entry);
+            _reductions.Add(entry);
+        }
+
+        if (planned.Count > 0)
+        {
+            _lastReductionAt = DateTimeOffset.UtcNow;
+            _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
+        }
+
+        await Task.CompletedTask;
+    }
+
+    private async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
+    {
+        var cfg = _svc.Config.Compaction!;
+        if (!cfg.Auto)
+        {
+            return false;
+        }
+
+        var window = model.ContextWindow;
+        var trigger = Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
+        var tokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        if (tokens < trigger)
+        {
+            return false;
+        }
+
+        await CompactAsync(manual: false, focus: null, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Summarize the oldest turns with the model and record a compaction entry.</summary>
+    private async Task<string?> CompactAsync(bool manual, string? focus, CancellationToken ct)
+    {
+        if (_model is null)
+        {
+            throw _svc.Dialect.CreateNoModelSelectedError();
+        }
+
+        var model = _model;
+        var provider = _svc.Catalog.ProviderFor(model)
+            ?? throw _svc.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
+        var keep = Math.Max(1, _svc.Config.Compaction!.KeepRecentTokens);
+        var raw = BuildRawMessages();
+        var view = BuildViewMessages();
+
+        // Split at message boundary: keep newest messages within `keep` tokens; summarize the prefix.
+        var cut = view.Count;
+        long recentTokens = 0;
+        for (var i = view.Count - 1; i >= 0; i--)
+        {
+            var t = TokenEstimator.EstimateMessage(view[i]);
+            if (recentTokens + t > keep && cut < view.Count)
+            {
+                break;
+            }
+
+            recentTokens += t;
+            cut = i;
+        }
+
+        var prefix = view.Take(cut).ToList();
+        var summarizedIds = raw.Take(Math.Max(0, cut)).Select(m => m.Id).ToList();
+        if (prefix.Count == 0 || summarizedIds.Count == 0)
+        {
+            var skipped = manual ? "Nothing to compact (nothing old enough outside keepRecentTokens)." : null;
+            return skipped;
+        }
+
+        var beforeTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
+        var compactionId = $"cmp-{Guid.NewGuid():N}"[..12];
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "compaction_update",
+            CompactionId: compactionId,
+            Status: "in_progress"), ct).ConfigureAwait(false);
+
+        var instruction = "You are summarizing an earlier part of a conversation so it can be replaced by this summary. "
+            + "Capture goals, decisions, constraints, file paths, commands, tool results and open issues that matter for continuing the work. Be dense and factual, no preamble."
+            + (focus is { Length: > 0 } ? $" Focus especially on: {focus}." : string.Empty)
+            + (_svc.Config.Compaction.CompactionInstructions is { Length: > 0 } extra ? "\n" + extra : string.Empty);
+
+        var summaryMessages = new List<ChatMessage>(prefix)
+        {
+            new("compact-request", ChatRole.User, [new TextPart("Summarize the conversation so far.")]),
+        };
+
+        var request = new ModelRequest(
+            model,
+            provider,
+            instruction,
+            summaryMessages,
+            [],
+            SessionId,
+            _effort,
+            MaxOutputTokens: Math.Min(8192, Math.Max(1024, model.MaxOutput)));
+
+        var summary = new StringBuilder();
+        try
+        {
+            await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
+            {
+                if (ev is TextDeltaEvent td)
+                {
+                    summary.Append(td.Text);
+                    await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                        SessionUpdate: "compaction_summary_chunk",
+                        CompactionId: compactionId,
+                        Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
+                }
+                else if (ev is ModelErrorEvent err)
+                {
+                    throw new ProviderRequestException(err.Message, errorCode: err.Code, retryable: err.Retryable, retryAfterMs: err.RetryAfterMs);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                SessionUpdate: "compaction_update",
+                CompactionId: compactionId,
+                Status: "failed",
+                Error: ex.Message), CancellationToken.None).ConfigureAwait(false);
+            if (manual)
+            {
+                return _svc.Dialect.FormatCompactionFailed(ex.Message);
+            }
+
+            return null;
+        }
+
+        var summaryText = summary.ToString().Trim();
+        if (summaryText.Length == 0)
+        {
+            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                SessionUpdate: "compaction_update",
+                CompactionId: compactionId,
+                Status: "failed",
+                Error: "empty summary"), CancellationToken.None).ConfigureAwait(false);
+            return manual ? _svc.Dialect.FormatCompactionFailed("empty summary") : null;
+        }
+
+        _store.AppendCompaction(summaryText, beforeTokens, 0, summarizedIds);
+        var afterView = BuildViewMessages();
+        var afterTokens = TokenEstimator.EstimateMessages(afterView, _systemPrompt);
+        _estimatedTokens = afterTokens;
+        _lastReductionAt = DateTimeOffset.UtcNow;
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "compaction_update",
+            CompactionId: compactionId,
+            Status: "completed",
+            Summary: [new AcpCompactionSummaryEntry("text", summaryText)]), ct).ConfigureAwait(false);
+
+        if (manual)
+        {
+            return _svc.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {prefix.Count} messages.");
+        }
+
+        return null;
+    }
+
+    private async Task SendUsageUpdateAsync(CancellationToken ct)
+    {
+        var window = _model?.ContextWindow ?? 200_000;
+        var used = _lastInputTokens > 0 || _lastOutputTokens > 0
+            ? _lastInputTokens + _lastOutputTokens
+            : TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "usage_update",
+            Used: Math.Max(0, used),
+            Size: Math.Max(1, window)), ct).ConfigureAwait(false);
+    }
+
+    private async Task SendTitleIfNeededAsync(string userPrompt, CancellationToken ct)
+    {
+        if (_titleSet)
+        {
+            return;
+        }
+
+        _titleSet = true;
+        var title = TruncateText(userPrompt.Replace('\n', ' ').Trim(), 80);
+        if (title.Length == 0)
+        {
+            title = "New session";
+        }
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "session_info_update",
+            Title: title,
+            UpdatedAt: DateTimeOffset.UtcNow.ToString("O")), ct).ConfigureAwait(false);
+    }
+
+    private async Task SendTextAsync(string text, CancellationToken ct)
+    {
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "agent_message_chunk",
+            Content: new AcpContentBlock("text", Text: text)), ct).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_mcp is not null)
+        {
+            await _mcp.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _store.Dispose();
+    }
+
+    private static string ExtractPromptText(List<AcpContentBlock> blocks) =>
+        blocks.Count == 0
+            ? string.Empty
+            : string.Join("\n", blocks.Where(b => b.Type == "text" && b.Text is not null).Select(b => b.Text));
+
+    private static List<ImagePart> ExtractImages(List<AcpContentBlock> blocks)
+    {
+        var result = new List<ImagePart>();
+        foreach (var block in blocks)
+        {
+            if (block.Type != "image" || string.IsNullOrEmpty(block.Data))
+            {
+                continue;
+            }
+
+            try
+            {
+                var data = Convert.FromBase64String(block.Data);
+                result.Add(new ImagePart(block.MimeType ?? "image/png", data));
+            }
+            catch (FormatException)
+            {
+                // Ignore malformed image blocks.
+            }
+        }
+
+        return result;
+    }
+
+    private static bool HasPath(JsonElement args) =>
+        args.ValueKind == JsonValueKind.Object &&
+        args.TryGetProperty("path", out var path) &&
+        path.ValueKind == JsonValueKind.String;
+
+    private static string? GetString(JsonElement args, string name)
+    {
+        if (args.ValueKind == JsonValueKind.Object &&
+            args.TryGetProperty(name, out var prop) &&
+            prop.ValueKind == JsonValueKind.String)
+        {
+            return prop.GetString();
+        }
+
+        return null;
+    }
+
+    private static string TruncateText(string text, int max)
+    {
+        if (text.Length <= max)
+        {
+            return text;
+        }
+
+        return text[..max] + "…";
+    }
+}

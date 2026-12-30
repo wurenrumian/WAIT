@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
+using Wait.Cli.Providers;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
@@ -15,19 +17,32 @@ public sealed record SessionLaunchContext(
     string? RequestedModel);
 
 /// <summary>
-/// Manages ACP sessions, serialized per-session turns, cancellation, dialect slash commands,
-/// and M0 interactive probe commands (perm / slow / /model / /context).
+/// ACP session lifecycle: initialize, session/new (MCP + store + model selection),
+/// session/prompt (real tool loop or M0 probe mode), session/cancel, session/set_model, session/load.
 /// </summary>
-public sealed class SessionManager
+public sealed class SessionManager : IAsyncDisposable
 {
+    private readonly SessionServices? _svc;
     private readonly IAcpDialect _dialect;
-    private readonly OmpCompatSnapshot _compat;
+    private readonly OmpCompatSnapshot? _compat;
     private readonly SessionLaunchContext _launch;
     private readonly TraceLogger _trace;
-    private readonly ConcurrentDictionary<string, SessionState> _sessions = new();
+    private readonly ConcurrentDictionary<string, SessionRuntime> _runtimes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ProbeSession> _probes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PendingPrompt> _pending = new(StringComparer.Ordinal);
     private JsonRpcPeer? _peer;
     private int _sessionSeq;
 
+    /// <summary>Real runtime constructor (M1+).</summary>
+    public SessionManager(SessionServices services)
+    {
+        _svc = services;
+        _dialect = services.Dialect;
+        _launch = services.Launch;
+        _trace = services.Trace;
+    }
+
+    /// <summary>M0 probe constructor (no config/model clients); keeps legacy tests &amp; WAIT_M0_PROBE=1 path.</summary>
     public SessionManager(
         IAcpDialect dialect,
         OmpCompatSnapshot compat,
@@ -42,16 +57,23 @@ public sealed class SessionManager
 
     public void AttachPeer(JsonRpcPeer peer) => _peer = peer;
 
-    public Task<JsonElement> HandleRequestAsync(string method, JsonElement? parameters, CancellationToken ct)
+    public async Task<JsonElement> HandleRequestAsync(string method, JsonElement? parameters, CancellationToken ct)
     {
-        return method switch
+        switch (method)
         {
-            "initialize" => Task.FromResult(HandleInitialize(parameters)),
-            "session/new" => Task.FromResult(HandleSessionNew(parameters)),
-            "session/prompt" => HandleSessionPromptAsync(parameters, ct),
-            "session/set_model" => Task.FromResult(HandleSetModel(parameters)),
-            _ => throw new JsonRpcException(-32601, $"Method not found: {method}"),
-        };
+            case "initialize":
+                return HandleInitialize(parameters);
+            case "session/new":
+                return await HandleSessionNewAsync(parameters, ct).ConfigureAwait(false);
+            case "session/prompt":
+                return await HandleSessionPromptAsync(parameters, ct).ConfigureAwait(false);
+            case "session/set_model":
+                return HandleSetModel(parameters);
+            case "session/load":
+                return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
+            default:
+                throw new JsonRpcException(-32601, $"Method not found: {method}");
+        }
     }
 
     public void HandleNotification(string method, JsonElement? parameters)
@@ -59,10 +81,20 @@ public sealed class SessionManager
         if (method == "session/cancel" && parameters is not null)
         {
             var cancelParams = parameters.Value.Deserialize(AcpJsonContext.Default.SessionCancelParams);
-            if (cancelParams is not null && _sessions.TryGetValue(cancelParams.SessionId, out var session))
+            if (cancelParams is null)
             {
-                _trace.Log("session", $"Cancelling active turn for {cancelParams.SessionId}");
-                session.CancelActiveTurn();
+                return;
+            }
+
+            _trace.Log("session", $"Cancelling active turn for {cancelParams.SessionId}");
+            if (_runtimes.TryGetValue(cancelParams.SessionId, out var runtime))
+            {
+                runtime.CancelActiveTurn();
+            }
+
+            if (_probes.TryGetValue(cancelParams.SessionId, out var probe))
+            {
+                probe.CancelActiveTurn();
             }
         }
     }
@@ -79,47 +111,82 @@ public sealed class SessionManager
             ProtocolVersion: _dialect.ProtocolVersion,
             AgentInfo: new AcpAgentInfo("wait", _dialect.AdvertisedVersion),
             AgentCapabilities: new AcpAgentCapabilities(
-                LoadSession: false,
+                LoadSession: _svc is not null,
                 McpCapabilities: new AcpMcpCapabilities(Http: true, Sse: false)));
 
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.InitializeResponse);
     }
 
-    private JsonElement HandleSessionNew(JsonElement? parameters)
+    private async Task<JsonElement> HandleSessionNewAsync(JsonElement? parameters, CancellationToken ct)
     {
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionNewParams);
         var cwd = req?.Cwd ?? Environment.CurrentDirectory;
-        var sessionId = $"w8-s{Interlocked.Increment(ref _sessionSeq)}-{Guid.NewGuid():N}"[..18];
+        if (_svc is null)
+        {
+            return HandleProbeSessionNew(req, cwd);
+        }
 
-        var availableModels = BuildAvailableModels();
-        var selectedModel = ResolveInitialModel(availableModels);
-
-        var session = new SessionState(sessionId, cwd, selectedModel, availableModels, req?.McpServers ?? []);
-        _sessions[sessionId] = session;
+        var runtime = await SessionRuntime.OpenAsync(
+            _svc,
+            this,
+            cwd,
+            existingSessionId: null,
+            req?.McpServers ?? [],
+            ct).ConfigureAwait(false);
+        _runtimes[runtime.SessionId] = runtime;
 
         _trace.Log(
             "session",
-            $"session/new id={sessionId} cwd={cwd} model={selectedModel} models={availableModels.Count} incomingMcp={session.IncomingMcpServers.Count}");
+            $"session/new id={runtime.SessionId} cwd={cwd} model={runtime.ModelId} models={runtime.Catalog.Models.Count} incomingMcp={req?.McpServers?.Count ?? 0}");
 
+        var available = BuildAvailableModels(runtime.Catalog);
+        var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
-            SessionId: sessionId,
-            Models: new AcpModelsState(availableModels, selectedModel));
+            SessionId: runtime.SessionId,
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+
+        try
+        {
+            await SendUpdateRawAsync(
+                runtime.SessionId,
+                new AcpSessionUpdate(
+                    SessionUpdate: "available_commands_update",
+                    AvailableCommands: runtime.BuildAvailableCommands().ToList()),
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _trace.Log("warn", $"available_commands_update failed: {ex.Message}");
+        }
 
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
 
-    private JsonElement HandleSetModel(JsonElement? parameters)
+    private async Task<JsonElement> HandleSessionLoadAsync(JsonElement? parameters, CancellationToken ct)
     {
-        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModelParams)
-            ?? throw new JsonRpcException(-32602, "Invalid session/set_model params.");
-
-        var session = GetSessionOrThrow(req.SessionId);
-        if (!session.TrySetModel(req.ModelId))
+        if (_svc is null)
         {
-            throw _dialect.CreateUnknownAcpModelError(req.ModelId);
+            throw _dialect.CreateUnsupportedSessionError("session/load");
         }
 
-        return AcpJsonContext.ToElement(new SessionSetModelResponse(session.CurrentModelId), AcpJsonContext.Default.SessionSetModelResponse);
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionLoadParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/load params.");
+
+        var runtime = await SessionRuntime.OpenAsync(
+            _svc,
+            this,
+            req.Cwd ?? Environment.CurrentDirectory,
+            req.SessionId,
+            req.McpServers ?? [],
+            ct).ConfigureAwait(false);
+        _runtimes[runtime.SessionId] = runtime;
+
+        var available = BuildAvailableModels(runtime.Catalog);
+        var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
+        var response = new SessionNewResponse(
+            SessionId: runtime.SessionId,
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+        return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
 
     private async Task<JsonElement> HandleSessionPromptAsync(JsonElement? parameters, CancellationToken peerCt)
@@ -127,7 +194,183 @@ public sealed class SessionManager
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionPromptParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/prompt params.");
 
-        var session = GetSessionOrThrow(req.SessionId);
+        if (_svc is null)
+        {
+            return await HandleProbePromptAsync(req, peerCt).ConfigureAwait(false);
+        }
+
+        if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+        {
+            throw _dialect.CreateUnsupportedSessionError(req.SessionId);
+        }
+
+        if (!runtime.TryBeginTurn(peerCt, out var turnCts))
+        {
+            throw _dialect.CreateSessionBusyError();
+        }
+
+        _pending[req.SessionId] = new PendingPrompt(turnCts);
+        try
+        {
+            var stopReason = await runtime.ExecuteTurnAsync(req.Prompt ?? [], turnCts.Token).ConfigureAwait(false);
+            return AcpJsonContext.ToElement(
+                new SessionPromptResponse(stopReason),
+                AcpJsonContext.Default.SessionPromptResponse);
+        }
+        catch (OperationCanceledException) when (turnCts.IsCancellationRequested && !peerCt.IsCancellationRequested)
+        {
+            return AcpJsonContext.ToElement(
+                new SessionPromptResponse("cancelled"),
+                AcpJsonContext.Default.SessionPromptResponse);
+        }
+        catch (MissingApiKeyException mk)
+        {
+            throw _dialect.CreateNoApiKeyError(mk.ProviderName);
+        }
+        catch (ProviderRequestException pr)
+        {
+            throw _dialect.CreateProviderRequestFailedError(pr.Message, pr.RetryAfterMs);
+        }
+        finally
+        {
+            _pending.TryRemove(req.SessionId, out _);
+            runtime.EndTurn(turnCts);
+        }
+    }
+
+    private JsonElement HandleSetModel(JsonElement? parameters)
+    {
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModelParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/set_model params.");
+
+        if (_svc is not null)
+        {
+            if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+            {
+                throw _dialect.CreateUnsupportedSessionError(req.SessionId);
+            }
+
+            if (!runtime.TrySetModel(req.ModelId))
+            {
+                throw _dialect.CreateUnknownAcpModelError(req.ModelId);
+            }
+
+            return AcpJsonContext.ToElement(new SessionSetModelResponse(runtime.ModelId), AcpJsonContext.Default.SessionSetModelResponse);
+        }
+
+        var probe = GetProbeOrThrow(req.SessionId);
+        if (!probe.TrySetModel(req.ModelId))
+        {
+            throw _dialect.CreateUnknownAcpModelError(req.ModelId);
+        }
+
+        return AcpJsonContext.ToElement(new SessionSetModelResponse(probe.CurrentModelId), AcpJsonContext.Default.SessionSetModelResponse);
+    }
+
+    private static List<AcpModelInfo> BuildAvailableModels(ModelCatalog catalog) =>
+        catalog.Models
+            .Select(m => new AcpModelInfo(m.Id, m.Name, $"{m.Api} · {m.ContextWindow / 1000}k"))
+            .ToList();
+
+    // ---------------- bridge used by SessionRuntime ----------------
+
+    internal ValueTask SendUpdateRawAsync(string sessionId, AcpSessionUpdate update, CancellationToken ct)
+    {
+        if (_peer is null)
+        {
+            throw new InvalidOperationException("Peer not attached.");
+        }
+
+        return _peer.SendNotificationAsync(
+            "session/update",
+            new SessionUpdateNotification(sessionId, update),
+            AcpJsonContext.Default.SessionUpdateNotification,
+            ct);
+    }
+
+    internal Task<RequestPermissionResponse> RequestPermissionAsync(
+        string sessionId,
+        RequestPermissionParams request,
+        CancellationToken ct)
+    {
+        if (_peer is null)
+        {
+            throw new InvalidOperationException("Peer not attached.");
+        }
+
+        var withSession = request with { SessionId = sessionId };
+        return _peer.SendRequestAsync(
+            "session/request_permission",
+            withSession,
+            AcpJsonContext.Default.RequestPermissionParams,
+            AcpJsonContext.Default.RequestPermissionResponse,
+            ct);
+    }
+
+    internal async Task SendRetryEndAsync(string sessionId, string finalError, CancellationToken ct)
+    {
+        if (_peer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _peer.SendNotificationAsync(
+                "_omp/retry/end",
+                new OmpRetryEndParams(false, finalError),
+                AcpJsonContext.Default.OmpRetryEndParams,
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var runtime in _runtimes.Values)
+        {
+            try
+            {
+                await runtime.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _trace.Log("warn", $"session dispose failed: {ex.Message}");
+            }
+        }
+
+        _runtimes.Clear();
+    }
+
+    private sealed record PendingPrompt(CancellationTokenSource TurnCts);
+
+    // ---------------- M0 probe mode (legacy tests / WAIT_M0_PROBE=1) ----------------
+
+    private readonly ConcurrentDictionary<string, List<AcpModelInfo>> _probeModels = new();
+    private List<AcpModelInfo> _probeModelList = [];
+
+    private JsonElement HandleProbeSessionNew(SessionNewParams? req, string cwd)
+    {
+        var sessionId = $"w8-s{Interlocked.Increment(ref _sessionSeq)}-{Guid.NewGuid():N}"[..18];
+        var availableModels = BuildProbeModels();
+        var selectedModel = ResolveProbeInitialModel(availableModels);
+        var session = new ProbeSession(sessionId, cwd, selectedModel, availableModels, req?.McpServers ?? []);
+        _probes[sessionId] = session;
+        _trace.Log(
+            "session",
+            $"session/new(probe) id={sessionId} cwd={cwd} model={selectedModel} models={availableModels.Count}");
+
+        var response = new SessionNewResponse(
+            SessionId: sessionId,
+            Models: new AcpModelsState(availableModels, selectedModel));
+        return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
+    }
+
+    private async Task<JsonElement> HandleProbePromptAsync(SessionPromptParams req, CancellationToken peerCt)
+    {
+        var session = GetProbeOrThrow(req.SessionId);
         if (!session.TryBeginTurn(peerCt, out var turnCts))
         {
             throw _dialect.CreateSessionBusyError();
@@ -135,10 +378,9 @@ public sealed class SessionManager
 
         try
         {
-            var promptText = ExtractPromptText(req.Prompt).Trim();
+            var promptText = ExtractPromptText(req.Prompt ?? []).Trim();
             session.RecordUserTurn(promptText);
-
-            var stopReason = await ExecuteTurnAsync(session, promptText, turnCts.Token).ConfigureAwait(false);
+            var stopReason = await ExecuteProbeTurnAsync(session, promptText, turnCts.Token).ConfigureAwait(false);
             return AcpJsonContext.ToElement(
                 new SessionPromptResponse(stopReason),
                 AcpJsonContext.Default.SessionPromptResponse);
@@ -155,9 +397,8 @@ public sealed class SessionManager
         }
     }
 
-    private async Task<string> ExecuteTurnAsync(SessionState session, string promptText, CancellationToken ct)
+    private async Task<string> ExecuteProbeTurnAsync(ProbeSession session, string promptText, CancellationToken ct)
     {
-        // Dialect slash command: /model <id>
         if (promptText.StartsWith("/model", StringComparison.Ordinal))
         {
             var arg = promptText.Length > 6 ? promptText[6..].Trim() : string.Empty;
@@ -167,14 +408,13 @@ public sealed class SessionManager
                     ? _dialect.FormatModelSetReply(session.CurrentModelId)
                     : _dialect.FormatUnknownModelReply(arg);
 
-            await SendTextChunkAsync(session.SessionId, reply, ct).ConfigureAwait(false);
+            await SendUpdateRawAsync(session.SessionId, TextChunk(reply), ct).ConfigureAwait(false);
             return "end_turn";
         }
 
-        // Dialect slash command: /context
         if (promptText.Equals("/context", StringComparison.Ordinal))
         {
-            var window = FindModelContextWindow(session.CurrentModelId);
+            var window = FindProbeContextWindow(session.CurrentModelId);
             var systemTokens = 1200L;
             var historyTokens = Math.Max(64L, session.EstimatedHistoryTokens);
             var reserve = Math.Max(16384L, (long)(window * 0.15));
@@ -187,30 +427,27 @@ public sealed class SessionManager
                 new ContextCategory("Free", free),
             ]);
 
-            await SendTextChunkAsync(session.SessionId, report, ct).ConfigureAwait(false);
+            await SendUpdateRawAsync(session.SessionId, TextChunk(report), ct).ConfigureAwait(false);
             return "end_turn";
         }
 
-        // M0 probe trigger: "perm" tests full-duplex reverse session/request_permission + cancel safety.
         if (promptText.Equals("perm", StringComparison.OrdinalIgnoreCase))
         {
             return await RunPermissionProbeAsync(session, ct).ConfigureAwait(false);
         }
 
-        // M0 probe trigger: "slow" tests multi-chunk streaming + session/cancel interruption.
         if (promptText.Equals("slow", StringComparison.OrdinalIgnoreCase))
         {
             for (var i = 1; i <= 10; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                await SendTextChunkAsync(session.SessionId, $"[slow chunk {i}/10]\n", ct).ConfigureAwait(false);
+                await SendUpdateRawAsync(session.SessionId, TextChunk($"[slow chunk {i}/10]\n"), ct).ConfigureAwait(false);
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
 
             return "end_turn";
         }
 
-        // Default M0 echo streaming response (proves ACP roundtrip before M1 provider clients arrive).
         var chunks = new[]
         {
             $"[w8 M0 probe | model={session.CurrentModelId}] ",
@@ -221,13 +458,13 @@ public sealed class SessionManager
         foreach (var chunk in chunks)
         {
             ct.ThrowIfCancellationRequested();
-            await SendTextChunkAsync(session.SessionId, chunk, ct).ConfigureAwait(false);
+            await SendUpdateRawAsync(session.SessionId, TextChunk(chunk), ct).ConfigureAwait(false);
         }
 
         return "end_turn";
     }
 
-    private async Task<string> RunPermissionProbeAsync(SessionState session, CancellationToken ct)
+    private async Task<string> RunPermissionProbeAsync(ProbeSession session, CancellationToken ct)
     {
         if (_peer is null)
         {
@@ -239,7 +476,7 @@ public sealed class SessionManager
             new Dictionary<string, string> { ["command"] = "echo w8-probe" },
             AcpJsonContext.Default.DictionaryStringString);
 
-        await SendUpdateAsync(
+        await SendUpdateRawAsync(
             session.SessionId,
             new AcpSessionUpdate(
                 SessionUpdate: "tool_call",
@@ -277,7 +514,7 @@ public sealed class SessionManager
                 ExitCode: approved ? 0 : 1),
             AcpJsonContext.Default.ShellRawOutput);
 
-        await SendUpdateAsync(
+        await SendUpdateRawAsync(
             session.SessionId,
             new AcpSessionUpdate(
                 SessionUpdate: "tool_call_update",
@@ -286,41 +523,20 @@ public sealed class SessionManager
                 RawOutput: rawOutput),
             ct).ConfigureAwait(false);
 
-        await SendTextChunkAsync(
+        await SendUpdateRawAsync(
             session.SessionId,
-            $"Permission outcome: {permResp.Outcome.Outcome} ({permResp.Outcome.OptionId ?? "none"}).",
+            TextChunk($"Permission outcome: {permResp.Outcome.Outcome} ({permResp.Outcome.OptionId ?? "none"})."),
             ct).ConfigureAwait(false);
 
         return "end_turn";
     }
 
-    private ValueTask SendTextChunkAsync(string sessionId, string text, CancellationToken ct)
-    {
-        return SendUpdateAsync(
-            sessionId,
-            new AcpSessionUpdate(
-                SessionUpdate: "agent_message_chunk",
-                Content: new AcpContentBlock("text", Text: text)),
-            ct);
-    }
+    private static AcpSessionUpdate TextChunk(string text) =>
+        new(SessionUpdate: "agent_message_chunk", Content: new AcpContentBlock("text", Text: text));
 
-    private ValueTask SendUpdateAsync(string sessionId, AcpSessionUpdate update, CancellationToken ct)
+    private ProbeSession GetProbeOrThrow(string sessionId)
     {
-        if (_peer is null)
-        {
-            throw new InvalidOperationException("Peer not attached.");
-        }
-
-        return _peer.SendNotificationAsync(
-            "session/update",
-            new SessionUpdateNotification(sessionId, update),
-            AcpJsonContext.Default.SessionUpdateNotification,
-            ct);
-    }
-
-    private SessionState GetSessionOrThrow(string sessionId)
-    {
-        if (!_sessions.TryGetValue(sessionId, out var session))
+        if (!_probes.TryGetValue(sessionId, out var session))
         {
             throw _dialect.CreateUnsupportedSessionError(sessionId);
         }
@@ -328,47 +544,55 @@ public sealed class SessionManager
         return session;
     }
 
-    private List<AcpModelInfo> BuildAvailableModels()
+    private List<AcpModelInfo> BuildProbeModels()
     {
-        if (_compat.Models.Count > 0)
+        if (_compat is { Models.Count: > 0 })
         {
             return _compat.Models
                 .Select(m => new AcpModelInfo(m.FullId, m.Name, $"{m.Api} · {m.ContextWindow / 1000}k"))
                 .ToList();
         }
 
-        return
-        [
-            new AcpModelInfo("wait/echo-stub", "WAIT M0 Echo Stub", "Local ACP probe model"),
-        ];
+        return [new AcpModelInfo("wait/echo-stub", "WAIT M0 Echo Stub", "Local ACP probe model")];
     }
 
-    private string ResolveInitialModel(List<AcpModelInfo> available)
+    private string ResolveProbeInitialModel(List<AcpModelInfo> available)
     {
-        var candidates = new[] { _launch.RequestedModel, _compat.DefaultModelId };
+        var candidates = new[] { _launch.RequestedModel, _compat?.DefaultModelId };
         foreach (var candidate in candidates)
         {
-            if (string.IsNullOrWhiteSpace(candidate)) continue;
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+
             var exact = available.FirstOrDefault(m => m.ModelId.Equals(candidate, StringComparison.OrdinalIgnoreCase));
-            if (exact is not null) return exact.ModelId;
+            if (exact is not null)
+            {
+                return exact.ModelId;
+            }
         }
 
         return available[0].ModelId;
     }
 
-    private long FindModelContextWindow(string modelId)
+    private long FindProbeContextWindow(string modelId)
     {
-        var found = _compat.Models.FirstOrDefault(m => m.FullId.Equals(modelId, StringComparison.OrdinalIgnoreCase));
+        var found = _compat?.Models.FirstOrDefault(m => m.FullId.Equals(modelId, StringComparison.OrdinalIgnoreCase));
         return found?.ContextWindow ?? 200_000;
     }
 
     private static string ExtractPromptText(List<AcpContentBlock> blocks)
     {
-        if (blocks.Count == 0) return string.Empty;
+        if (blocks.Count == 0)
+        {
+            return string.Empty;
+        }
+
         return string.Join("\n", blocks.Where(b => b.Type == "text" && b.Text is not null).Select(b => b.Text));
     }
 
-    private sealed class SessionState
+    private sealed class ProbeSession
     {
         private readonly Lock _turnLock = new();
         private readonly List<AcpModelInfo> _models;
@@ -380,7 +604,7 @@ public sealed class SessionManager
         public List<AcpMcpServer> IncomingMcpServers { get; }
         public long EstimatedHistoryTokens { get; private set; }
 
-        public SessionState(
+        public ProbeSession(
             string sessionId,
             string cwd,
             string initialModelId,

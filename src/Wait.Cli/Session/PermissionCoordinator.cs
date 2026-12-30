@@ -1,0 +1,111 @@
+using Wait.Cli.Config;
+using Wait.Cli.Protocol;
+using Wait.Cli.Transport;
+
+namespace Wait.Cli.Session;
+
+public enum PermissionOutcomeKind
+{
+    Allow,
+    Deny,
+    Cancelled,
+}
+
+/// <summary>
+/// Evaluates the ordered PermissionEngine, remembers session-level allow_always / reject_always,
+/// and asks the host via ACP session/request_permission when needed.
+/// </summary>
+public sealed class PermissionCoordinator
+{
+    private readonly PermissionEngine _engine;
+    private readonly HashSet<string> _alwaysAllow = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _alwaysReject = new(StringComparer.Ordinal);
+
+    public PermissionCoordinator(PermissionEngine engine)
+    {
+        _engine = engine;
+    }
+
+    private static string CacheKey(string action, string toolName) => action + "\u0000" + toolName;
+
+    public async Task<PermissionOutcomeKind> AuthorizeAsync(
+        string action,
+        string resource,
+        string toolName,
+        AcpPermissionToolCall toolCall,
+        Func<RequestPermissionParams, CancellationToken, Task<RequestPermissionResponse>> askHost,
+        CancellationToken ct)
+    {
+        var effect = _engine.Evaluate(action, resource);
+        if (effect == PermissionEffect.Allow)
+        {
+            return PermissionOutcomeKind.Allow;
+        }
+
+        if (effect == PermissionEffect.Deny)
+        {
+            return PermissionOutcomeKind.Deny;
+        }
+
+        var key = CacheKey(action, toolName);
+        if (_alwaysAllow.Contains(key))
+        {
+            return PermissionOutcomeKind.Allow;
+        }
+
+        if (_alwaysReject.Contains(key))
+        {
+            return PermissionOutcomeKind.Deny;
+        }
+
+        var request = new RequestPermissionParams(
+            SessionId: string.Empty,
+            ToolCall: toolCall,
+            Options:
+            [
+                new AcpPermissionOption("allow_once", "Allow once", "allow_once"),
+                new AcpPermissionOption("allow_always", "Always allow", "allow_always"),
+                new AcpPermissionOption("reject_once", "Reject", "reject_once"),
+                new AcpPermissionOption("reject_always", "Always reject", "reject_always"),
+            ]);
+
+        RequestPermissionResponse response;
+        try
+        {
+            response = await askHost(request, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return PermissionOutcomeKind.Cancelled;
+        }
+        catch (JsonRpcException)
+        {
+            return PermissionOutcomeKind.Cancelled;
+        }
+
+        if (response.Outcome.Outcome != "selected")
+        {
+            return PermissionOutcomeKind.Cancelled;
+        }
+
+        var optionId = response.Outcome.OptionId ?? string.Empty;
+        switch (optionId)
+        {
+            case "allow_once":
+                return PermissionOutcomeKind.Allow;
+            case "allow_always":
+                _alwaysAllow.Add(key);
+                return PermissionOutcomeKind.Allow;
+            case "reject_always":
+                _alwaysReject.Add(key);
+                return PermissionOutcomeKind.Deny;
+            case "reject_once":
+                return PermissionOutcomeKind.Deny;
+            default:
+                // Unknown option: allow only if it looks like an allow option.
+                return optionId.StartsWith("allow", StringComparison.OrdinalIgnoreCase)
+                    ? PermissionOutcomeKind.Allow
+                    : PermissionOutcomeKind.Deny;
+        }
+    }
+}

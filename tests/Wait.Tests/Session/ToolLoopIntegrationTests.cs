@@ -1,0 +1,201 @@
+using System.Text.Json;
+using Wait.Tests.Support;
+using Xunit;
+
+namespace Wait.Tests.Session;
+
+public sealed class ToolLoopIntegrationTests
+{
+    private static string PromptJson(int id, string sessionId, string text) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id,
+            method = "session/prompt",
+            @params = new
+            {
+                sessionId,
+                prompt = new[] { new { type = "text", text } },
+            },
+        });
+
+    private static string PermissionResponse(string rawId, string optionId)
+    {
+        using var doc = JsonDocument.Parse(rawId);
+        return JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = doc.RootElement.Clone(),
+            result = new { outcome = new { outcome = "selected", optionId } },
+        });
+    }
+
+    private static string CancelJson(string sessionId) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            method = "session/cancel",
+            @params = new { sessionId },
+        });
+
+    [Fact]
+    public async Task TextTurn_StreamsMessage_ReportsUsageAndTitle()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Hello from fake model"));
+        await h.SendAsync(PromptJson(3, sid, "hi there"));
+        var res = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("Hello from fake model", res.Text);
+        Assert.Equal("end_turn", res.StopReason);
+        Assert.Contains(res.Updates, u => u.GetProperty("sessionUpdate").GetString() == "usage_update");
+        Assert.Contains(res.Updates, u => u.GetProperty("sessionUpdate").GetString() == "session_info_update");
+        Assert.Single(h.ModelServer.Requests);
+        Assert.Contains("hi there", h.ModelServer.Requests[0].Body);
+    }
+
+    [Fact]
+    public async Task ToolLoop_Shell_AskPermissionAllowOnce_ExecutesThenFinishes()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_1", "shell", JsonSerializer.Serialize(new { command = "echo hello-from-tool" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Done."));
+
+        await h.SendAsync(PromptJson(3, sid, "run echo"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        var permId = perm.RootElement.GetProperty("id").GetRawText();
+        await h.SendAsync(PermissionResponse(permId, "allow_once"));
+
+        var res = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("Done.", res.Text);
+        Assert.Equal("end_turn", res.StopReason);
+        Assert.Contains(res.Updates, u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
+            u.GetProperty("status").GetString() == "completed" &&
+            u.GetProperty("rawOutput").GetProperty("stdout").GetString()!.Contains("hello-from-tool", StringComparison.Ordinal));
+
+        Assert.True(h.ModelServer.Requests.Count >= 2, "model should be called again with the tool result");
+        Assert.Contains("call_1", h.ModelServer.Requests[1].Body);
+        Assert.Contains("hello-from-tool", h.ModelServer.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task ToolLoop_PermissionReject_ReturnsDeniedResultToModel()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_deny", "shell", JsonSerializer.Serialize(new { command = "echo nope" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Refused."));
+
+        await h.SendAsync(PromptJson(4, sid, "run nope"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        var permId = perm.RootElement.GetProperty("id").GetRawText();
+        await h.SendAsync(PermissionResponse(permId, "reject_once"));
+
+        var res = await h.ReadPromptResultAsync(4);
+        Assert.Equal("Refused.", res.Text);
+        Assert.True(h.ModelServer.Requests.Count >= 2);
+        Assert.Contains("Permission denied", h.ModelServer.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task CancelWhilePermissionPending_ReturnsCancelledWithoutDeadlock()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_wait", "shell", JsonSerializer.Serialize(new { command = "echo wait" })));
+
+        await h.SendAsync(PromptJson(5, sid, "run wait"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        await h.SendAsync(CancelJson(sid));
+
+        using var resp = await h.ReadUntilIdAsync(5);
+        Assert.Equal("cancelled", resp.RootElement.GetProperty("result").GetProperty("stopReason").GetString());
+    }
+
+    [Fact]
+    public async Task WriteTool_RunsWithoutPrompt_AndTitleIsNormalizedToWrite()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_w", "write", JsonSerializer.Serialize(new { path = "note.txt", content = "hello write" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Wrote it."));
+
+        await h.SendAsync(PromptJson(6, sid, "write a file"));
+        var res = await h.ReadPromptResultAsync(6);
+
+        Assert.Equal("Wrote it.", res.Text);
+        Assert.Contains(res.Updates, u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call" &&
+            (u.GetProperty("title").GetString() ?? string.Empty).StartsWith("Write:", StringComparison.Ordinal));
+        var written = Path.Combine(h.WorkDirectory, "note.txt");
+        Assert.True(File.Exists(written));
+        Assert.Equal("hello write", await File.ReadAllTextAsync(written));
+    }
+
+    [Fact]
+    public async Task SlashContext_ReportsWindow_AndShakeReplies()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(7, sid, "hello"));
+        var first = await h.ReadPromptResultAsync(7);
+        Assert.Equal("ok", first.Text);
+
+        await h.SendAsync(PromptJson(8, sid, "/context"));
+        var ctx = await h.ReadPromptResultAsync(8);
+        Assert.StartsWith("Context window: 200000 tokens (", ctx.Text);
+        Assert.Matches(
+            @"^Context window: (\d+) tokens \((\d+)% used\)$",
+            ctx.Text.Split('\n')[0]);
+
+        await h.SendAsync(PromptJson(9, sid, "/shake"));
+        var shake = await h.ReadPromptResultAsync(9);
+        Assert.True(shake.Text.StartsWith("Nothing to shake.", StringComparison.Ordinal) ||
+                    shake.Text.StartsWith("Shaken:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ManualCompact_SummarizesOlderTurns_AndNextRequestCarriesSummary()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"compaction\": { \"keepRecentTokens\": 1 }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("SENTINEL-OLD-CONTENT first answer"));
+        await h.SendAsync(PromptJson(10, sid, "first question SENTINEL-OLD-CONTENT"));
+        var first = await h.ReadPromptResultAsync(10);
+        Assert.Contains("first answer", first.Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("SUMMARY-ABCD"));
+        await h.SendAsync(PromptJson(11, sid, "/compact"));
+        var compact = await h.ReadPromptResultAsync(11);
+        Assert.StartsWith("Compaction complete. Tokens: ", compact.Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("after compaction"));
+        await h.SendAsync(PromptJson(12, sid, "next question"));
+        var next = await h.ReadPromptResultAsync(12);
+        Assert.Equal("after compaction", next.Text);
+
+        var lastBody = h.ModelServer.Requests[^1].Body;
+        Assert.Contains("Conversation summary", lastBody);
+        Assert.Contains("SUMMARY-ABCD", lastBody);
+    }
+}
