@@ -1,0 +1,535 @@
+using Wait.Cli.Config;
+using Xunit;
+
+namespace Wait.Tests.Config;
+
+public sealed class ConfigLoaderTests
+{
+    private sealed class TempEnv : IDisposable
+    {
+        public string Root { get; }
+        public string Home { get; }
+        public string Cwd { get; }
+        public string OmpDir { get; }
+        public Dictionary<string, string> Env { get; }
+
+        public TempEnv()
+        {
+            Root = Path.Combine(Path.GetTempPath(), "wait-tests-" + Guid.NewGuid().ToString("N"));
+            Home = Path.Combine(Root, "home");
+            Cwd = Path.Combine(Root, "proj");
+            OmpDir = Path.Combine(Root, "omp");
+            Directory.CreateDirectory(Home);
+            Directory.CreateDirectory(Cwd);
+            Directory.CreateDirectory(OmpDir);
+            Env = new Dictionary<string, string>
+            {
+                ["HOME"] = Home,
+                ["USERPROFILE"] = Home,
+                ["PI_CODING_AGENT_DIR"] = OmpDir,
+            };
+        }
+
+        public void WriteProject(string subDir, string jsonc)
+        {
+            var dir = subDir.Length == 0 ? Cwd : Path.Combine(Cwd, subDir);
+            Directory.CreateDirectory(Path.Combine(dir, ".wait"));
+            File.WriteAllText(Path.Combine(dir, ".wait", "config.jsonc"), jsonc);
+        }
+
+        public void WriteUser(string jsonc)
+        {
+            var dir = Path.Combine(Home, ".config", "wait");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "config.jsonc"), jsonc);
+        }
+
+        public ConfigLoadResult Load(string? cwd = null, string? overlay = null, string? managed = null)
+        {
+            return ConfigLoader.Load(new ConfigLoadOptions(
+                Cwd: cwd ?? Cwd,
+                OverlayPath: overlay,
+                OmpAgentDir: OmpDir,
+                Env: Env,
+                ManagedPath: managed));
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Root, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    [Fact]
+    public void Jsonc_CommentsAndTrailingCommas_Parsed()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              // line comment
+              "model": "magpie/p1",
+              /* block comment */
+              "compaction": {
+                "auto": false,
+                "keepRecentTokens": 1234,
+              },
+            }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal("magpie/p1", result.Config.Model);
+        Assert.False(result.Config.Compaction!.Auto);
+        Assert.Equal(1234, result.Config.Compaction.KeepRecentTokens);
+        Assert.Empty(result.Warnings);
+        var source = Assert.Single(result.Sources);
+        Assert.Equal("project", source.Layer);
+    }
+
+    [Fact]
+    public void EmptyAndCommentOnlyFiles_AreEmptyObjects()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", "   \n\t\n");
+        var result = t.Load();
+        Assert.Null(result.Config.Model);
+        Assert.Empty(result.Warnings);
+        Assert.Equal(30000, result.Config.Mcp!.Timeout);
+
+        using var t2 = new TempEnv();
+        t2.WriteProject("", "// only a comment\n/* and a block */\n");
+        var result2 = t2.Load();
+        Assert.Null(result2.Config.Model);
+        Assert.Empty(result2.Warnings);
+        Assert.Single(result2.Sources);
+    }
+
+    [Fact]
+    public void SyntaxError_OnlyWarnsAndSkipsLayer()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", "{ \"model\": \"broken\", ");
+
+        var result = t.Load();
+
+        Assert.Null(result.Config.Model);
+        Assert.Contains(result.Warnings, w => w.Contains("parse error", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(result.Config.Compaction);
+        Assert.NotNull(result.Config.Shell);
+        Assert.NotNull(result.Config.Permissions);
+    }
+
+    [Fact]
+    public void Defaults_AllSectionsFilled_AndShellStringConverterWorks()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "shell": "cmd",
+              "providers": { "p": {} },
+              "models": { "p/x": {} }
+            }
+            """);
+
+        var result = t.Load();
+        var c = result.Config;
+
+        Assert.Equal(30000, c.Mcp!.Timeout);
+        Assert.NotNull(c.Mcp.Servers);
+        Assert.True(c.Compaction!.Auto);
+        Assert.Equal(20000, c.Compaction.KeepRecentTokens);
+        Assert.Equal(15, c.Compaction.ReservePercent);
+        Assert.Equal(16384, c.Compaction.ReserveMinTokens);
+        Assert.Equal(690000, c.Compaction.MaxTokens);
+        Assert.Equal("cmd", c.Shell!.Kind);
+        Assert.Equal(120000, c.Shell.TimeoutMs);
+
+        Assert.Equal(768, c.ToolOutput!.MaxLineChars);
+        Assert.Equal(51200, c.ToolOutput.InlineMaxBytes);
+        Assert.Equal(20480, c.ToolOutput.HeadBytes);
+        Assert.Equal(20480, c.ToolOutput.TailBytes);
+        Assert.Equal(500, c.ToolOutput.TailLines);
+        Assert.Equal(300, c.ToolOutput.ReadDefaultLimit);
+        Assert.Equal(300, c.ToolOutput.GrepLimit);
+
+        Assert.False(c.Images!.NoAutoResize);
+        Assert.Equal(1568, c.Images.MaxDimension);
+        Assert.Equal(524288, c.Images.MaxBytes);
+        Assert.Equal(0.25, c.Images.EvictionStep);
+
+        Assert.False(c.CodeMode!.Enabled);
+        Assert.Equal("jint", c.CodeMode.Engine);
+        Assert.Equal("mcp", c.CodeMode.Targets);
+        Assert.Equal(30000, c.CodeMode.TimeoutMs);
+        Assert.Equal(64, c.CodeMode.MemoryLimitMb);
+        Assert.Equal(4000, c.CodeMode.MaxOutputTokens);
+
+        Assert.NotNull(c.Instructions);
+        Assert.NotNull(c.Skills);
+        Assert.NotNull(c.Commands);
+        Assert.NotNull(c.Permissions);
+        Assert.NotNull(c.Agents);
+
+        var provider = Assert.Single(result.Catalog.Providers.Values);
+        Assert.Equal("openai-completions", provider.Api);
+        var model = Assert.Single(result.Catalog.Models);
+        Assert.Equal("p/x", model.Id);
+        Assert.Equal("p/x", model.Name);
+        Assert.Equal("p", model.Provider);
+        Assert.Equal("openai-completions", model.Api);
+        Assert.Equal(200000, model.ContextWindow);
+        Assert.Equal(8192, model.MaxOutput);
+        Assert.False(model.Reasoning);
+        Assert.False(model.Vision);
+        Assert.Empty(model.ThinkingEfforts);
+    }
+
+    [Fact]
+    public void DeepMerge_ArrayReplace_PermissionsHighFirst_EndToEnd()
+    {
+        using var t = new TempEnv();
+        var nested = Path.Combine(t.Cwd, "sub", "leaf");
+        Directory.CreateDirectory(nested);
+
+        // Far project layer (root/.wait/config.jsonc) vs near layer (sub/.wait).
+        Directory.CreateDirectory(Path.Combine(t.Cwd, ".wait"));
+        File.WriteAllText(Path.Combine(t.Cwd, ".wait", "config.jsonc"), """
+            {
+              "permissions": [ { "action": "shell", "resource": "rm -rf*", "effect": "deny" } ],
+              "instructions": ["far.md"],
+              "shell": "cmd",
+              "compaction": { "reservePercent": 20 },
+              "agents": { "build": { "permissions": [ { "action": "read", "resource": "**", "effect": "allow" } ] } }
+            }
+            """);
+
+        Directory.CreateDirectory(Path.Combine(t.Cwd, "sub", ".wait"));
+        File.WriteAllText(Path.Combine(t.Cwd, "sub", ".wait", "config.jsonc"), """
+            {
+              "permissions": [ { "action": "shell", "resource": "dotnet test*", "effect": "allow" } ],
+              "instructions": ["near.md"],
+              "agents": { "build": { "permissions": [ { "action": "edit", "resource": "src/**", "effect": "allow" } ] } }
+            }
+            """);
+
+        t.WriteUser("""
+            {
+              "permissions": [ { "action": "shell", "resource": "**", "effect": "ask" } ],
+              "instructions": ["user.md"],
+              "compaction": { "keepRecentTokens": 111 },
+              "agents": {
+                "build": {
+                  "description": "user-build",
+                  "permissions": [ { "action": "edit", "resource": "**", "effect": "ask" } ]
+                }
+              }
+            }
+            """);
+
+        var managed = Path.Combine(t.Root, "managed.jsonc");
+        File.WriteAllText(managed, """
+            {
+              "permissions": [ { "action": "shell", "resource": "secret*", "effect": "deny" } ],
+              "compaction": { "maxTokens": 500000 }
+            }
+            """);
+
+        var result = t.Load(cwd: nested, managed: managed);
+        var c = result.Config;
+
+        // Deep merge object fields.
+        Assert.Equal(500000, c.Compaction!.MaxTokens);
+        Assert.Equal(111, c.Compaction.KeepRecentTokens);
+        Assert.Equal(20, c.Compaction.ReservePercent);
+        Assert.True(c.Compaction.Auto);
+
+        // Array replaced by nearest layer.
+        Assert.Equal(["near.md"], c.Instructions);
+        Assert.Equal("cmd", c.Shell!.Kind);
+        Assert.Equal("user-build", c.Agents!["build"].Description);
+
+        // Layer order: managed, project near, project far, user.
+        Assert.Equal(["managed", "project", "project", "user"], result.Sources.Select(s => s.Layer));
+        Assert.Contains("sub", result.Sources[1].Path);
+        Assert.EndsWith(Path.Combine("proj", ".wait", "config.jsonc"), result.Sources[2].Path);
+
+        // Final permissions: [agent, managed, project near, project far, user].
+        var effects = c.Permissions!.Select(p => $"{p.Action}:{p.Resource}:{p.Effect}").ToArray();
+        Assert.Equal(7, effects.Length);
+        Assert.Equal("edit:src/**:allow", effects[0]);
+        Assert.Equal("read:**:allow", effects[1]);
+        Assert.Equal("edit:**:ask", effects[2]);
+        Assert.Equal("shell:secret*:deny", effects[3]);
+        Assert.Equal("shell:dotnet test*:allow", effects[4]);
+        Assert.Equal("shell:rm -rf*:deny", effects[5]);
+        Assert.Equal("shell:**:ask", effects[6]);
+
+        // End-to-end first-match-wins.
+        var engine = result.Permissions;
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "dotnet test --no-build"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "rm -rf /tmp/x"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "secret do"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("edit", "src/Program.cs"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("edit", "docs/a.md"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "git push"));
+    }
+
+    [Fact]
+    public void DefaultAgent_SwitchesActiveAgentPermissionsAndModel()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "default_agent": "plan",
+              "agents": {
+                "build": {
+                  "model": "p/build",
+                  "permissions": [ { "action": "shell", "resource": "**", "effect": "allow" } ]
+                },
+                "plan": {
+                  "model": "p/plan",
+                  "permissions": [ { "action": "shell", "resource": "**", "effect": "deny" } ]
+                }
+              },
+              "models": { "p/build": {}, "p/plan": {} },
+              "providers": { "p": {} }
+            }
+            """);
+
+        var planResult = t.Load();
+        Assert.Equal("shell:**:deny", $"{planResult.Config.Permissions![0].Action}:{planResult.Config.Permissions[0].Resource}:{planResult.Config.Permissions[0].Effect}");
+        Assert.Equal(PermissionEffect.Deny, planResult.Permissions.Evaluate("shell", "ls"));
+        Assert.Equal("p/plan", planResult.Catalog.DefaultModelId);
+
+        // No default_agent -> agents["build"] is active.
+        using var t2 = new TempEnv();
+        t2.WriteProject("", """
+            {
+              "agents": {
+                "build": {
+                  "model": "p/build",
+                  "permissions": [ { "action": "shell", "resource": "**", "effect": "allow" } ]
+                },
+                "plan": {
+                  "model": "p/plan",
+                  "permissions": [ { "action": "shell", "resource": "**", "effect": "deny" } ]
+                }
+              },
+              "models": { "p/build": {}, "p/plan": {} },
+              "providers": { "p": {} }
+            }
+            """);
+
+        var buildResult = t2.Load();
+        Assert.Equal(PermissionEffect.Allow, buildResult.Permissions.Evaluate("shell", "ls"));
+        Assert.Equal("p/build", buildResult.Catalog.DefaultModelId);
+    }
+
+    [Fact]
+    public void UnknownTopLevelKeys_Warn_IgnoredKeysDoNot()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "lsp": {},
+              "theme": "dark",
+              "share": "disabled",
+              "bogus_key": true
+            }
+            """);
+
+        var result = t.Load();
+
+        Assert.Contains("unknown top-level key: bogus_key", result.Warnings);
+        Assert.DoesNotContain(result.Warnings, w => w.Contains("lsp"));
+        Assert.DoesNotContain(result.Warnings, w => w.Contains("theme"));
+        Assert.DoesNotContain(result.Warnings, w => w.Contains("share"));
+    }
+
+    [Fact]
+    public void EnvInterpolation_ReplacesSetAndWarnsOnUnset()
+    {
+        using var t = new TempEnv();
+        t.Env["MY_TOKEN"] = "abc123";
+        t.Env["API_KEY"] = "sk-secret";
+        t.WriteProject("", """
+            {
+              "mcp": {
+                "servers": {
+                  "gh": {
+                    "type": "local",
+                    "command": ["tool", "{env:MISSING_VAR}"],
+                    "environment": { "TOKEN": "{env:MY_TOKEN}" }
+                  }
+                }
+              },
+              "providers": {
+                "p": { "apiKey": "{env:API_KEY}", "baseUrl": "http://localhost:1/v1/{env:MY_TOKEN}/" }
+              }
+            }
+            """);
+
+        var result = t.Load();
+        var gh = result.Config.Mcp!.Servers!["gh"];
+        Assert.Equal("tool", gh.Command![0]);
+        Assert.Equal("", gh.Command[1]);
+        Assert.Equal("abc123", gh.Environment!["TOKEN"]);
+
+        var provider = result.Catalog.Providers["p"];
+        Assert.Equal("sk-secret", provider.ApiKey);
+        Assert.Equal("http://localhost:1/v1/abc123", provider.BaseUrl);
+
+        Assert.Contains("env var not set: MISSING_VAR", result.Warnings);
+    }
+
+    [Fact]
+    public void EnvOverride_WaitModel_OverridesAndResolvesCatalog()
+    {
+        using var t = new TempEnv();
+        t.Env["WAIT_MODEL"] = "p/override";
+        t.WriteProject("", """
+            {
+              "model": "p/configured",
+              "providers": { "p": {} },
+              "models": { "p/configured": {}, "p/override": { "name": "Override" } }
+            }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal("p/override", result.Config.Model);
+        Assert.Equal("p/override", result.Catalog.DefaultModelId);
+        Assert.Equal("Override", result.Catalog.Find("p/override")!.Name);
+    }
+
+    [Fact]
+    public void OverlayMissing_ProducesWarning_AndOverlayWinsProject()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """{ "model": "p/project", "providers": { "p": {} }, "models": { "p/project": {}, "p/overlay": {} } }""");
+
+        var missing = t.Load(overlay: Path.Combine(t.Root, "absent.jsonc"));
+        Assert.Contains(missing.Warnings, w => w.Contains("overlay config not found"));
+        Assert.Equal("p/project", missing.Config.Model);
+
+        var overlay = Path.Combine(t.Root, "overlay.jsonc");
+        File.WriteAllText(overlay, """{ "model": "p/overlay" }""");
+        var result = t.Load(overlay: overlay);
+        Assert.Equal("p/overlay", result.Config.Model);
+        Assert.Equal("overlay", result.Sources[0].Layer);
+        Assert.Equal("project", result.Sources[1].Layer);
+    }
+
+    [Fact]
+    public void OmpCompat_ImportedReadOnly_ConfigOverridesSameName()
+    {
+        using var t = new TempEnv();
+        File.WriteAllText(Path.Combine(t.OmpDir, "models.yml"), """
+            providers:
+              magpie:
+                api: openai-completions
+                auth: none
+                baseUrl: http://127.0.0.1:3425/v1
+                compat:
+                  promptCacheSessionHeader: x-session-affinity
+                models:
+                  - contextWindow: 1048576
+                    id: auto/deepseek-v4.1-flash
+                    input:
+                      - text
+                      - image
+                    maxTokens: 393216
+                    name: DeepSeek V4.1 Flash
+                    reasoning: true
+                    thinking:
+                      efforts:
+                        - low
+                        - high
+                        - max
+                      mode: effort
+                  - contextWindow: 922000
+                    id: auto/gpt-6.3-astra
+                    maxTokens: 128000
+                    name: GPT-6.3 Astra
+            """);
+        File.WriteAllText(Path.Combine(t.OmpDir, "config.yml"), """
+            modelRoles:
+              default: magpie/auto/gpt-6.3-astra
+            """);
+
+        t.WriteProject("", """
+            {
+              "models": { "magpie/auto/deepseek-v4.1-flash": { "name": "Custom Flash" } },
+              "providers": { "magpie": { "baseURL": "http://127.0.0.1:9999/v1/" } }
+            }
+            """);
+
+        var modelsPath = Path.Combine(t.OmpDir, "models.yml");
+        var configPath = Path.Combine(t.OmpDir, "config.yml");
+        var modelsBefore = File.ReadAllText(modelsPath);
+        var configBefore = File.ReadAllText(configPath);
+        var modelsWriteBefore = File.GetLastWriteTimeUtc(modelsPath);
+        var configWriteBefore = File.GetLastWriteTimeUtc(configPath);
+
+        var result = t.Load();
+        var c = result.Config;
+
+        // Config fields override compat for the same model/provider; missing fields inherited.
+        Assert.Equal("Custom Flash", c.Models!["magpie/auto/deepseek-v4.1-flash"].Name);
+        Assert.Equal("openai-completions", c.Models["magpie/auto/deepseek-v4.1-flash"].Api);
+        Assert.Equal(1048576, c.Models["magpie/auto/deepseek-v4.1-flash"].ContextWindow);
+        Assert.Equal("http://127.0.0.1:9999/v1/", c.Providers!["magpie"].BaseUrl);
+
+        // Catalog resolution.
+        var provider = result.Catalog.Providers["magpie"];
+        Assert.Equal("openai-completions", provider.Api);
+        Assert.Equal("http://127.0.0.1:9999/v1", provider.BaseUrl);
+        Assert.Equal("none", provider.Auth);
+        Assert.Equal("x-session-affinity", provider.PromptCacheSessionHeader);
+
+        var flash = result.Catalog.Find("magpie/auto/deepseek-v4.1-flash")!;
+        Assert.Equal("Custom Flash", flash.Name);
+        Assert.Equal("magpie", flash.Provider);
+        Assert.Equal("openai-completions", flash.Api);
+        Assert.Equal(1048576, flash.ContextWindow);
+        Assert.Equal(393216, flash.MaxOutput);
+        Assert.True(flash.Vision);
+        Assert.True(flash.Reasoning);
+        Assert.Equal(["low", "high", "max"], flash.ThinkingEfforts);
+
+        var astra = result.Catalog.Find("magpie/auto/gpt-6.3-astra")!;
+        Assert.Equal("openai-completions", astra.Api);
+        Assert.Equal("magpie/auto/gpt-6.3-astra", result.Catalog.DefaultModelId);
+
+        // Read-only guarantee: files untouched, no extra files written.
+        Assert.Equal(modelsBefore, File.ReadAllText(modelsPath));
+        Assert.Equal(configBefore, File.ReadAllText(configPath));
+        Assert.Equal(modelsWriteBefore, File.GetLastWriteTimeUtc(modelsPath));
+        Assert.Equal(configWriteBefore, File.GetLastWriteTimeUtc(configPath));
+        Assert.Equal(2, Directory.GetFiles(t.OmpDir).Length);
+    }
+
+    [Fact]
+    public void GenerateSchema_IsValidJsonCoveringTopLevelKeys()
+    {
+        var schema = ConfigLoader.GenerateSchema();
+        using var doc = System.Text.Json.JsonDocument.Parse(schema);
+        var props = doc.RootElement.GetProperty("properties");
+        foreach (var key in new[]
+                 {
+                     "$schema", "model", "default_agent", "agents", "permissions", "mcp", "compaction",
+                     "instructions", "skills", "commands", "shell", "tool_output", "images", "codeMode",
+                     "providers", "models", "websearch",
+                 })
+        {
+            Assert.True(props.TryGetProperty(key, out _), $"schema missing {key}");
+        }
+    }
+}

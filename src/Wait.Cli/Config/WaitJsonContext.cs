@@ -1,0 +1,58 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Wait.Cli.Cli;
+
+namespace Wait.Cli.Config;
+
+/// <summary>
+/// Source-generated JSON metadata for config loading, dumping and CLI JSON output.
+/// Zero reflection: every serialized/deserialized type is registered below.
+/// </summary>
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    PropertyNameCaseInsensitive = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    WriteIndented = false)]
+[JsonSerializable(typeof(WaitConfig))]
+[JsonSerializable(typeof(AgentConfig))]
+[JsonSerializable(typeof(PermissionRuleConfig))]
+[JsonSerializable(typeof(McpConfig))]
+[JsonSerializable(typeof(McpServerConfig))]
+[JsonSerializable(typeof(CompactionConfig))]
+[JsonSerializable(typeof(ShellConfig))]
+[JsonSerializable(typeof(ToolOutputConfig))]
+[JsonSerializable(typeof(ImagesConfig))]
+[JsonSerializable(typeof(CodeModeConfig))]
+[JsonSerializable(typeof(ProviderConfig))]
+[JsonSerializable(typeof(ModelConfig))]
+[JsonSerializable(typeof(ThinkingConfig))]
+[JsonSerializable(typeof(WebSearchConfig))]
+[JsonSerializable(typeof(ModelCatalog))]
+[JsonSerializable(typeof(ResolvedProvider))]
+[JsonSerializable(typeof(ResolvedModel))]
+[JsonSerializable(typeof(ConfigSource))]
+[JsonSerializable(typeof(ConfigLoadResult))]
+[JsonSerializable(typeof(ConfigDumpDto))]
+[JsonSerializable(typeof(CatalogDumpDto))]
+[JsonSerializable(typeof(MemoryInfoDto))]
+[JsonSerializable(typeof(ConfigLoadOptions))]
+[JsonSerializable(typeof(PermissionRule))]
+[JsonSerializable(typeof(ShellPlan))]
+[JsonSerializable(typeof(List<string>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+public sealed partial class WaitJsonContext : JsonSerializerContext
+{
+    private static JsonSerializerOptions CreateOptions(bool indented) => new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = indented,
+    };
+
+    /// <summary>Compact output / config parsing context.</summary>
+    public static readonly WaitJsonContext Compact = new(CreateOptions(indented: false));
+
+    /// <summary>Indented output context (human-readable dumps).</summary>
+    public static readonly WaitJsonContext Indented = new(CreateOptions(indented: true));
+}
