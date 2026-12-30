@@ -119,7 +119,7 @@ public sealed class BenchCommandTests
     }
 
     [Fact]
-    public void CodeModeJson_IsSkippedAndPasses()
+    public void CodeModeJson_RunsJintWorkloadWithIncrementBudget()
     {
         var (exit, output) = Run("codemode", "--json");
 
@@ -127,10 +127,13 @@ public sealed class BenchCommandTests
         var root = ParseSingle(output);
         AssertAllFields(root);
         Assert.Equal("codemode", root.GetProperty("scenario").GetString());
-        Assert.Equal("skipped", root.GetProperty("status").GetString());
-        Assert.Equal("code-mode not present in this build", root.GetProperty("reason").GetString());
+        Assert.Equal("ok", root.GetProperty("status").GetString());
         Assert.Equal(30, root.GetProperty("budgetMb").GetInt32());
         Assert.True(root.GetProperty("pass").GetBoolean());
+        var metrics = root.GetProperty("metrics");
+        Assert.True(metrics.GetProperty("statements").GetInt64() > 1000);
+        Assert.True(metrics.GetProperty("codeCalls").GetInt32() > 100);
+        Assert.True(metrics.GetProperty("baselineWorkingSetMb").GetDouble() > 0);
     }
 
     [Fact]
@@ -168,6 +171,6 @@ public sealed class BenchCommandTests
 
         Assert.Equal(0, exit);
         Assert.Contains("scenario: codemode", output);
-        Assert.Contains("status: skipped", output);
+        Assert.Contains("status: ok", output);
     }
 }

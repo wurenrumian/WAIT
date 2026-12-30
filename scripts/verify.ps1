@@ -13,8 +13,14 @@ try {
     $publishExit = $LASTEXITCODE
     $publishLog | ForEach-Object { $_ | Write-Host }
     if ($publishExit -ne 0) { throw "dotnet publish failed ($publishExit)" }
+    # IL2xxx/IL3xxx are failures unless they originate from Jint's own internals
+    # (Jint 4.19.0 has no AOT feature switch for its unused CLR interop paths).
+    # Allowed: Jint.dll trim/AOT assembly warnings (IL2104/IL3053) and ILC IL2026 inside Jint.*.
+    $allowedJintIl = '(?i)(?:jint\.dll\s*:\s*warning\s+IL(?:2104|3053|2026)|ILC\s*:.*IL2026:\s*Jint\.)'
     $ilWarnings = $publishLog | Select-String -Pattern '\b(IL2|IL3)\d{3}\b'
-    if ($ilWarnings) { throw "NativeAOT/trimming warnings found:`n$($ilWarnings -join "`n")" }
+    $blockingIl = $ilWarnings | Where-Object { $_.Line -notmatch $allowedJintIl }
+    if ($blockingIl) { throw "NativeAOT/trimming warnings found:`n$($blockingIl -join "`n")" }
+    if ($ilWarnings) { Write-Host "allowed Jint-internal IL warnings: $($ilWarnings.Count)" }
 
     $exe = Join-Path $repo 'out/win-x64/w8.exe'
     if (-not (Test-Path $exe)) { throw "missing $exe" }

@@ -8,6 +8,8 @@ using Wait.Cli.Platform;
 using Wait.Cli.Platform.Windows;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
+using Wait.Cli.Tools;
+using Wait.Cli.Tools.CodeMode;
 
 namespace Wait.Cli.Cli;
 
@@ -364,32 +366,109 @@ public static class BenchCommand
 
     private static BenchResult RunCodeMode()
     {
-        // Insertion point: a later slice replaces this with the real code-mode (Jint) workload.
-        const string reason = "code-mode not present in this build";
+        // 30 MB budget is an increment over the idle working set (R-10).
+        var baseline = CaptureMemory().WorkingSetMb;
         try
         {
+            const int serverCount = 6;
+            const int toolsPerServer = 6;
+            const int callsPerTool = 40;
+
+            var bindings = new Dictionary<string, IReadOnlyList<CodeToolBinding>>(StringComparer.Ordinal);
+            var totalCalls = 0;
+            for (var s = 0; s < serverCount; s++)
+            {
+                var server = "srv" + s.ToString(CultureInfo.InvariantCulture);
+                var list = new List<CodeToolBinding>(toolsPerServer);
+                for (var t = 0; t < toolsPerServer; t++)
+                {
+                    var name = "tool" + t.ToString(CultureInfo.InvariantCulture);
+                    var schema = BuildMockToolSchema(name);
+                    list.Add(new CodeToolBinding(server, name, schema, (argsJson, ct) =>
+                    {
+                        Interlocked.Increment(ref totalCalls);
+                        return Task.FromResult(new ToolResult($"echo:{argsJson}"));
+                    }));
+                }
+
+                bindings[server] = list;
+            }
+
+            ICodeEngine engine = new JintCodeEngine();
+            var config = new CodeModeConfig
+            {
+                Enabled = true,
+                TimeoutMs = 10_000,
+                MemoryLimitMb = 64,
+                MaxOutputTokens = 4000,
+            };
+            var script = BuildCodeModeBenchScript(serverCount, toolsPerServer, callsPerTool);
+            var limits = CodeExecutionLimits.FromConfig(config);
+
             var stopwatch = Stopwatch.StartNew();
-            var memory = CaptureMemory();
+            var result = engine.ExecuteAsync(script, bindings, limits, CancellationToken.None).GetAwaiter().GetResult();
             stopwatch.Stop();
-            // Skipped scenarios have no workload; the idle baseline increment is trivially 0 MB, so pass is true.
+            if (result.Error is not null || result.TimedOut)
+            {
+                throw new InvalidOperationException($"code-mode bench script failed: {result.Error ?? "timed out"}");
+            }
+
+            var memory = CaptureMemory();
+            var metrics = new BenchMetrics
+            {
+                Statements = result.StatementsExecuted,
+                CodeCalls = totalCalls,
+                BaselineWorkingSetMb = baseline,
+            };
             return new BenchResult(
                 "codemode",
-                "skipped",
-                reason,
+                "ok",
+                null,
                 Round2(memory.WorkingSetMb),
                 Round2(memory.PeakWorkingSetMb),
                 Round2(memory.PrivateMb),
                 Round2(memory.ManagedHeapMb),
                 Round2(memory.GcCommittedMb),
                 stopwatch.ElapsedMilliseconds,
-                BenchMetrics.Empty,
+                metrics,
                 CodeModeBudgetMb,
-                Pass: true);
+                Pass: memory.WorkingSetMb - baseline <= CodeModeBudgetMb);
         }
         catch (Exception ex)
         {
             return Failed("codemode", CodeModeBudgetMb, ex.GetType().Name + ": " + ex.Message);
         }
+    }
+
+    private static string BuildMockToolSchema(string name)
+    {
+        // ~6 parameters so the full tool catalog would be bulky in the prompt.
+        return "{\"type\":\"object\",\"properties\":{"
+            + "\"path\":{\"type\":\"string\",\"description\":\"Target path for " + name + "\"},"
+            + "\"pattern\":{\"type\":\"string\",\"description\":\"Pattern filter for " + name + "\"},"
+            + "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results\"},"
+            + "\"offset\":{\"type\":\"integer\",\"description\":\"Pagination offset\"},"
+            + "\"recursive\":{\"type\":\"boolean\",\"description\":\"Recurse into subdirectories\"},"
+            + "\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"json\"],\"description\":\"Output format\"}"
+            + "},\"required\":[\"path\"]}";
+    }
+
+    private static string BuildCodeModeBenchScript(int serverCount, int toolsPerServer, int callsPerTool)
+    {
+        var sb = new StringBuilder();
+        sb.Append("let total = 0;\n");
+        sb.Append("for (let s = 0; s < ").Append(serverCount.ToString(CultureInfo.InvariantCulture)).Append("; s++) {\n");
+        sb.Append("  const srv = mcp['srv' + s];\n");
+        sb.Append("  for (let t = 0; t < ").Append(toolsPerServer.ToString(CultureInfo.InvariantCulture)).Append("; t++) {\n");
+        sb.Append("    const fn = srv['tool' + t];\n");
+        sb.Append("    for (let i = 0; i < ").Append(callsPerTool.ToString(CultureInfo.InvariantCulture)).Append("; i++) {\n");
+        sb.Append("      const out = fn({ path: '/tmp/x' + i, pattern: 'a*', limit: 3, format: 'text' });\n");
+        sb.Append("      total += out.length;\n");
+        sb.Append("    }\n");
+        sb.Append("  }\n");
+        sb.Append("}\n");
+        sb.Append("console.log('codemode-bench', total);\n");
+        return sb.ToString();
     }
 
     private static BenchResult Guarded(string scenario, int budgetMb, Func<BenchOutcome> run)
@@ -634,6 +713,21 @@ public static class BenchCommand
             writer.WriteNumber("totalOutputBytes", totalOutputBytes);
         }
 
+        if (metrics.Statements is { } statements)
+        {
+            writer.WriteNumber("statements", statements);
+        }
+
+        if (metrics.CodeCalls is { } codeCalls)
+        {
+            writer.WriteNumber("codeCalls", codeCalls);
+        }
+
+        if (metrics.BaselineWorkingSetMb is { } baselineWs)
+        {
+            WriteFixed(writer, "baselineWorkingSetMb", baselineWs);
+        }
+
         writer.WriteEndObject();
     }
 
@@ -710,6 +804,9 @@ public static class BenchCommand
         public int? SourceHeight { get; init; }
         public IReadOnlyList<BenchImageMetric>? Images { get; init; }
         public long? TotalOutputBytes { get; init; }
+        public long? Statements { get; init; }
+        public int? CodeCalls { get; init; }
+        public double? BaselineWorkingSetMb { get; init; }
     }
 
     private sealed record BenchResult(
