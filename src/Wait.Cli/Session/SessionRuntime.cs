@@ -7,6 +7,7 @@ using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
 using Wait.Cli.Tools;
+using Wait.Cli.Tools.CodeMode;
 using Wait.Cli.Tools.Mcp;
 using Wait.Cli.Transport;
 
@@ -48,6 +49,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     private long _lastOutputTokens;
     private long _estimatedTokens;
     private int _stepCounter;
+    private int _subCallCounter;
 
     public string SessionId => _store.SessionId;
     public string Cwd { get; }
@@ -145,6 +147,14 @@ public sealed class SessionRuntime : IAsyncDisposable
             registry.Register(tool);
         }
 
+        if (services.ExtraTools is { Count: > 0 } extraTools)
+        {
+            foreach (var tool in extraTools)
+            {
+                registry.Register(tool);
+            }
+        }
+
         McpManager? mcp = null;
         if (services.Compat is not null)
         {
@@ -167,6 +177,13 @@ public sealed class SessionRuntime : IAsyncDisposable
             {
                 services.Trace.Log("mcp", $"MCP init failed: {ex.Message}");
             }
+        }
+
+        if (services.Config.CodeMode is { Enabled: true } codeMode)
+        {
+            // v0 only targets MCP tools; other targets still bind the MCP registry.
+            registry.Register(new McpSearchTool(registry));
+            registry.Register(new CodeExecuteTool(registry, new JintCodeEngine(), codeMode));
         }
 
         var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
@@ -614,6 +631,7 @@ public sealed class SessionRuntime : IAsyncDisposable
                 SessionId = SessionId,
                 Cwd = Cwd,
                 LogsDirectory = _overflow.LogsDirectory,
+                SubToolCaller = ExecuteSubToolAsync,
             };
             result = await tool.ExecuteAsync(invocation, ct).ConfigureAwait(false);
         }
@@ -630,6 +648,134 @@ public sealed class SessionRuntime : IAsyncDisposable
         var truncated = _truncator.Truncate(result.Output ?? string.Empty);
         var images = result.Images is { Count: > 0 } ? PrepareImagesForStorage(result.Images) : null;
         await CompleteToolCallAsync(call, truncated.Text, result.IsError, images, result.RawOutput, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Executes an MCP tool on behalf of a code-mode script. Unlike a model tool call, the sub call
+    /// only emits ACP tool_call/tool_call_update events and permission checks; it deliberately does
+    /// NOT append a tool_result to the session store so tool_use/tool_result pairing stays valid.
+    /// </summary>
+    private async Task<ToolResult> ExecuteSubToolAsync(string fullName, string argsJson, CancellationToken ct)
+    {
+        JsonElement args;
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
+            args = doc.RootElement.Clone();
+        }
+        catch (JsonException ex)
+        {
+            return new ToolResult($"Invalid arguments JSON for MCP tool '{fullName}': {ex.Message}", IsError: true);
+        }
+
+        if (!_registry.TryGet(fullName, out var tool) || tool.PermissionAction != "mcp")
+        {
+            return new ToolResult($"Unknown MCP tool: {fullName}", IsError: true);
+        }
+
+        var subCallId = $"call_{Interlocked.Increment(ref _subCallCounter)}";
+        var title = $"mcp: {fullName}";
+        var resource = tool.PermissionResource(args, Cwd);
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call",
+            ToolCallId: subCallId,
+            Title: title,
+            Kind: "other",
+            Status: "pending",
+            RawInput: args), ct).ConfigureAwait(false);
+
+        var permissionCall = new AcpPermissionToolCall(subCallId, title, "other", "pending", args);
+        PermissionOutcomeKind outcome;
+        try
+        {
+            outcome = await _permissions.AuthorizeAsync(
+                "mcp",
+                resource,
+                fullName,
+                permissionCall,
+                (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await SendSubToolUpdateAsync(subCallId, "failed", "[Tool execution cancelled]", null, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
+        if (outcome == PermissionOutcomeKind.Cancelled)
+        {
+            const string cancelled = "[Permission request cancelled]";
+            await SendSubToolUpdateAsync(subCallId, "failed", cancelled, null, CancellationToken.None).ConfigureAwait(false);
+            return new ToolResult(cancelled, IsError: true);
+        }
+
+        if (outcome == PermissionOutcomeKind.Deny)
+        {
+            var denied = $"Permission denied: mcp {resource}";
+            await SendSubToolUpdateAsync(subCallId, "failed", denied, null, ct).ConfigureAwait(false);
+            return new ToolResult(denied, IsError: true);
+        }
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call_update",
+            ToolCallId: subCallId,
+            Status: "in_progress"), ct).ConfigureAwait(false);
+
+        ToolResult result;
+        try
+        {
+            var subInvocation = new ToolInvocation
+            {
+                CallId = subCallId,
+                Arguments = args,
+                SessionId = SessionId,
+                Cwd = Cwd,
+                LogsDirectory = _overflow.LogsDirectory,
+            };
+            result = await tool.ExecuteAsync(subInvocation, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await SendSubToolUpdateAsync(subCallId, "failed", "[Tool execution cancelled]", null, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            result = new ToolResult($"Tool '{fullName}' failed: {ex.Message}", IsError: true);
+        }
+
+        var truncated = _truncator.Truncate(result.Output ?? string.Empty);
+        await SendSubToolUpdateAsync(
+            subCallId,
+            result.IsError ? "failed" : "completed",
+            truncated.Text,
+            result.RawOutput,
+            ct).ConfigureAwait(false);
+
+        return new ToolResult(
+            truncated.Text,
+            result.IsError,
+            result.Images,
+            result.Title,
+            result.Kind,
+            result.Locations,
+            result.RawOutput);
+    }
+
+    private async Task SendSubToolUpdateAsync(
+        string callId,
+        string status,
+        string? output,
+        JsonElement? rawOutput,
+        CancellationToken ct)
+    {
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "tool_call_update",
+            ToolCallId: callId,
+            Status: status,
+            ToolContent: output is null ? null : [new AcpToolContentItem("content", new AcpContentBlock("text", Text: output))],
+            RawOutput: rawOutput), ct).ConfigureAwait(false);
     }
 
     private async Task CompleteToolCallAsync(

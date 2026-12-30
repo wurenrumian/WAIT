@@ -21,6 +21,13 @@ public sealed class ToolInvocation
     public required string SessionId { get; init; }
     public required string Cwd { get; init; }
     public required string LogsDirectory { get; init; }
+
+    /// <summary>
+    /// Optional hook for code-mode tools to invoke another (MCP) tool through the normal
+    /// runtime path (permission check, ACP events, output truncation). Arguments: full tool
+    /// name ("&lt;server&gt;/&lt;tool&gt;"), arguments JSON, cancellation token.
+    /// </summary>
+    public Func<string, string, CancellationToken, Task<ToolResult>>? SubToolCaller { get; init; }
 }
 
 public interface ITool

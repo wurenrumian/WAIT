@@ -30,4 +30,7 @@ public sealed class SessionServices
     public required IReadOnlyList<SkillInfo> Skills { get; init; }
     public required IReadOnlyList<CommandInfo> Commands { get; init; }
     public string? SessionRootOverride { get; init; }
+
+    /// <summary>Optional extra tools registered per session before MCP tools (tests / host extensions).</summary>
+    public IReadOnlyList<ITool>? ExtraTools { get; init; }
 }

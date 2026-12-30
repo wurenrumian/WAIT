@@ -13,9 +13,35 @@
     <OptimizationPreference>Size</OptimizationPreference>
     <StripSymbols>true</StripSymbols>
     <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2057;IL2067;IL2070;IL2072;IL2075;IL2087;IL2091;IL3050;IL3051;IL3053</WarningsAsErrors>
+    <IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
+    <!-- Keep Jint's IL2026/IL3053 as MSBuild warnings instead of promoting tool output to errors. -->
+    <MSBuildWarningsAsErrors>$([System.String]::Copy('$(WarningsAsErrors)').Replace(';IL2026', '').Replace(';IL3053', '').TrimStart(';'))</MSBuildWarningsAsErrors>
   </PropertyGroup>
 
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Jint" Version="4.19.0" />
+  </ItemGroup>
+
+  <!--
+    Jint 4.19.0 emits IL2026/IL3053 from its unused CLR-interop paths. WarningsAsErrors above
+    is forwarded by the ILC targets as a warn-as-error code list, which overrides
+    IlcTreatWarningsAsErrors; dropping only IL2026/IL3053 from the ILC response file keeps
+    them as visible warnings (Roslyn's AOT/trim analyzers still treat them as errors in our code).
+  -->
+  <Target Name="_WaitRelaxJintIlcWarnings" BeforeTargets="WriteIlcRspFileForCompilation">
+    <PropertyGroup>
+      <_WaitSavedWarningsAsErrors>$(WarningsAsErrors)</_WaitSavedWarningsAsErrors>
+      <WarningsAsErrors>$([System.String]::Copy('$(WarningsAsErrors)').TrimStart(';').Replace(';IL2026', '').Replace(';IL3053', ''))</WarningsAsErrors>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="_WaitRestoreWarningsAsErrors" AfterTargets="IlcCompile">
+    <PropertyGroup>
+      <WarningsAsErrors>$(_WaitSavedWarningsAsErrors)</WarningsAsErrors>
+    </PropertyGroup>
+  </Target>
 </Project>
