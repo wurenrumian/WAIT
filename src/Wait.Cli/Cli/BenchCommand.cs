@@ -394,7 +394,7 @@ public static class BenchCommand
                 bindings[server] = list;
             }
 
-            ICodeEngine engine = new JintCodeEngine();
+            var engine = new JintCodeEngine();
             var config = new CodeModeConfig
             {
                 Enabled = true,

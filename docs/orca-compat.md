@@ -6,7 +6,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 - **22 个内置 ACP 适配器**仍在（`grok, opencode, opencode2, omp, copilot, kimi, cursor, hermes, kiro, goose, aug, kilo, mimo-code, minimax-code, gemini, droid, qwen-code, cline, devin, codebuddy, dsh, qoder-cn`）。
 - **已支持自定义 ACP agent**：设置 schema 有 `customAcpAgents` 数组，注册的 `id` 直接作为 chat agent id 出现在 agent 列表（`(settings.customAcpAgents ?? []).map(m => ({ agent: m.id, displayName: m.name }))`）；也支持按 ACP Registry 条目安装自定义 ACP 运行时（落盘 `agent-runtimes/custom-acp/<registryId>`）。
-- 因此 **Orca 接入默认走「自定义 ACP agent」**，不再依赖 `omp` 壳；`agentCmdOverrides.omp` 借壳降级为回退方案（见下文「omp 适配器契约」）。
+- 因此 **Orca 接入只走「自定义 ACP agent」**；`agentCmdOverrides.omp` 借壳已退役（下文 omp 契约仅作历史参考）。自定义适配器 `transcriptImport: null`，也不读 omp 会话 JSONL——omp JSONL 导出不再需要。
 - 限制（源码可见）：automations 里非内置 `agentId` 且非 `bot` 会报 `custom ACP agent "<id>" is only supported on bot automations.`；普通 chat 不受此限。渲染层 UI 入口（设置页文案）未在压缩的 renderer 包里核实，以实机为准。
 
 ## 自定义 ACP agent 注册（默认接入路径）
@@ -38,7 +38,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 **结论**：`w8 acp` 现有实现（标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` + 反向 `session/request_permission`，`models` 字段）即可直接注册使用；不需要为自定义 ACP 改协议。omp 方言专用的文本回执（`/model <id>` 正则、`/context` 进度条行、`compaction` 回执）在通用方言下退化为普通回复文本，不再被 Orca 特判解析，但不影响功能。
 
-## 为什么保留 omp 借壳（回退路径）
+## 历史参考：omp 适配器契约（已退役，2026-12-31）
 
 - 版本门控、指令注入、技能注入、模型列表、会话历史全部已从源码摸清（见下）。
 - Orca 对 omp 的指令注入只靠一个参数 `--append-system-prompt=<tempfile>`（读文件即可），技能走 `--plugin-dir`；不像 opencode2 需要 `OPENCODE_CONFIG_CONTENT` JSON 环境变量合并 + 临时 `OPENCODE_CONFIG_DIR` overlay；不像 kimi/hermes/goose/gemini/qwen/cline/copilot 往仓库里写文件。
@@ -112,7 +112,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 [{ "id": "wait", "name": "WAIT (w8)", "command": "D:\\Project\\WAIT\\out\\win-x64\\w8.exe", "args": ["acp"] }]
 ```
 
-**回退（omp 壳，legacy）**：
+**已退役（仅历史参考）**：
 - `agentCmdOverrides.omp` = `D:\Project\WAIT\...\w8.exe`（或安装路径）
 - `agentDefaultEnv.omp`（按需）：`PI_CODING_AGENT_DIR`
 - `agentDefaultArgs.omp`（按需）：`["--no-update-check"]` 等（w8 接受并忽略未知参数）

@@ -4,10 +4,10 @@
 
 ## M0 — 冒烟 spike（最小 ACP stub）
 
-目标：证明 w8 能以 `omp` 的壳被 Orca 拉起并完成一轮流式回复与双向取消。
+目标：证明 w8 能被 Orca 拉起（最初通过 omp 壳，2026-12-31 起直接走 Orca 自定义 ACP agent）并完成一轮流式回复与双向取消。
 
 - 实现最小 `w8 acp`：全双工异步 NDJSON JSON-RPC 2.0 帧环；`initialize`（返回 `protocolVersion: 1`、`mcpCapabilities: { http: true }`）、`session/new`（返回 `models` 字段）、`session/prompt`、`session/cancel`；`session/update` 发 `agent_message_chunk`；`session/request_permission` 反向请求。
-- Orca 设置 `agentCmdOverrides.omp` 指向 stub；把实际收到的 argv/env/stdin 消息落日志；核对 `--append-system-prompt`、`--plugin-dir`、`--session-dir`、`--model`、`session/new.mcpServers` 及 Orca 权限模式切换行为。
+- 现状：优先在 Orca 注册自定义 ACP agent（`customAcpAgents`: command=w8.exe, args=["acp"]）实测；omp 壳不再作为支持路径。
 - `--version` 输出 `19.x`；验证 Orca 模型选择器从 `session/new` 读取 `models` 的渲染效果。
 - 测量 NativeAOT 空载内存（`w8 memory` + 任务管理器）。
 
@@ -54,7 +54,7 @@
 
 ## 交互入口扩展（M4 后半，2026-12-30 新增需求）
 
-- Orca「自定义 ACP agent」注册已成为默认接入路径（Orca 1.4.327 更新包已内置；通用 ACP 方言，不再借壳）；omp 壳保留为 fallback。
+- Orca「自定义 ACP agent」注册已成为唯一接入路径（Orca 1.4.327 更新包已内置；通用 ACP 方言）；omp 壳退役（T-0028 清理残留：omp 专用 argv/方言特判/steering/omp JSONL 导出）。
 - 后续实现（后置，当前不做；不做 TUI/GUI）：`w8 serve` = loopback HTTP/SSE 暴露 ACP JSON-RPC（`POST /rpc`、`GET /events`），可选 bearer token；可选 REST 外观（`/v1/sessions`、`/v1/sessions/{id}/prompt` 流式 SSE）。
 - 明确不做：把 WAIT 包装成 MCP server（T-0021 已否决；agent 宿主已有 MCP 功能，无需反向套壳）。
 - 验证：curl 起会话→prompt→SSE 收 update；无 TUI/GUI；文本交互面仍只有协议，不含渲染。
@@ -62,7 +62,7 @@
 ## v1 — 平台与宿主演进
 
 - 平台：linux-x64、osx-arm64（C++ 核心按平台编：setsid/killpg、flock、ImageIO/libjpeg-turbo）。
-- ACP Registry 上架（每平台 archive + sha256 + 入口路径）；Orca 自定义 ACP / omp fallback 双路径回归。
+- ACP Registry 上架（每平台 archive + sha256 + 入口路径）。
 - Magpie 集成：gateway 鉴权/模型目录、Library 的 instructions/MCP/skills 落位；如需要再写 Magpie 插件。
 - 可选：ConPTY/交互式终端、`websearch`、`/tree` 分支回放。
 

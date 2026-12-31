@@ -70,17 +70,18 @@
 - **主入口：ACP over stdio（`w8 acp`）**——NDJSON JSON-RPC 2.0，Orca 与任意 ACP 客户端均可直接拉起；核心逻辑与协议无关，全部在 `SessionManager`/`SessionRuntime` 里。
 - **Orca 接入**：
   - 首选：Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
-  - 回退：`agentCmdOverrides.omp` 借 omp 壳（带 omp 专用 argv `--plugin-dir/--session-dir/--model/--append-system-prompt` 与 `vJm` 方言特判；方言层隔离在 `OrcaOmpDialect`）。
+  - omp 借壳（`agentCmdOverrides.omp`）已决定退役：Orca 自定义 ACP 走通用方言，不再需要 omp 专用 argv/方言特判；相关兼容代码列入清理项 T-0028。
 - **可选入口（不提供 TUI/GUI；MCP 套壳明确不做）**：
   - 本机 HTTP/SSE 入口（`w8 serve`，后续实现）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
   - 不把自身包装成 MCP server（不做的原因：agent 宿主本身已具备 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，无需再反向套一层）。
   - 方案见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
 - 具体 Orca 契约见 [Orca 兼容](./orca-compat.md)。
+- **会话数据访问**：会话 JSONL 落盘在 `~/.config/wait/sessions/`（`WAIT_SESSION_DIR` 可覆盖），可按需用 `read` 直接读绝对路径；计划补只读入口（`w8 session list/show/export` CLI，以及既有 `read`/`grep` 内的 `wait://session/current` 只读选择器，见 T-0029），不新增工具。
 
 ## 启动 / 宿主接口（Orca 侧，供参考）
 
 - 自定义 ACP：`command` + `args` 固定；不传 `--session-dir`，会话落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖）；模型切换走 `session/set_model`。
-- omp 回退：`omp acp [--plugin-dir <dir>]... [--model <m>]`，`--append-system-prompt=<file>`，env `PI_NO_PTY=1`/`PI_CODING_AGENT_DIR`，可能带 `--session-dir <dir>`。
+- （历史）omp 壳：`omp acp [--plugin-dir ...] [--model ...]` 等，已不再维护；`~/.omp/agent` 只作为 Magpie 模型/MCP 配置的只读兼容输入，与 Orca 接入无关。
 - 方言差异见 [Orca 兼容](./orca-compat.md)。
 
 ## 内存测量口径与预算

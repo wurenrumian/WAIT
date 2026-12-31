@@ -28,7 +28,7 @@
 | `providers` | object | 模型提供方（见下）；支持 `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、无鉴权（`auth: "none"`）与 `promptCacheSessionHeader` |
 | `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
 | `websearch` | object | 占位，v0 可不实现 |
-| `sessionExport` | object | `{ omp: false, root?: string }`：把 w8 会话额外导出为 omp/Orca 兼容 JSONL（见下） |
+| `sessionExport` | object | `{ omp: false, root?: string }`：把 w8 会话额外导出为 omp 兼容 JSONL（见下；**已弃用**：Orca 自定义 ACP 不读该格式，计划随 T-0028 移除） |
 
 ### agents
 
@@ -134,7 +134,7 @@
 - `codeMode.enabled`: false
 - `sessionExport.omp`: false（默认不写 `~/.omp/agent`）；`sessionExport.root`: 无（依次取 `OMP_AGENT_DIR`、`PI_CODING_AGENT_DIR`、`~/.omp/agent`）
 
-### sessionExport（omp 兼容 JSONL，默认关闭）
+### sessionExport（omp 兼容 JSONL，默认关闭；已弃用，待 T-0028 移除）
 
 ```jsonc
 "sessionExport": {
