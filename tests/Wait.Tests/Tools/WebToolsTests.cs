@@ -393,6 +393,23 @@ public sealed class WebToolsTests
     }
 
     [Fact]
+    public void HtmlToText_PreInsideComment_DoesNotLeak_AndImgAttributeOrderIndependent()
+    {
+        var html = "<!-- <pre>secret()</pre> --><p>visible</p>" +
+                   "<img alt=\"pic\" src=\"https://example.com/i.png\">" +
+                   "<script>evil()</script>";
+        var webToolsType = typeof(WebFetchTool).Assembly.GetType("Wait.Cli.Tools.Builtin.WebTools", throwOnError: true)!;
+        var htmlToText = webToolsType.GetMethod("HtmlToText")!;
+
+        var md = (string)htmlToText.Invoke(null, new object[] { html, true })!;
+
+        Assert.DoesNotContain("secret", md);
+        Assert.DoesNotContain("evil", md);
+        Assert.Contains("visible", md);
+        Assert.Contains("![pic](https://example.com/i.png)", md);
+    }
+
+    [Fact]
     public void Decode_StripsUtf8BomAndHandlesTruncatedTail()
     {
         var webToolsType = typeof(WebFetchTool).Assembly.GetType("Wait.Cli.Tools.Builtin.WebTools", throwOnError: true)!;

@@ -325,23 +325,27 @@ public sealed partial class PermissionEngine
 
     private static bool ActionMatches(string ruleAction, string action)
     {
-        return WildcardMatch(NormalizeSlashes(ruleAction), NormalizeSlashes(action), ignoreCase: true);
+        // Rule actions are normalized once at construction; actions are normalized per Evaluate call.
+        return WildcardMatch(ruleAction, action, ignoreCase: true);
     }
 
     private static bool ResourceMatches(string action, string pattern, string resource, bool ignoreCase)
     {
-        var normalizedPattern = NormalizeSlashes(pattern);
-        if (WildcardMatch(normalizedPattern, resource, ignoreCase))
+        // Patterns are normalized once at construction (ExpandHome) before reaching here.
+        if (WildcardMatch(pattern, resource, ignoreCase))
         {
             return true;
         }
 
         // OpenCode shell trailing " *": "git status *" also matches the bare command "git status".
+        var patternSpan = pattern.AsSpan();
         if (IsAction(action, "shell") &&
-            normalizedPattern.Length > 2 &&
-            normalizedPattern.EndsWith(" *", StringComparison.Ordinal))
+            patternSpan.Length > 2 &&
+            patternSpan.EndsWith(" *", StringComparison.Ordinal))
         {
-            return string.Equals(resource, normalizedPattern[..^2], ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+            return patternSpan[..^2].Equals(
+                resource.AsSpan(),
+                ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
 
         return false;
@@ -353,7 +357,7 @@ public sealed partial class PermissionEngine
         // or wildcard variants) must expand ~ / $HOME, otherwise deny rules silently stop matching.
         foreach (var target in PathActions)
         {
-            if (WildcardMatch(NormalizeSlashes(action), target, ignoreCase: true))
+            if (WildcardMatch(action, target, ignoreCase: true))
             {
                 return true;
             }
@@ -366,7 +370,8 @@ public sealed partial class PermissionEngine
 
     private static bool IsAction(string left, string right)
     {
-        return string.Equals(NormalizeSlashes(left), right, StringComparison.OrdinalIgnoreCase);
+        // Both sides are already slash-normalized by Evaluate/ResourceMatches.
+        return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string NormalizeSlashes(string value)
@@ -465,8 +470,8 @@ public sealed partial class PermissionEngine
             return false;
         }
 
-        var normalizedPath = NormalizeSlashes(fullPath).TrimEnd('/');
-        var normalizedRoot = NormalizeSlashes(resolvedRoot).TrimEnd('/');
+        var normalizedPath = NormalizeSlashes(fullPath).TrimEnd('/').AsSpan();
+        var normalizedRoot = NormalizeSlashes(resolvedRoot).TrimEnd('/').AsSpan();
         if (normalizedRoot.Length == 0)
         {
             // Unix root "/": every absolute path is inside it.
@@ -478,7 +483,9 @@ public sealed partial class PermissionEngine
             return true;
         }
 
-        return normalizedPath.StartsWith(normalizedRoot + "/", comparison);
+        return normalizedPath.Length > normalizedRoot.Length &&
+               normalizedPath[normalizedRoot.Length] == '/' &&
+               normalizedPath.StartsWith(normalizedRoot, comparison);
     }
 
     /// <summary>

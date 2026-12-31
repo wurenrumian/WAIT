@@ -87,6 +87,8 @@ static async Task<int> RunAcpCoreAsync(ParsedCli parsed, IAcpDialect dialect)
     ModelRouter? router = null;
     NdjsonTransport? transport = null;
     var sessionsShutdown = false;
+    SessionPruneOptions? pruneOptions = null;
+    Task? pruneTask = null;
     try
     {
         try
@@ -118,24 +120,14 @@ static async Task<int> RunAcpCoreAsync(ParsedCli parsed, IAcpDialect dialect)
 
                 if (config.Sessions is { PruneOnStart: true } sessionsConfig && SessionAdmin.HasPruneLimits(sessionsConfig))
                 {
-                    try
-                    {
-                        var pruneResult = SessionAdmin.Prune(new SessionPruneOptions(
-                            SessionStore.ResolveRoot(null),
-                            DryRun: false,
-                            Yes: true,
-                            RetentionDays: sessionsConfig.RetentionDays,
-                            MaxPerDirectory: sessionsConfig.MaxPerDirectory,
-                            MaxTotalMB: sessionsConfig.MaxTotalMB,
-                            TrashRetentionDays: sessionsConfig.TrashRetentionDays));
-                        trace.Log(
-                            "sessions",
-                            $"pruneOnStart actions={pruneResult.Actions.Count} freed={pruneResult.FreedBytes} error={pruneResult.Error ?? "(none)"}");
-                    }
-                    catch (Exception ex)
-                    {
-                        trace.Log("sessions", $"pruneOnStart failed: {ex.Message}");
-                    }
+                    pruneOptions = new SessionPruneOptions(
+                        SessionStore.ResolveRoot(null),
+                        DryRun: false,
+                        Yes: true,
+                        RetentionDays: sessionsConfig.RetentionDays,
+                        MaxPerDirectory: sessionsConfig.MaxPerDirectory,
+                        MaxTotalMB: sessionsConfig.MaxTotalMB,
+                        TrashRetentionDays: sessionsConfig.TrashRetentionDays);
                 }
 
                 var processRunner = new Win32JobProcessRunner();
@@ -190,6 +182,32 @@ static async Task<int> RunAcpCoreAsync(ParsedCli parsed, IAcpDialect dialect)
         var activeTransport = transport!;
 
         using var cts = new CancellationTokenSource();
+        if (pruneOptions is { } startupPrune)
+        {
+            var pruneToken = cts.Token;
+            pruneTask = Task.Run(
+                () =>
+                {
+                    if (pruneToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        var pruneResult = SessionAdmin.Prune(startupPrune);
+                        trace.Log(
+                            "sessions",
+                            $"pruneOnStart actions={pruneResult.Actions.Count} freed={pruneResult.FreedBytes} error={pruneResult.Error ?? "(none)"}");
+                    }
+                    catch (Exception ex)
+                    {
+                        trace.Log("sessions", $"pruneOnStart failed: {ex.Message}");
+                    }
+                },
+                pruneToken);
+        }
+
         var signalRequested = 0;
 
         void RequestShutdown()
@@ -315,6 +333,18 @@ static async Task<int> RunAcpCoreAsync(ParsedCli parsed, IAcpDialect dialect)
         }
 
         router?.Dispose();
+
+        if (pruneTask is not null)
+        {
+            try
+            {
+                await Task.WhenAny(pruneTask, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Background prune must never block shutdown.
+            }
+        }
 
         if (transport is not null)
         {

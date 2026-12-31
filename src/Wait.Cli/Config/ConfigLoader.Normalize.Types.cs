@@ -431,13 +431,7 @@ public static partial class ConfigLoader
             if (model[compatibilityKey] is Dictionary<string, object?> compatibility)
             {
                 var label = $"models.{id}.compatibility";
-                foreach (var boolKey in new[]
-                         {
-                             "supportsStore", "supportsDeveloperRole", "supportsReasoningEffort",
-                             "supportsUsageInStreaming", "supportsStrictTools", "supportsToolChoice",
-                             "supportsTools", "supportsSystemMessage", "requiresToolsAfterSystem",
-                             "requiresAssistantAfterToolResult", "requiresReasoningContentOnAssistantMessages",
-                         })
+                foreach (var boolKey in ModelCompatibilityBoolKeys)
                 {
                     ValidateBoolField(compatibility, boolKey, $"{label}.{boolKey}", path, warnings);
                 }
@@ -452,6 +446,14 @@ public static partial class ConfigLoader
             }
         }
     }
+
+    private static readonly string[] ModelCompatibilityBoolKeys =
+    [
+        "supportsStore", "supportsDeveloperRole", "supportsReasoningEffort",
+        "supportsUsageInStreaming", "supportsStrictTools", "supportsToolChoice",
+        "supportsTools", "supportsSystemMessage", "requiresToolsAfterSystem",
+        "requiresAssistantAfterToolResult", "requiresReasoningContentOnAssistantMessages",
+    ];
 
     // ------------------------------------------------------------------ agents normalization
 

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -248,12 +249,13 @@ internal static partial class WebTools
         var charset = response.Content.Headers.ContentType?.CharSet;
         using var ms = new MemoryStream();
         var truncated = false;
-        await using (var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+        var chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
         {
-            var chunk = new byte[16 * 1024];
+            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             while (true)
             {
-                var read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false);
+                var read = await stream.ReadAsync(chunk.AsMemory(0, 16 * 1024), ct).ConfigureAwait(false);
                 if (read <= 0)
                 {
                     break;
@@ -274,23 +276,32 @@ internal static partial class WebTools
                 ms.Write(chunk, 0, read);
             }
         }
-
-        var bytes = ms.ToArray();
-        if (truncated)
+        finally
         {
-            bytes = TrimIncompleteUtf8Tail(bytes);
+            ArrayPool<byte>.Shared.Return(chunk);
         }
 
-        var body = Decode(bytes, charset);
+        if (!ms.TryGetBuffer(out var segment))
+        {
+            throw new InvalidOperationException("Response buffer is not accessible.");
+        }
+
+        var bytes = segment.AsSpan(0, (int)ms.Length);
+        if (truncated)
+        {
+            bytes = bytes[..TrimIncompleteUtf8TailLength(bytes)];
+        }
+
+        var body = DecodeSpan(bytes, charset);
         return new FetchResponse((int)response.StatusCode, contentType, charset, body, truncated);
     }
 
-    private static byte[] TrimIncompleteUtf8Tail(byte[] bytes)
+    private static int TrimIncompleteUtf8TailLength(ReadOnlySpan<byte> bytes)
     {
         var length = bytes.Length;
         if (length == 0)
         {
-            return bytes;
+            return 0;
         }
 
         // Walk back over at most 3 trailing bytes of a split UTF-8 sequence.
@@ -304,28 +315,23 @@ internal static partial class WebTools
 
         if (i < 0)
         {
-            return bytes;
+            return length;
         }
 
         var lead = bytes[i];
         var expected = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 1;
         if (expected == 1)
         {
-            return bytes;
+            return length;
         }
 
         var available = length - i;
-        if (available < expected)
-        {
-            var trimmed = new byte[i];
-            Array.Copy(bytes, trimmed, i);
-            return trimmed;
-        }
-
-        return bytes;
+        return available < expected ? i : length;
     }
 
-    public static string Decode(byte[] bytes, string? headerCharset)
+    public static string Decode(byte[] bytes, string? headerCharset) => DecodeSpan(bytes, headerCharset);
+
+    private static string DecodeSpan(ReadOnlySpan<byte> bytes, string? headerCharset)
     {
         Encoding encoding = Encoding.UTF8;
         string? charset = headerCharset?.Trim().Trim('"', '\'');
@@ -344,7 +350,7 @@ internal static partial class WebTools
 
         if (string.IsNullOrWhiteSpace(charset))
         {
-            var prefix = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 4096));
+            var prefix = Encoding.ASCII.GetString(bytes[..Math.Min(bytes.Length, 4096)]);
             var m = MetaCharsetRegex().Match(prefix);
             if (m.Success)
             {
@@ -366,7 +372,7 @@ internal static partial class WebTools
 
         if (encoding.CodePage == Encoding.UTF8.CodePage)
         {
-            bytes = TrimIncompleteUtf8Tail(bytes);
+            bytes = bytes[..TrimIncompleteUtf8TailLength(bytes)];
         }
 
         var text = encoding.GetString(bytes);
@@ -396,160 +402,762 @@ internal static partial class WebTools
             return string.Empty;
         }
 
-        try
+        var output = new StringBuilder(html.Length);
+        var frames = new Stack<HtmlFrame>();
+        var i = 0;
+        var length = html.Length;
+
+        StringBuilder Current() => frames.Count > 0 ? frames.Peek().Builder : output;
+
+        while (i < length)
         {
-            return HtmlToTextCore(html, markdown);
+            if (html[i] != '<')
+            {
+                var next = html.IndexOf('<', i);
+                if (next < 0)
+                {
+                    next = length;
+                }
+
+                AppendDecodedText(Current(), html.AsSpan(i, next - i));
+                i = next;
+                continue;
+            }
+
+            if (html.AsSpan(i).StartsWith("<!--", StringComparison.Ordinal))
+            {
+                var end = html.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                i = end < 0 ? length : end + 3;
+                continue;
+            }
+
+            if (i + 1 < length && (html[i + 1] == '!' || html[i + 1] == '?'))
+            {
+                var end = html.IndexOf('>', i + 2);
+                i = end < 0 ? length : end + 1;
+                continue;
+            }
+
+            var p = i + 1;
+            var closing = false;
+            if (p < length && html[p] == '/')
+            {
+                closing = true;
+                p++;
+            }
+
+            var nameStart = p;
+            while (p < length && IsTagNameChar(html[p]))
+            {
+                p++;
+            }
+
+            if (p == nameStart)
+            {
+                AppendDecodedText(Current(), html.AsSpan(i, 1));
+                i++;
+                continue;
+            }
+
+            var name = html.AsSpan(nameStart, p - nameStart);
+            var attrStart = p;
+            if (!TryScanTagEnd(html, p, out var tagEnd))
+            {
+                // Unclosed tag: no '>' remains, keep the remainder as literal text.
+                AppendDecodedText(Current(), html.AsSpan(i));
+                i = length;
+                break;
+            }
+
+            var attrs = html.AsSpan(attrStart, tagEnd - attrStart);
+            i = tagEnd + 1;
+
+            if (closing)
+            {
+                HandleClosingTag(name, markdown, output, frames);
+                continue;
+            }
+
+            if (IsTag(name, "script") || IsTag(name, "style") || IsTag(name, "noscript") ||
+                IsTag(name, "svg") || IsTag(name, "template"))
+            {
+                SkipElement(html, ref i, name);
+                continue;
+            }
+
+            if (IsTag(name, "pre"))
+            {
+                HandlePre(html, ref i, markdown, Current());
+                continue;
+            }
+
+            if (IsTag(name, "br"))
+            {
+                Current().Append('\n');
+                continue;
+            }
+
+            if (IsTag(name, "hr"))
+            {
+                if (markdown)
+                {
+                    Current().Append("\n\n---\n\n");
+                }
+
+                continue;
+            }
+
+            if (IsTag(name, "img"))
+            {
+                if (markdown)
+                {
+                    var src = ExtractAttribute(attrs, "src");
+                    var alt = ExtractAttribute(attrs, "alt");
+                    if (src.Length == 0)
+                    {
+                        Current().Append(alt);
+                    }
+                    else
+                    {
+                        Current().Append("![").Append(alt).Append("](").Append(src).Append(')');
+                    }
+                }
+
+                continue;
+            }
+
+            if (IsTag(name, "li"))
+            {
+                frames.Push(new HtmlFrame(HtmlFrameKind.ListItem));
+                continue;
+            }
+
+            if (!markdown)
+            {
+                continue;
+            }
+
+            if (IsTag(name, "a"))
+            {
+                var href = ExtractAttribute(attrs, "href").Trim();
+                frames.Push(new HtmlFrame(HtmlFrameKind.Link) { Argument = href });
+                continue;
+            }
+
+            if (IsTag(name, "strong") || IsTag(name, "b"))
+            {
+                if (AllowsFormatting(frames))
+                {
+                    frames.Push(new HtmlFrame(HtmlFrameKind.Bold));
+                }
+
+                continue;
+            }
+
+            if (IsTag(name, "em") || IsTag(name, "i"))
+            {
+                if (AllowsFormatting(frames))
+                {
+                    frames.Push(new HtmlFrame(HtmlFrameKind.Italic));
+                }
+
+                continue;
+            }
+
+            if (IsTag(name, "code"))
+            {
+                if (AllowsFormatting(frames))
+                {
+                    frames.Push(new HtmlFrame(HtmlFrameKind.Code));
+                }
+
+                continue;
+            }
+
+            if (name.Length == 2 && (name[0] == 'h' || name[0] == 'H') && name[1] >= '1' && name[1] <= '6' &&
+                (AllowsFormatting(frames) || frames.Count == 0) &&
+                !IsInsideInlineOrList(frames))
+            {
+                frames.Push(new HtmlFrame(HtmlFrameKind.Heading) { Level = name[1] - '0' });
+            }
         }
-        catch (RegexMatchTimeoutException)
+
+        // Unclosed formatting frames degrade to their inner text (like a non-matching regex pair).
+        while (frames.Count > 0)
         {
-            // Adversarial input: fall back to a linear tag-stripping pass rather than hanging.
-            return FallbackStripHtml(html);
+            var frame = frames.Pop();
+            AppendPlainFrame(Current(), frame);
+        }
+
+        return NormalizeOutput(output.ToString());
+    }
+
+    private enum HtmlFrameKind
+    {
+        Bold,
+        Italic,
+        Code,
+        Link,
+        Heading,
+        ListItem,
+    }
+
+    private sealed class HtmlFrame
+    {
+        public HtmlFrame(HtmlFrameKind kind)
+        {
+            Kind = kind;
+        }
+
+        public HtmlFrameKind Kind { get; }
+
+        public StringBuilder Builder { get; } = new();
+
+        public string Argument { get; init; } = string.Empty;
+
+        public int Level { get; init; }
+    }
+
+    private static bool AllowsFormatting(Stack<HtmlFrame> frames)
+    {
+        if (frames.Count == 0)
+        {
+            return true;
+        }
+
+        return frames.Peek().Kind is HtmlFrameKind.Bold or HtmlFrameKind.Italic or HtmlFrameKind.Code;
+    }
+
+    private static bool IsInsideInlineOrList(Stack<HtmlFrame> frames)
+    {
+        if (frames.Count == 0)
+        {
+            return false;
+        }
+
+        return frames.Peek().Kind is HtmlFrameKind.Link or HtmlFrameKind.ListItem or HtmlFrameKind.Heading;
+    }
+
+    private static void HandleClosingTag(ReadOnlySpan<char> name, bool markdown, StringBuilder output, Stack<HtmlFrame> frames)
+    {
+        if (IsTag(name, "li"))
+        {
+            if (frames.Count > 0 && frames.Peek().Kind == HtmlFrameKind.ListItem)
+            {
+                var frame = frames.Pop();
+                CurrentFor(output, frames).Append("\n- ").Append(frame.Builder.ToString().Trim());
+            }
+
+            return;
+        }
+
+        if (IsTag(name, "pre"))
+        {
+            return;
+        }
+
+        if (IsTag(name, "a"))
+        {
+            if (markdown && frames.Count > 0 && frames.Peek().Kind == HtmlFrameKind.Link)
+            {
+                var frame = frames.Pop();
+                var parent = CurrentFor(output, frames);
+                var inner = frame.Builder.ToString();
+                if (frame.Argument.Length == 0)
+                {
+                    parent.Append(inner);
+                }
+                else
+                {
+                    var label = inner.Trim();
+                    if (label.Length == 0)
+                    {
+                        label = frame.Argument;
+                    }
+
+                    parent.Append('[').Append(label).Append("](").Append(frame.Argument).Append(')');
+                }
+            }
+
+            return;
+        }
+
+        if (IsTag(name, "strong") || IsTag(name, "b"))
+        {
+            CloseFormatting(HtmlFrameKind.Bold, "**", "**", output, frames);
+            return;
+        }
+
+        if (IsTag(name, "em") || IsTag(name, "i"))
+        {
+            CloseFormatting(HtmlFrameKind.Italic, "*", "*", output, frames);
+            return;
+        }
+
+        if (IsTag(name, "code"))
+        {
+            CloseFormatting(HtmlFrameKind.Code, "`", "`", output, frames);
+            return;
+        }
+
+        if (name.Length == 2 && (name[0] == 'h' || name[0] == 'H') && name[1] >= '1' && name[1] <= '6')
+        {
+            if (markdown && frames.Count > 0 &&
+                frames.Peek().Kind == HtmlFrameKind.Heading &&
+                frames.Peek().Level == name[1] - '0')
+            {
+                var frame = frames.Pop();
+                var inner = frame.Builder.ToString().Trim();
+                CurrentFor(output, frames)
+                    .Append("\n\n")
+                    .Append('#', frame.Level)
+                    .Append(' ')
+                    .Append(inner)
+                    .Append("\n\n");
+            }
+
+            return;
+        }
+
+        if (IsBlockEndTag(name))
+        {
+            CurrentFor(output, frames).Append("\n\n");
         }
     }
 
-    private static string HtmlToTextCore(string html, bool markdown)
+    private static void CloseFormatting(
+        HtmlFrameKind kind,
+        string open,
+        string close,
+        StringBuilder output,
+        Stack<HtmlFrame> frames)
     {
-        var text = html.Replace("\r\n", "\n").Replace('\r', '\n');
-
-        // Strip controls used by our placeholders first so page content cannot forge them.
-        if (text.Contains('\u0000') || text.Contains('\u0001'))
+        if (frames.Count > 0 && frames.Peek().Kind == kind)
         {
-            text = text.Replace("\u0000", string.Empty).Replace("\u0001", string.Empty);
+            var frame = frames.Pop();
+            var parent = CurrentFor(output, frames);
+            parent.Append(open).Append(frame.Builder.ToString().Trim()).Append(close);
         }
+    }
 
-        // Clean comments/scripts before extracting <pre> so commented-out code never leaks.
-        text = CommentRegex().Replace(text, string.Empty);
-        text = ScriptStyleRegex().Replace(text, string.Empty);
-
-        // Preserve <pre> blocks in placeholders so code formatting survives whitespace cleanup.
-        var pres = new List<string>();
-        if (markdown)
+    private static void AppendPlainFrame(StringBuilder parent, HtmlFrame frame)
+    {
+        var inner = frame.Builder.ToString();
+        switch (frame.Kind)
         {
-            text = PreBlockRegex().Replace(text, m =>
-            {
-                var code = WebUtility.HtmlDecode(TagRegex().Replace(m.Groups[1].Value, string.Empty)).Trim('\n');
-                pres.Add("```\n" + code + "\n```");
-                return $"\n\n\u0001PRE{pres.Count - 1}\u0001\n\n";
-            });
-            text = LinkRegex().Replace(text, m =>
-            {
-                var href = m.Groups[1].Value.Trim();
-                var label = StripTags(m.Groups[2].Value).Trim();
+            case HtmlFrameKind.Link when frame.Argument.Length > 0:
+                var label = inner.Trim();
                 if (label.Length == 0)
                 {
-                    label = href;
+                    label = frame.Argument;
                 }
 
-                return href.Length == 0 ? label : $"[{label}]({href})";
-            });
-            text = ImageTagRegex().Replace(text, m =>
-            {
-                var tag = m.Value;
-                var src = ExtractAttribute(tag, "src");
-                var alt = ExtractAttribute(tag, "alt");
-                return src.Length == 0 ? alt : $"![{alt}]({src})";
-            });
-            text = HeadingRegex().Replace(text, m =>
-            {
-                var level = m.Groups[1].Value[0] - '0';
-                var inner = StripTags(m.Groups[2].Value).Trim();
-                return $"\n\n{new string('#', level)} {inner}\n\n";
-            });
-            text = HorizontalRuleRegex().Replace(text, "\n\n---\n\n");
-            text = ListItemRegex().Replace(text, m =>
-            {
-                var inner = StripTags(m.Groups[1].Value).Trim();
-                return "\n- " + inner;
-            });
-            text = BoldRegex().Replace(text, m => $"**{m.Groups[2].Value.Trim()}**");
-            text = ItalicRegex().Replace(text, m => $"*{m.Groups[2].Value.Trim()}*");
-            text = InlineCodeRegex().Replace(text, m => $"`{m.Groups[1].Value.Trim()}`");
+                parent.Append('[').Append(label).Append("](").Append(frame.Argument).Append(')');
+                break;
+            case HtmlFrameKind.ListItem:
+                parent.Append("\n- ").Append(inner.Trim());
+                break;
+            case HtmlFrameKind.Heading:
+                parent.Append("\n\n").Append('#', frame.Level).Append(' ').Append(inner.Trim()).Append("\n\n");
+                break;
+            case HtmlFrameKind.Bold:
+                parent.Append("**").Append(inner.Trim()).Append("**");
+                break;
+            case HtmlFrameKind.Italic:
+                parent.Append('*').Append(inner.Trim()).Append('*');
+                break;
+            case HtmlFrameKind.Code:
+                parent.Append('`').Append(inner.Trim()).Append('`');
+                break;
+            default:
+                parent.Append(inner);
+                break;
         }
-        else
-        {
-            text = PreBlockRegex().Replace(text, m => "\n\n" + WebUtility.HtmlDecode(TagRegex().Replace(m.Groups[1].Value, string.Empty)).Trim() + "\n\n");
-            text = ListItemRegex().Replace(text, m => "\n- " + StripTags(m.Groups[1].Value).Trim());
-        }
+    }
 
-        text = BreakRegex().Replace(text, "\n");
-        text = BlockEndRegex().Replace(text, "\n\n");
-        text = TagRegex().Replace(text, string.Empty);
-        text = WebUtility.HtmlDecode(text);
-        text = text.Replace("\u00a0", " ");
+    private static StringBuilder CurrentFor(StringBuilder output, Stack<HtmlFrame> frames) =>
+        frames.Count > 0 ? frames.Peek().Builder : output;
 
-        var lines = text.Split('\n');
-        var sb = new StringBuilder(text.Length);
-        var blankRun = 0;
-        foreach (var rawLine in lines)
+    private static bool IsBlockEndTag(ReadOnlySpan<char> name) =>
+        IsTag(name, "p") || IsTag(name, "div") || IsTag(name, "section") || IsTag(name, "article") ||
+        IsTag(name, "tr") || IsTag(name, "table") || IsTag(name, "ul") || IsTag(name, "ol") ||
+        IsTag(name, "header") || IsTag(name, "footer") || IsTag(name, "main") || IsTag(name, "aside") ||
+        IsTag(name, "nav") || IsTag(name, "blockquote");
+
+    private static bool IsTag(ReadOnlySpan<char> name, string tag) =>
+        name.Equals(tag, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTagNameChar(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is ':' or '-' or '_';
+
+    private static bool TryScanTagEnd(string html, int start, out int end)
+    {
+        var quote = '\0';
+        for (var i = start; i < html.Length; i++)
         {
-            var line = rawLine.TrimEnd();
-            if (line.Length == 0)
+            var c = html[i];
+            if (quote != '\0')
             {
-                blankRun++;
-                if (blankRun > 1)
+                if (c == quote)
                 {
-                    continue;
+                    quote = '\0';
                 }
-            }
-            else
-            {
-                blankRun = 0;
+
+                continue;
             }
 
-            sb.Append(line).Append('\n');
-        }
-
-        text = sb.ToString().Trim();
-        for (var i = 0; i < pres.Count; i++)
-        {
-            text = text.Replace($"\u0001PRE{i}\u0001", pres[i]);
-        }
-
-        return text;
-    }
-
-    private static string ExtractAttribute(string tag, string name)
-    {
-        foreach (Match attr in AttributeRegex().Matches(tag))
-        {
-            if (attr.Groups[1].Value.Equals(name, StringComparison.OrdinalIgnoreCase))
+            if (c == '"' || c == '\'')
             {
-                return (attr.Groups[2].Success ? attr.Groups[2].Value : attr.Groups[3].Success ? attr.Groups[3].Value : attr.Groups[4].Value).Trim();
-            }
-        }
-
-        return string.Empty;
-    }
-
-    private static string FallbackStripHtml(string html)
-    {
-        var sb = new StringBuilder(html.Length);
-        var inTag = false;
-        foreach (var c in html)
-        {
-            if (c == '<')
-            {
-                inTag = true;
+                quote = c;
                 continue;
             }
 
             if (c == '>')
             {
-                inTag = false;
-                continue;
-            }
-
-            if (!inTag)
-            {
-                sb.Append(c);
+                end = i;
+                return true;
             }
         }
 
-        var text = WebUtility.HtmlDecode(sb.ToString());
-        return CapOutput(text.Trim());
+        end = -1;
+        return false;
     }
 
-    public static string StripTags(string html) => TagRegex().Replace(html, string.Empty);
+    private static void SkipElement(string html, ref int i, ReadOnlySpan<char> name)
+    {
+        var length = html.Length;
+        while (i < length)
+        {
+            var lt = html.IndexOf('<', i);
+            if (lt < 0)
+            {
+                i = length;
+                return;
+            }
+
+            if (lt + 2 + name.Length < length &&
+                html[lt + 1] == '/' &&
+                html.AsSpan(lt + 2, name.Length).Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                var boundary = lt + 2 + name.Length;
+                if (html[boundary] == '>' || char.IsWhiteSpace(html[boundary]) || html[boundary] == '/')
+                {
+                    var gt = html.IndexOf('>', boundary);
+                    i = gt < 0 ? length : gt + 1;
+                    return;
+                }
+            }
+
+            i = lt + 1;
+        }
+    }
+
+    private static void HandlePre(string html, ref int i, bool markdown, StringBuilder target)
+    {
+        var content = new StringBuilder();
+        var closed = CapturePreContent(html, ref i, content);
+        var code = content.ToString();
+        if (!closed)
+        {
+            target.Append(code);
+            return;
+        }
+
+        if (markdown)
+        {
+            target.Append("\n\n```\n").Append(code.Trim('\n')).Append("\n```\n\n");
+        }
+        else
+        {
+            target.Append("\n\n").Append(code.Trim()).Append("\n\n");
+        }
+    }
+
+    private static bool CapturePreContent(string html, ref int i, StringBuilder sb)
+    {
+        var length = html.Length;
+        while (i < length)
+        {
+            if (html[i] != '<')
+            {
+                var next = html.IndexOf('<', i);
+                if (next < 0)
+                {
+                    next = length;
+                }
+
+                AppendDecodedText(sb, html.AsSpan(i, next - i));
+                i = next;
+                continue;
+            }
+
+            if (html.AsSpan(i).StartsWith("<!--", StringComparison.Ordinal))
+            {
+                var end = html.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                i = end < 0 ? length : end + 3;
+                continue;
+            }
+
+            if (i + 1 < length && (html[i + 1] == '!' || html[i + 1] == '?'))
+            {
+                var end = html.IndexOf('>', i + 2);
+                i = end < 0 ? length : end + 1;
+                continue;
+            }
+
+            var p = i + 1;
+            var closing = false;
+            if (p < length && html[p] == '/')
+            {
+                closing = true;
+                p++;
+            }
+
+            var nameStart = p;
+            while (p < length && IsTagNameChar(html[p]))
+            {
+                p++;
+            }
+
+            if (p == nameStart)
+            {
+                AppendDecodedText(sb, html.AsSpan(i, 1));
+                i++;
+                continue;
+            }
+
+            var name = html.AsSpan(nameStart, p - nameStart);
+            if (!TryScanTagEnd(html, p, out var tagEnd))
+            {
+                AppendDecodedText(sb, html.AsSpan(i));
+                i = length;
+                return false;
+            }
+
+            i = tagEnd + 1;
+            if (closing)
+            {
+                if (IsTag(name, "pre"))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (IsTag(name, "script") || IsTag(name, "style") || IsTag(name, "noscript") ||
+                IsTag(name, "svg") || IsTag(name, "template"))
+            {
+                SkipElement(html, ref i, name);
+            }
+        }
+
+        return false;
+    }
+
+    private static void AppendDecodedText(StringBuilder sb, ReadOnlySpan<char> text)
+    {
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        if (text.Contains('&'))
+        {
+            AppendNormalized(sb, WebUtility.HtmlDecode(text.ToString()).AsSpan());
+        }
+        else
+        {
+            AppendNormalized(sb, text);
+        }
+    }
+
+    private static void AppendNormalized(StringBuilder sb, ReadOnlySpan<char> text)
+    {
+        var start = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '\r' || c == '\u00a0')
+            {
+                if (i > start)
+                {
+                    sb.Append(text[start..i]);
+                }
+
+                if (c == '\r')
+                {
+                    sb.Append('\n');
+                    if (i + 1 < text.Length && text[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+                }
+                else
+                {
+                    sb.Append(' ');
+                }
+
+                start = i + 1;
+            }
+        }
+
+        if (start < text.Length)
+        {
+            sb.Append(text[start..]);
+        }
+    }
+
+    private static string ExtractAttribute(ReadOnlySpan<char> attrs, string name)
+    {
+        var i = 0;
+        while (i < attrs.Length)
+        {
+            while (i < attrs.Length && (char.IsWhiteSpace(attrs[i]) || attrs[i] == '/' || attrs[i] == '>'))
+            {
+                i++;
+            }
+
+            var nameStart = i;
+            while (i < attrs.Length && !char.IsWhiteSpace(attrs[i]) && attrs[i] != '=' && attrs[i] != '/' && attrs[i] != '>')
+            {
+                i++;
+            }
+
+            if (i == nameStart)
+            {
+                i++;
+                continue;
+            }
+
+            var attrName = attrs[nameStart..i];
+            while (i < attrs.Length && char.IsWhiteSpace(attrs[i]))
+            {
+                i++;
+            }
+
+            if (i >= attrs.Length || attrs[i] != '=')
+            {
+                continue;
+            }
+
+            i++;
+            while (i < attrs.Length && char.IsWhiteSpace(attrs[i]))
+            {
+                i++;
+            }
+
+            if (i >= attrs.Length)
+            {
+                break;
+            }
+
+            ReadOnlySpan<char> value;
+            if (attrs[i] == '"' || attrs[i] == '\'')
+            {
+                var quote = attrs[i];
+                i++;
+                var valueStart = i;
+                while (i < attrs.Length && attrs[i] != quote)
+                {
+                    i++;
+                }
+
+                value = attrs[valueStart..i];
+                if (i < attrs.Length)
+                {
+                    i++;
+                }
+            }
+            else
+            {
+                var valueStart = i;
+                while (i < attrs.Length && !char.IsWhiteSpace(attrs[i]) && attrs[i] != '>' && attrs[i] != '/')
+                {
+                    i++;
+                }
+
+                value = attrs[valueStart..i];
+            }
+
+            if (!attrName.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var text = value.ToString();
+            if (text.Contains('&'))
+            {
+                text = WebUtility.HtmlDecode(text);
+            }
+
+            return text.Replace("\r\n", " ", StringComparison.Ordinal)
+                .Replace('\r', ' ')
+                .Replace('\u00a0', ' ');
+        }
+
+        return string.Empty;
+    }
+
+    private static string NormalizeOutput(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        var blankRun = 0;
+        var lineStart = 0;
+        for (var i = 0; i <= text.Length; i++)
+        {
+            if (i != text.Length && text[i] != '\n')
+            {
+                continue;
+            }
+
+            var line = text.AsSpan(lineStart, i - lineStart).TrimEnd();
+            if (line.Length == 0)
+            {
+                blankRun++;
+                if (blankRun <= 1)
+                {
+                    sb.Append('\n');
+                }
+            }
+            else
+            {
+                blankRun = 0;
+                sb.Append(line).Append('\n');
+            }
+
+            lineStart = i + 1;
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    public static string StripTags(string html)
+    {
+        if (string.IsNullOrEmpty(html))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(html.Length);
+        var i = 0;
+        while (i < html.Length)
+        {
+            if (html[i] == '<')
+            {
+                var gt = html.IndexOf('>', i + 1);
+                if (gt > i + 1)
+                {
+                    i = gt + 1;
+                    continue;
+                }
+            }
+
+            sb.Append(html[i++]);
+        }
+
+        return sb.ToString();
+    }
 
     public static bool LooksLikeHtml(string contentType, string body)
     {
@@ -576,51 +1184,6 @@ internal static partial class WebTools
     public static string ParseHtmlEntities(string html) => WebUtility.HtmlDecode(html);
 
     private const int RegexTimeoutMs = 1000;
-
-    [GeneratedRegex("<pre[^>]*>(.*?)</pre>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex PreBlockRegex();
-
-    [GeneratedRegex("<!--.*?-->", RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex CommentRegex();
-
-    [GeneratedRegex("<(script|style|noscript|svg|template)[^>]*>.*?</\\1>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex ScriptStyleRegex();
-
-    [GeneratedRegex("<a\\b[^>]*\\bhref\\s*=\\s*[\"']([^\"']*)[\"'][^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex LinkRegex();
-
-    [GeneratedRegex("<img\\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex ImageTagRegex();
-
-    [GeneratedRegex("([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))", RegexOptions.CultureInvariant, RegexTimeoutMs)]
-    private static partial Regex AttributeRegex();
-
-    [GeneratedRegex("<h([1-6])[^>]*>(.*?)</h\\1>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex HeadingRegex();
-
-    [GeneratedRegex("<hr\\b[^>]*>", RegexOptions.IgnoreCase, RegexTimeoutMs)]
-    private static partial Regex HorizontalRuleRegex();
-
-    [GeneratedRegex("<li[^>]*>(.*?)</li>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex ListItemRegex();
-
-    [GeneratedRegex("<(strong|b)(?:\\s[^>]*)?>(.*?)</\\1>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex BoldRegex();
-
-    [GeneratedRegex("<(em|i)(?:\\s[^>]*)?>(.*?)</\\1>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex ItalicRegex();
-
-    [GeneratedRegex("<code[^>]*>(.*?)</code>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
-    private static partial Regex InlineCodeRegex();
-
-    [GeneratedRegex("<br\\s*/?>", RegexOptions.IgnoreCase, RegexTimeoutMs)]
-    private static partial Regex BreakRegex();
-
-    [GeneratedRegex("</(p|div|section|article|tr|table|ul|ol|header|footer|main|aside|nav|blockquote|h[1-6])>", RegexOptions.IgnoreCase, RegexTimeoutMs)]
-    private static partial Regex BlockEndRegex();
-
-    [GeneratedRegex("<[^>]+>", RegexOptions.None, RegexTimeoutMs)]
-    private static partial Regex TagRegex();
 
     [GeneratedRegex("<meta[^>]+charset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)", RegexOptions.IgnoreCase, RegexTimeoutMs)]
     private static partial Regex MetaCharsetRegex();

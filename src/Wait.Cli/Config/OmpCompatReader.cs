@@ -83,16 +83,16 @@ public static class OmpCompatReader
         var inModelRoles = false;
         var modelRolesIndent = -1;
 
-        foreach (var rawLine in yamlText.Split('\n'))
+        foreach (var rawLine in yamlText.AsSpan().EnumerateLines())
         {
-            var line = StripTrailingComment(rawLine.TrimEnd('\r'));
+            var line = StripTrailingComment(rawLine);
             if (IsBlankOrComment(line))
             {
                 continue;
             }
 
             var indent = CountLeadingSpaces(line);
-            var trimmed = line.AsSpan(indent);
+            var trimmed = line[indent..];
 
             if (inModelRoles && indent <= modelRolesIndent)
             {
@@ -188,16 +188,16 @@ public static class OmpCompatReader
             inModels = false;
         }
 
-        foreach (var rawLine in yamlText.Split('\n'))
+        foreach (var rawLine in yamlText.AsSpan().EnumerateLines())
         {
-            var line = StripTrailingComment(rawLine.TrimEnd('\r'));
+            var line = StripTrailingComment(rawLine);
             if (IsBlankOrComment(line))
             {
                 continue;
             }
 
             var indent = CountLeadingSpaces(line);
-            var trimmed = line.AsSpan(indent);
+            var trimmed = line[indent..];
 
             if (inProviders && indent <= providersIndent)
             {
@@ -531,7 +531,7 @@ public static class OmpCompatReader
         }
     }
 
-    private static string StripTrailingComment(string line)
+    private static ReadOnlySpan<char> StripTrailingComment(ReadOnlySpan<char> line)
     {
         var inSingle = false;
         var inDouble = false;
@@ -555,9 +555,13 @@ public static class OmpCompatReader
         return line;
     }
 
+    private static readonly string[] ConfigFileNames = ["config.yml", "config.yaml"];
+    private static readonly string[] ModelsFileNames = ["models.yml", "models.yaml"];
+    private static readonly string[] McpFileNames = ["mcp.json", ".mcp.json"];
+
     private static string? ReadDefaultModelFromConfig(string dir)
     {
-        foreach (var name in new[] { "config.yml", "config.yaml" })
+        foreach (var name in ConfigFileNames)
         {
             var text = TryReadCompatFile(Path.Combine(dir, name));
             if (text is not null)
@@ -571,7 +575,7 @@ public static class OmpCompatReader
 
     private static (List<CompatProviderConfig> Providers, List<CompatModelConfig> Models) ReadModelsYaml(string dir)
     {
-        foreach (var name in new[] { "models.yml", "models.yaml" })
+        foreach (var name in ModelsFileNames)
         {
             var text = TryReadCompatFile(Path.Combine(dir, name));
             if (text is not null)
@@ -585,7 +589,7 @@ public static class OmpCompatReader
 
     private static Dictionary<string, OmpMcpEntry> ReadMcpJson(string dir)
     {
-        foreach (var name in new[] { "mcp.json", ".mcp.json" })
+        foreach (var name in McpFileNames)
         {
             var text = TryReadCompatFile(Path.Combine(dir, name));
             if (text is null)
@@ -610,7 +614,7 @@ public static class OmpCompatReader
         return new Dictionary<string, OmpMcpEntry>();
     }
 
-    private static bool IsBlankOrComment(string line)
+    private static bool IsBlankOrComment(ReadOnlySpan<char> line)
     {
         for (var i = 0; i < line.Length; i++)
         {
@@ -622,7 +626,7 @@ public static class OmpCompatReader
         return true;
     }
 
-    private static int CountLeadingSpaces(string line)
+    private static int CountLeadingSpaces(ReadOnlySpan<char> line)
     {
         var count = 0;
         while (count < line.Length && line[count] == ' ')
@@ -656,17 +660,17 @@ public static class OmpCompatReader
         return key.Length > 0;
     }
 
-    private static string UnquoteScalar(string raw)
+    private static string UnquoteScalar(ReadOnlySpan<char> raw)
     {
         if (raw.Length >= 2)
         {
             if ((raw[0] == '"' && raw[^1] == '"') || (raw[0] == '\'' && raw[^1] == '\''))
             {
-                return raw[1..^1];
+                return raw[1..^1].ToString();
             }
         }
 
-        return raw;
+        return raw.ToString();
     }
 
     private sealed class ModelBuilder

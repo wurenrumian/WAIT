@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.IO.Enumeration;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -6,24 +9,40 @@ namespace Wait.Cli.Platform.Windows;
 /// <summary>
 /// Managed glob/grep engine over a directory tree. Excludes build/VCS directories, honors a
 /// simple root .gitignore, skips binary and very large files in grep, and returns deterministic
-/// sorted results.
+/// sorted results. Grep streams files line-by-line through pooled buffers (no whole-file reads).
 /// </summary>
 public sealed class ManagedSearchEngine : ISearchEngine
 {
     private const long MaxGrepFileBytes = 5 * 1024 * 1024;
     private const int BinaryProbeBytes = 8192;
+    private const int GrepByteChunk = 32 * 1024;
+    private const int GrepCharChunk = 64 * 1024;
 
-    private static readonly HashSet<string> ExcludedDirectories = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly Encoding Utf8 = Encoding.UTF8;
+    private static readonly Encoding Utf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+    private static readonly Encoding Utf16Be = new UnicodeEncoding(bigEndian: true, byteOrderMark: false);
+    private static readonly Encoding Utf32Le = new UTF32Encoding(bigEndian: false, byteOrderMark: false);
+    private static readonly Encoding Utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: false);
+
+    private static readonly string[] ExcludedDirectoryNames =
+    [
         ".git",
         "node_modules",
         "bin",
         "obj",
         ".vs",
         "out",
-    };
+    ];
 
-    public IReadOnlyList<string> Glob(string root, string pattern, int maxResults = 300, bool includeHidden = false)
+    private static readonly ConcurrentDictionary<string, GitIgnoreCacheEntry> GitIgnoreCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<string> Glob(
+        string root,
+        string pattern,
+        int maxResults = 300,
+        bool includeHidden = false,
+        CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(root) ||
             string.IsNullOrEmpty(pattern) ||
@@ -51,11 +70,16 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var entries = EnumerateEntries(rootFull, includeDirectories: true, includeHidden);
+        var entries = EnumerateEntries(rootFull, includeDirectories: true, includeHidden, ignoreRules, ct);
         var matches = new List<string>();
         foreach (var (_, relativePath) in entries)
         {
-            if (IsIgnored(ignoreRules, relativePath))
+            if (matches.Count >= maxResults)
+            {
+                break;
+            }
+
+            if (ignoreRules.Length > 0 && IsIgnored(ignoreRules, relativePath))
             {
                 continue;
             }
@@ -66,12 +90,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
             }
         }
 
-        matches.Sort(StringComparer.Ordinal);
-        if (matches.Count > maxResults)
-        {
-            matches.RemoveRange(maxResults, matches.Count - maxResults);
-        }
-
+        // EnumerateEntries already sorted by relative path (ordinal), so matches are sorted.
         return matches;
     }
 
@@ -82,7 +101,8 @@ public sealed class ManagedSearchEngine : ISearchEngine
         bool isRegex,
         bool caseSensitive,
         int contextLines,
-        int maxResults = 300)
+        int maxResults = 300,
+        CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(root) ||
             string.IsNullOrEmpty(pattern) ||
@@ -116,17 +136,18 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var files = EnumerateEntries(rootFull, includeDirectories: false, includeHidden: true);
+        var files = EnumerateEntries(rootFull, includeDirectories: false, includeHidden: true, ignoreRules, ct);
         var results = new List<GrepMatch>();
 
         foreach (var (fullPath, relativePath) in files)
         {
+            ct.ThrowIfCancellationRequested();
             if (results.Count >= maxResults)
             {
                 break;
             }
 
-            if (IsIgnored(ignoreRules, relativePath))
+            if (ignoreRules.Length > 0 && IsIgnored(ignoreRules, relativePath))
             {
                 continue;
             }
@@ -136,197 +157,404 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 continue;
             }
 
-            bool tooLarge;
-            try
-            {
-                tooLarge = new FileInfo(fullPath).Length > MaxGrepFileBytes;
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (tooLarge)
-            {
-                continue;
-            }
-
-            byte[] bytes;
-            try
-            {
-                bytes = File.ReadAllBytes(fullPath);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (bytes.Length == 0)
-            {
-                continue;
-            }
-
-            var (encoding, offset, isUnicodeBom) = DetectEncoding(bytes);
-            if (!isUnicodeBom)
-            {
-                var probeLength = Math.Min(bytes.Length, BinaryProbeBytes);
-                var binary = false;
-                for (var i = 0; i < probeLength; i++)
-                {
-                    if (bytes[i] == 0)
-                    {
-                        binary = true;
-                        break;
-                    }
-                }
-
-                if (binary)
-                {
-                    continue;
-                }
-            }
-
-            var text = encoding.GetString(bytes, offset, bytes.Length - offset);
-            var rawLines = text.Split('\n');
-            var lineCount = rawLines.Length;
-            if (lineCount > 0 && rawLines[^1].Length == 0)
-            {
-                lineCount--;
-            }
-
-            var lastEmittedLine = 0;
-            for (var i = 0; i < lineCount && results.Count < maxResults; i++)
-            {
-                var line = TrimCarriageReturn(rawLines[i]);
-                if (!matcher.IsMatch(line))
-                {
-                    continue;
-                }
-
-                var start = Math.Max(0, i - contextLines);
-                var end = Math.Min(lineCount - 1, i + contextLines);
-                for (var k = start; k <= end && results.Count < maxResults; k++)
-                {
-                    var lineNumber = k + 1;
-                    if (lineNumber <= lastEmittedLine)
-                    {
-                        continue;
-                    }
-
-                    results.Add(new GrepMatch(relativePath, lineNumber, TrimCarriageReturn(rawLines[k])));
-                    lastEmittedLine = lineNumber;
-                }
-            }
+            GrepFile(fullPath, relativePath, matcher, contextLines, maxResults, results, ct);
         }
 
         return results;
     }
 
-    private static (Encoding Encoding, int Offset, bool IsUnicodeBom) DetectEncoding(byte[] bytes)
+    private static void GrepFile(
+        string fullPath,
+        string relativePath,
+        Regex matcher,
+        int contextLines,
+        int maxResults,
+        List<GrepMatch> results,
+        CancellationToken ct)
+    {
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+        }
+        catch
+        {
+            return;
+        }
+
+        using (stream)
+        {
+            long length;
+            try
+            {
+                length = stream.Length;
+            }
+            catch
+            {
+                return;
+            }
+
+            if (length == 0 || length > MaxGrepFileBytes)
+            {
+                return;
+            }
+
+            var probe = ArrayPool<byte>.Shared.Rent(BinaryProbeBytes);
+            (Encoding Encoding, int Offset, bool IsUnicodeBom) detected;
+            try
+            {
+                var probeLength = ReadFully(stream, probe, Math.Min(BinaryProbeBytes, (int)Math.Min(length, BinaryProbeBytes)));
+                if (probeLength == 0)
+                {
+                    return;
+                }
+
+                detected = DetectEncoding(probe.AsSpan(0, probeLength));
+                if (!detected.IsUnicodeBom)
+                {
+                    for (var i = 0; i < probeLength; i++)
+                    {
+                        if (probe[i] == 0)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(probe);
+            }
+
+            try
+            {
+                stream.Position = detected.Offset;
+            }
+            catch
+            {
+                return;
+            }
+
+            var byteBuffer = ArrayPool<byte>.Shared.Rent(GrepByteChunk);
+            var charBuffer = ArrayPool<char>.Shared.Rent(GrepCharChunk);
+            var lineBuffer = ArrayPool<char>.Shared.Rent(256);
+            try
+            {
+                var decoder = detected.Encoding.GetDecoder();
+                var lineNumber = 0;
+                var lineLength = 0;
+                var lastEmitted = 0;
+                var pendingAfter = 0;
+                Queue<(int Number, string Text)>? context =
+                    contextLines > 0 ? new Queue<(int, string)>(contextLines + 1) : null;
+
+                void Emit(int number, string text)
+                {
+                    if (results.Count >= maxResults || number <= lastEmitted)
+                    {
+                        return;
+                    }
+
+                    results.Add(new GrepMatch(relativePath, number, text));
+                    lastEmitted = number;
+                }
+
+                void ProcessLine(ReadOnlySpan<char> line)
+                {
+                    if (line.Length > 0 && line[^1] == '\r')
+                    {
+                        line = line[..^1];
+                    }
+
+                    lineNumber++;
+                    if (pendingAfter > 0)
+                    {
+                        if (lineNumber > lastEmitted)
+                        {
+                            Emit(lineNumber, line.ToString());
+                        }
+
+                        pendingAfter--;
+                    }
+
+                    if (matcher.IsMatch(line))
+                    {
+                        if (context is { Count: > 0 })
+                        {
+                            foreach (var (number, text) in context)
+                            {
+                                Emit(number, text);
+                            }
+
+                            context.Clear();
+                        }
+
+                        if (lineNumber > lastEmitted)
+                        {
+                            Emit(lineNumber, line.ToString());
+                        }
+
+                        pendingAfter = contextLines;
+                    }
+                    else if (context is not null)
+                    {
+                        if (context.Count == contextLines)
+                        {
+                            context.Dequeue();
+                        }
+
+                        context.Enqueue((lineNumber, line.ToString()));
+                    }
+                }
+
+                bool AppendDecoded(char[] chars, int count)
+                {
+                    for (var i = 0; i < count; i++)
+                    {
+                        var c = chars[i];
+                        if (c == '\n')
+                        {
+                            ProcessLine(lineBuffer.AsSpan(0, lineLength));
+                            lineLength = 0;
+                            if (results.Count >= maxResults)
+                            {
+                                return true;
+                            }
+                        }
+                        else
+                        {
+                            if (lineLength == lineBuffer.Length)
+                            {
+                                var grown = ArrayPool<char>.Shared.Rent(lineBuffer.Length * 2);
+                                lineBuffer.AsSpan(0, lineLength).CopyTo(grown);
+                                ArrayPool<char>.Shared.Return(lineBuffer);
+                                lineBuffer = grown;
+                            }
+
+                            lineBuffer[lineLength++] = c;
+                        }
+                    }
+
+                    return false;
+                }
+
+                var bytesRead = 0;
+                while ((bytesRead = stream.Read(byteBuffer, 0, byteBuffer.Length)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var offset = 0;
+                    while (offset < bytesRead)
+                    {
+                        decoder.Convert(
+                            byteBuffer,
+                            offset,
+                            bytesRead - offset,
+                            charBuffer,
+                            0,
+                            charBuffer.Length,
+                            flush: false,
+                            out var bytesUsed,
+                            out var charsUsed,
+                            out _);
+                        offset += bytesUsed;
+                        if (charsUsed > 0 && AppendDecoded(charBuffer, charsUsed))
+                        {
+                            return;
+                        }
+
+                        if (bytesUsed == 0 && charsUsed == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                decoder.Convert(
+                    byteBuffer,
+                    0,
+                    0,
+                    charBuffer,
+                    0,
+                    charBuffer.Length,
+                    flush: true,
+                    out _,
+                    out var finalChars,
+                    out _);
+                if (finalChars > 0 && AppendDecoded(charBuffer, finalChars))
+                {
+                    return;
+                }
+
+                if (lineLength > 0)
+                {
+                    ProcessLine(lineBuffer.AsSpan(0, lineLength));
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(byteBuffer);
+                ArrayPool<char>.Shared.Return(charBuffer);
+                ArrayPool<char>.Shared.Return(lineBuffer);
+            }
+        }
+    }
+
+    private static int ReadFully(FileStream stream, byte[] buffer, int count)
+    {
+        var total = 0;
+        while (total < count)
+        {
+            var read = stream.Read(buffer, total, count - total);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+        }
+
+        return total;
+    }
+
+    private static (Encoding Encoding, int Offset, bool IsUnicodeBom) DetectEncoding(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
         {
-            return (new UTF32Encoding(bigEndian: false, byteOrderMark: false), 4, true);
+            return (Utf32Le, 4, true);
         }
 
         if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
         {
-            return (new UTF32Encoding(bigEndian: true, byteOrderMark: false), 4, true);
+            return (Utf32Be, 4, true);
         }
 
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
         {
-            return (new UnicodeEncoding(bigEndian: false, byteOrderMark: false), 2, true);
+            return (Utf16Le, 2, true);
         }
 
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
         {
-            return (new UnicodeEncoding(bigEndian: true, byteOrderMark: false), 2, true);
+            return (Utf16Be, 2, true);
         }
 
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
         {
-            return (Encoding.UTF8, 3, false);
+            return (Utf8, 3, false);
         }
 
-        return (Encoding.UTF8, 0, false);
+        return (Utf8, 0, false);
     }
 
-    private static string TrimCarriageReturn(string line)
+    private static bool IsHiddenEntry(ReadOnlySpan<char> name, FileAttributes attributes)
     {
-        return line.Length > 0 && line[^1] == '\r' ? line[..^1] : line;
+        return (name.Length > 0 && name[0] == '.') || (attributes & FileAttributes.Hidden) != 0;
     }
 
-    private static bool IsHiddenEntry(string name, FileAttributes attributes)
+    private static bool IsExcludedDirectory(ReadOnlySpan<char> name)
     {
-        return name.StartsWith('.') || (attributes & FileAttributes.Hidden) != 0;
+        foreach (var excluded in ExcludedDirectoryNames)
+        {
+            if (name.Equals(excluded, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static List<(string FullPath, string RelativePath)> EnumerateEntries(
         string rootFull,
         bool includeDirectories,
-        bool includeHidden)
+        bool includeHidden,
+        IgnoreRule[] ignoreRules,
+        CancellationToken ct)
     {
         var results = new List<(string, string)>();
-        var stack = new Stack<string>();
-        stack.Push(rootFull);
-
-        while (stack.Count > 0)
+        var pruneIgnoredDirectories = ignoreRules.Length > 0 && !HasNegatedRule(ignoreRules);
+        var options = new EnumerationOptions
         {
-            var directory = stack.Pop();
-            List<string> entries;
-            try
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = 0,
+            ReturnSpecialDirectories = false,
+            MatchType = MatchType.Simple,
+        };
+
+        var enumerable = new FileSystemEnumerable<(string FullPath, string RelativePath)>(
+            rootFull,
+            (ref FileSystemEntry entry) =>
             {
-                entries = new List<string>(Directory.EnumerateFileSystemEntries(directory));
-            }
-            catch
+                var full = entry.ToFullPath();
+                return (full, RelativePath(rootFull, full));
+            },
+            options)
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
             {
-                continue;
-            }
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
 
-            foreach (var entry in entries)
+                if (!includeHidden && IsHiddenEntry(entry.FileName, entry.Attributes))
+                {
+                    return false;
+                }
+
+                if (!includeDirectories && entry.IsDirectory)
+                {
+                    return false;
+                }
+
+                return true;
+            },
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
             {
-                FileAttributes attributes;
-                try
+                if (!entry.IsDirectory)
                 {
-                    attributes = File.GetAttributes(entry);
-                }
-                catch
-                {
-                    continue;
+                    return false;
                 }
 
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
                 {
-                    continue;
+                    return false;
                 }
 
-                var name = Path.GetFileName(entry);
-                if (!includeHidden && IsHiddenEntry(name, attributes))
+                if (!includeHidden && IsHiddenEntry(entry.FileName, entry.Attributes))
                 {
-                    continue;
+                    return false;
                 }
 
-                var isDirectory = (attributes & FileAttributes.Directory) != 0;
-                if (isDirectory)
+                if (IsExcludedDirectory(entry.FileName))
                 {
-                    if (ExcludedDirectories.Contains(name))
+                    return false;
+                }
+
+                if (pruneIgnoredDirectories)
+                {
+                    var relative = RelativePath(rootFull, entry.ToFullPath());
+                    if (IsIgnored(ignoreRules, relative))
                     {
-                        continue;
+                        return false;
                     }
-
-                    if (includeDirectories)
-                    {
-                        results.Add((entry, RelativePath(rootFull, entry)));
-                    }
-
-                    stack.Push(entry);
                 }
-                else
-                {
-                    results.Add((entry, RelativePath(rootFull, entry)));
-                }
-            }
+
+                return true;
+            },
+        };
+
+        foreach (var item in enumerable)
+        {
+            ct.ThrowIfCancellationRequested();
+            results.Add(item);
         }
 
         results.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Item2, b.Item2));
@@ -404,7 +632,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
                     sb.Append(braceDepth > 0 ? "|" : ",");
                     break;
                 default:
-                    sb.Append(Regex.Escape(c.ToString()));
+                    AppendEscapedLiteral(sb, c);
                     break;
             }
         }
@@ -412,15 +640,67 @@ public sealed class ManagedSearchEngine : ISearchEngine
         return sb.ToString();
     }
 
-    private static List<IgnoreRule> LoadGitIgnore(string rootFull)
+    private static void AppendEscapedLiteral(StringBuilder sb, char c)
     {
-        var rules = new List<IgnoreRule>();
-        var path = Path.Combine(rootFull, ".gitignore");
-        if (!File.Exists(path))
+        switch (c)
         {
+            case '\\':
+            case '.':
+            case '+':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+            case '^':
+            case '$':
+            case '|':
+            case '#':
+                sb.Append('\\').Append(c);
+                break;
+            default:
+                sb.Append(c);
+                break;
+        }
+    }
+
+    private static IgnoreRule[] LoadGitIgnore(string rootFull)
+    {
+        var path = Path.Combine(rootFull, ".gitignore");
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return Array.Empty<IgnoreRule>();
+            }
+
+            var stamp = info.LastWriteTimeUtc;
+            var length = info.Length;
+            if (GitIgnoreCache.TryGetValue(path, out var cached) &&
+                cached.LastWriteUtc == stamp &&
+                cached.Length == length)
+            {
+                return cached.Rules;
+            }
+
+            var rules = ParseGitIgnore(path);
+            if (GitIgnoreCache.Count > 128)
+            {
+                GitIgnoreCache.Clear();
+            }
+
+            GitIgnoreCache[path] = new GitIgnoreCacheEntry(stamp, length, rules);
             return rules;
         }
+        catch
+        {
+            return Array.Empty<IgnoreRule>();
+        }
+    }
 
+    private static IgnoreRule[] ParseGitIgnore(string path)
+    {
+        var rules = new List<IgnoreRule>();
         try
         {
             foreach (var rawLine in File.ReadLines(path))
@@ -477,13 +757,26 @@ public sealed class ManagedSearchEngine : ISearchEngine
         }
         catch
         {
-            return rules;
+            return rules.ToArray();
         }
 
-        return rules;
+        return rules.ToArray();
     }
 
-    private static bool IsIgnored(List<IgnoreRule> rules, string relativePath)
+    private static bool HasNegatedRule(IgnoreRule[] rules)
+    {
+        foreach (var rule in rules)
+        {
+            if (rule.Negated)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsIgnored(IgnoreRule[] rules, string relativePath)
     {
         var ignored = false;
         foreach (var rule in rules)
@@ -498,4 +791,6 @@ public sealed class ManagedSearchEngine : ISearchEngine
     }
 
     private sealed record IgnoreRule(Regex Pattern, bool Negated);
+
+    private sealed record GitIgnoreCacheEntry(DateTime LastWriteUtc, long Length, IgnoreRule[] Rules);
 }
