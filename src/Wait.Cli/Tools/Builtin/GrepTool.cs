@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
+using Wait.Cli.Session;
 
 namespace Wait.Cli.Tools.Builtin;
 
@@ -10,11 +11,17 @@ public sealed class GrepTool : ITool
 {
     private readonly ISearchEngine _searchEngine;
     private readonly WaitConfig _config;
+    private readonly string? _sessionRoot;
 
-    public GrepTool(ISearchEngine searchEngine, WaitConfig config)
+    public GrepTool(ISearchEngine searchEngine, WaitConfig config) : this(searchEngine, config, sessionRoot: null)
+    {
+    }
+
+    public GrepTool(ISearchEngine searchEngine, WaitConfig config, string? sessionRoot)
     {
         _searchEngine = searchEngine;
         _config = config;
+        _sessionRoot = string.IsNullOrWhiteSpace(sessionRoot) ? null : sessionRoot;
     }
 
     public string Name => "grep";
@@ -104,6 +111,18 @@ public sealed class GrepTool : ITool
             return Task.FromResult(ToolArguments.Error("Argument 'limit' must be >= 1."));
         }
 
+        if (!string.IsNullOrWhiteSpace(rawPath) && rawPath.StartsWith("wait://", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult(GrepWaitSession(
+                invocation,
+                rawPath,
+                pattern,
+                literal,
+                caseSensitiveOpt ?? true,
+                context,
+                limit));
+        }
+
         string root;
         if (string.IsNullOrWhiteSpace(rawPath))
         {
@@ -169,4 +188,145 @@ public sealed class GrepTool : ITool
 
         return Task.FromResult(new ToolResult(builder.ToString(), IsError: false, Kind: "search"));
     }
+
+    private ToolResult GrepWaitSession(
+        ToolInvocation invocation,
+        string rawPath,
+        string pattern,
+        bool literal,
+        bool caseSensitive,
+        int contextLines,
+        int limit)
+    {
+        var sessionRoot = ResolveSessionRoot(invocation);
+        var resolved = SessionSelector.Resolve(rawPath, sessionRoot, invocation.SessionId);
+        if (resolved.Status != SessionSelectorStatus.Ok)
+        {
+            return ToolArguments.Error(resolved.Error ?? $"Invalid wait://session URI: {rawPath}");
+        }
+
+        var store = SessionStore.Open(sessionRoot, resolved.SessionId);
+        if (store is null)
+        {
+            return ToolArguments.Error($"Session not found: {resolved.SessionId}");
+        }
+
+        string rendered;
+        using (store)
+        {
+            rendered = SessionSelector.RenderSessionText(store);
+        }
+
+        var regexPattern = literal ? Regex.Escape(pattern) : pattern;
+        var options = RegexOptions.CultureInvariant |
+                      (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
+        var maxResults = limit == int.MaxValue ? limit : limit + 1;
+        List<GrepMatch> matches;
+        try
+        {
+            var matcher = new Regex(regexPattern, options, TimeSpan.FromSeconds(2));
+            var lines = rendered.Split('\n');
+            var lineCount = lines.Length;
+            if (lineCount > 0 && lines[^1].Length == 0)
+            {
+                lineCount--;
+            }
+
+            matches = new List<GrepMatch>();
+            var lastEmitted = 0;
+            for (var i = 0; i < lineCount && matches.Count < maxResults; i++)
+            {
+                var line = TrimCarriageReturn(lines[i]);
+                if (!matcher.IsMatch(line))
+                {
+                    continue;
+                }
+
+                var start = Math.Max(0, i - contextLines);
+                var end = Math.Min(lineCount - 1, i + contextLines);
+                for (var k = start; k <= end && matches.Count < maxResults; k++)
+                {
+                    var lineNumber = k + 1;
+                    if (lineNumber <= lastEmitted)
+                    {
+                        continue;
+                    }
+
+                    matches.Add(new GrepMatch(rawPath, lineNumber, TrimCarriageReturn(lines[k])));
+                    lastEmitted = lineNumber;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException)
+        {
+            return ToolArguments.Error($"Grep failed: {ex.Message}");
+        }
+
+        if (matches.Count == 0)
+        {
+            return new ToolResult("No matches found.", IsError: false, Kind: "search");
+        }
+
+        var truncated = matches.Count > limit;
+        var shown = truncated ? limit : matches.Count;
+        var builder = new StringBuilder();
+        for (var i = 0; i < shown; i++)
+        {
+            var match = matches[i];
+            if (i > 0)
+            {
+                builder.Append('\n');
+            }
+
+            builder.Append(match.Path)
+                .Append(':')
+                .Append(match.LineNumber)
+                .Append(": ")
+                .Append(match.Line);
+        }
+
+        if (truncated)
+        {
+            builder.Append("\n[Showing first ")
+                .Append(shown)
+                .Append(" matches. Increase 'limit' to see more.]");
+        }
+
+        return new ToolResult(builder.ToString(), IsError: false, Kind: "search");
+    }
+
+    private string ResolveSessionRoot(ToolInvocation invocation)
+    {
+        if (!string.IsNullOrWhiteSpace(_sessionRoot))
+        {
+            return _sessionRoot!;
+        }
+
+        if (!string.IsNullOrWhiteSpace(invocation.LogsDirectory))
+        {
+            try
+            {
+                var logs = Path.GetFullPath(invocation.LogsDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var sessionDirectory = Path.GetDirectoryName(logs);
+                if (!string.IsNullOrEmpty(sessionDirectory))
+                {
+                    var root = Path.GetDirectoryName(sessionDirectory);
+                    if (!string.IsNullOrEmpty(root))
+                    {
+                        return root;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Fall through to the configured/default session root.
+            }
+        }
+
+        return SessionStore.ResolveRoot(null);
+    }
+
+    private static string TrimCarriageReturn(string line) =>
+        line.Length > 0 && line[^1] == '\r' ? line[..^1] : line;
 }

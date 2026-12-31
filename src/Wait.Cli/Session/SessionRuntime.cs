@@ -31,6 +31,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     private readonly SessionServices _svc;
     private readonly SessionManager _manager;
     private readonly SessionStore _store;
+    private readonly SessionLock? _sessionLock;
     private readonly OverflowStore _overflow;
     private readonly ToolRegistry _registry;
     private readonly McpManager? _mcp;
@@ -124,11 +125,13 @@ public sealed class SessionRuntime : IAsyncDisposable
         ToolRegistry registry,
         McpManager? mcp,
         ResolvedModel? model,
-        string? effort)
+        string? effort,
+        SessionLock? sessionLock = null)
     {
         _svc = services;
         _manager = manager;
         _store = store;
+        _sessionLock = sessionLock;
         _registry = registry;
         _mcp = mcp;
         _model = model;
@@ -197,6 +200,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         var root = SessionStore.ResolveRoot(services.SessionRootOverride);
         var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
         SessionStore store;
+        var createdNew = false;
         if (!string.IsNullOrEmpty(existingSessionId))
         {
             var opened = SessionStore.Open(root, existingSessionId);
@@ -210,55 +214,91 @@ public sealed class SessionRuntime : IAsyncDisposable
         else
         {
             store = SessionStore.Create(root, cwd, model: initialModel?.Id);
+            createdNew = true;
         }
 
-        // Session tool registry = builtin tools (shared instances) + per-session MCP proxy tools.
-        var registry = new ToolRegistry();
-        foreach (var tool in services.BuiltinTools.All)
+        // Cross-process/instance exclusion: one live runtime per session id.
+        if (!SessionLock.TryAcquire(store.SessionId, root, out var sessionLock) || sessionLock is null)
         {
-            registry.Register(tool);
+            store.Dispose();
+            if (createdNew)
+            {
+                try
+                {
+                    File.Delete(store.FilePath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            throw services.Dialect.CreateSessionBusyError();
         }
 
-        if (services.ExtraTools is { Count: > 0 } extraTools)
+        try
         {
-            foreach (var tool in extraTools)
+            // Session tool registry = builtin tools (shared instances) + per-session MCP proxy tools.
+            var registry = new ToolRegistry();
+            foreach (var tool in services.BuiltinTools.All)
             {
                 registry.Register(tool);
             }
-        }
 
-        McpManager? mcp = null;
-        if (services.Compat is not null)
+            if (services.ExtraTools is { Count: > 0 } extraTools)
+            {
+                foreach (var tool in extraTools)
+                {
+                    registry.Register(tool);
+                }
+            }
+
+            McpManager? mcp = null;
+            if (services.Compat is not null)
+            {
+                try
+                {
+                    mcp = await McpManager.CreateAsync(
+                        services.Config,
+                        services.Compat,
+                        incomingMcp,
+                        registry,
+                        services.ProcessRunner,
+                        services.Trace,
+                        ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    services.Trace.Log("mcp", $"MCP init failed: {ex.Message}");
+                }
+            }
+
+            if (services.Config.CodeMode is { Enabled: true } codeMode)
+            {
+                // v0 only targets MCP tools; other targets still bind the MCP registry.
+                registry.Register(new McpSearchTool(registry));
+                registry.Register(new CodeExecuteTool(registry, new JintCodeEngine(), codeMode));
+            }
+
+            return new SessionRuntime(
+                services,
+                manager,
+                store,
+                registry,
+                mcp,
+                initialModel,
+                effort: null,
+                sessionLock);
+        }
+        catch
         {
-            try
-            {
-                mcp = await McpManager.CreateAsync(
-                    services.Config,
-                    services.Compat,
-                    incomingMcp,
-                    registry,
-                    services.ProcessRunner,
-                    services.Trace,
-                    ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                services.Trace.Log("mcp", $"MCP init failed: {ex.Message}");
-            }
+            sessionLock.Release();
+            store.Dispose();
+            throw;
         }
-
-        if (services.Config.CodeMode is { Enabled: true } codeMode)
-        {
-            // v0 only targets MCP tools; other targets still bind the MCP registry.
-            registry.Register(new McpSearchTool(registry));
-            registry.Register(new CodeExecuteTool(registry, new JintCodeEngine(), codeMode));
-        }
-
-        return new SessionRuntime(services, manager, store, registry, mcp, initialModel, effort: null);
     }
 
     public IEnumerable<AcpCommandInfo> BuildAvailableCommands()
@@ -491,6 +531,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             try
             {
                 await Task.Delay(IdleTickInterval, _time, _idleCts.Token).ConfigureAwait(false);
+                _sessionLock?.Refresh();
                 MaybeFlushIdle();
                 await MaybeRunIdleCompactionAsync(_idleCts.Token).ConfigureAwait(false);
             }
@@ -1033,7 +1074,10 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
             if (action is "read" or "edit")
             {
-                var external = _permissions.CheckExternalDirectory(resource, Cwd);
+                // wait://session/* is a virtual in-store resource, never an external directory.
+                var external = resource.StartsWith("wait://", StringComparison.OrdinalIgnoreCase)
+                    ? PermissionEffect.Allow
+                    : _permissions.CheckExternalDirectory(resource, Cwd);
                 if (external != PermissionEffect.Allow)
                 {
                     var fullPath = resource;
@@ -2442,6 +2486,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
 
         _store.Dispose();
+        _sessionLock?.Release();
     }
 
     private static string ExtractPromptText(List<AcpContentBlock> blocks) =>

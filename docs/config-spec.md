@@ -41,6 +41,7 @@
 | `provider` | object | OpenCode provider 表（旧别名 `providers`）；见下 |
 | `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
 | `websearch` | object | 占位 |
+| `sessions` | object | 会话保留/清理策略（`w8 session prune` 与 `pruneOnStart`），见下 |
 
 ### agents
 
@@ -327,6 +328,23 @@ OpenCode v2 新键（推荐）：
 "shell": "auto"   // 或 "cmd" | "powershell" | "pwsh" | "git-bash" | "/bin/sh" 或 { "path": "…", "args": ["-c"], "timeoutMs": 120000 }
 ```
 
+## sessions
+
+```jsonc
+"sessions": {
+  "retentionDays": 0,        // 超过 N 天的会话软删到 .trash/（0 = 关闭）
+  "maxPerDirectory": 0,      // 每个 cwd 目录最多保留 N 个（按 updatedAt 保留最新，0 = 关闭）
+  "maxTotalMB": 0,           // 会话文件总大小超过 N MB 时从最旧开始软删直到达标（0 = 关闭）
+  "trashRetentionDays": 7,   // .trash/ 中超过 N 天的条目永久删除（最小 1）
+  "pruneOnStart": false      // w8 acp 启动前，若开启且任一 limit 开启，自动执行一次 prune
+}
+```
+
+- 归一化：`retentionDays` / `maxPerDirectory` / `maxTotalMB` 非正数 → 0；`trashRetentionDays` 小于 1 → 1；未知键忽略；非法类型给 warning 并回退（数字 0，`pruneOnStart` false）。
+- `pruneOnStart` 的自动 prune 不需要 `--yes`；失败只写 trace，不阻塞 ACP 启动。CLI 手动 `w8 session prune`（非 `--dry-run`）在非交互环境需要 `--yes`。
+- 活跃锁（非 stale）会话始终跳过；stale 锁（pid 不存在或心跳超过 60s）可被接管。
+- 命令用法见 [session-cli](./session-cli.md)。
+
 ## 新旧键别名表（汇总）
 
 | 旧 / wait 键 | 新 / OpenCode 键 | 行为 |
@@ -360,11 +378,12 @@ OpenCode v2 新键（推荐）：
 - `tool_output.max_lines`: 2000；`max_bytes`: 51200；其余见上
 - `images.noAutoResize`: false；`maxDimension`: 1568；`maxBytes`: 524288；`evictionStep`: 0.25；`blockImages`: false
 - `codeMode.enabled`: false
+- `sessions`: `retentionDays` 0；`maxPerDirectory` 0；`maxTotalMB` 0；`trashRetentionDays` 7；`pruneOnStart` false
 - `permissions`: base policy 见上
 
 ## 会话存储
 
-会话 JSONL 为 w8 自有 v2 格式（首行 `session` header + 统一信封条目，图片外置到 `<sessionDir>/blobs/<sha256>`），详见 [上下文策略](./context-policy.md#会话存储格式jsonl-v2)。配置中不再有会话导出选项。
+会话 JSONL 为 w8 自有 v2 格式（首行 `session` header + 统一信封条目，图片外置到 `<sessionDir>/blobs/<sha256>`），详见 [上下文策略](./context-policy.md#会话存储格式jsonl-v2)。配置中不再有会话导出选项。只读查看/导出与管理命令（`w8 session list/show/export/rename/rm/prune/check/search`、`wait://session/*`）见 [session-cli](./session-cli.md)；会话锁文件位于 `<root>/.locks/<sessionId>.lock`。
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 

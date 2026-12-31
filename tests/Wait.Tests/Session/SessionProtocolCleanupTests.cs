@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Wait.Cli.Session;
 using Wait.Tests.Support;
 using Xunit;
 
@@ -27,12 +28,19 @@ public sealed class SessionProtocolCleanupTests
                          meta.TryGetProperty("steering", out _));
         }
 
+        // Load an existing, non-active session file (an active session is held by its lock).
+        const string loadId = "20261231-000000_loadtest";
+        using (var stored = SessionStore.Create(h.SessionRoot, h.WorkDirectory, sessionId: loadId, model: "fake/test"))
+        {
+            stored.AppendUserMessage("hello");
+        }
+
         await h.SendAsync(JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
             id = 22,
             method = "session/load",
-            @params = new { sessionId = sid, cwd = h.WorkDirectory, mcpServers = Array.Empty<object>() },
+            @params = new { sessionId = loadId, cwd = h.WorkDirectory, mcpServers = Array.Empty<object>() },
         }));
         using (var resp = await h.ReadUntilIdAsync(22))
         {

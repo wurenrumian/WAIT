@@ -21,7 +21,7 @@ public static partial class ConfigLoader
     {
         "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
-        "provider", "providers", "models", "websearch",
+        "provider", "providers", "models", "websearch", "sessions",
     };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
@@ -652,11 +652,70 @@ public static partial class ConfigLoader
             NormalizeToolOutput(toolOutput, path, warnings);
         }
 
+        if (TryGetKey(tree, "sessions", out var sessionsKey) && tree[sessionsKey] is not null)
+        {
+            if (tree[sessionsKey] is Dictionary<string, object?> sessions)
+            {
+                NormalizeSessions(sessions, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid sessions in {path}: expected object");
+                tree.Remove(sessionsKey);
+            }
+        }
+
         NormalizeProviders(tree, path, warnings);
         NormalizeAgents(tree, path, warnings);
         NormalizeSkills(tree, path, warnings);
         NormalizeCommands(tree, path, warnings);
         NormalizeInstructions(tree, path, warnings);
+    }
+
+    private static readonly string[] SessionNumericKeys =
+    [
+        "retentionDays", "maxPerDirectory", "maxTotalMB", "trashRetentionDays",
+    ];
+
+    private static void NormalizeSessions(Dictionary<string, object?> sessions, string path, List<string> warnings)
+    {
+        foreach (var key in SessionNumericKeys)
+        {
+            if (!TryGetKey(sessions, key, out var actualKey) || sessions[actualKey] is null)
+            {
+                continue;
+            }
+
+            if (TryGetLong(sessions[actualKey], out var value))
+            {
+                if (key == "trashRetentionDays")
+                {
+                    if (value < 1)
+                    {
+                        value = 1;
+                    }
+                }
+                else if (value < 0)
+                {
+                    value = 0;
+                }
+
+                sessions[actualKey] = value;
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid sessions.{key} in {path}: expected integer");
+                sessions[actualKey] = key == "trashRetentionDays" ? 7L : 0L;
+            }
+        }
+
+        if (TryGetKey(sessions, "pruneOnStart", out var pruneKey) &&
+            sessions[pruneKey] is not null &&
+            sessions[pruneKey] is not bool)
+        {
+            AddWarning(warnings, $"invalid sessions.pruneOnStart in {path}: expected boolean");
+            sessions[pruneKey] = false;
+        }
     }
 
     private static readonly string[] LegacyCompactionKeys =
@@ -2532,6 +2591,26 @@ public static partial class ConfigLoader
         NormalizeToolOutput(cfg.ToolOutput);
         cfg.Images ??= new ImagesConfig();
         cfg.CodeMode ??= new CodeModeConfig();
+        cfg.Sessions ??= new SessionsConfig();
+        if (cfg.Sessions.RetentionDays < 0)
+        {
+            cfg.Sessions.RetentionDays = 0;
+        }
+
+        if (cfg.Sessions.MaxPerDirectory < 0)
+        {
+            cfg.Sessions.MaxPerDirectory = 0;
+        }
+
+        if (cfg.Sessions.MaxTotalMB < 0)
+        {
+            cfg.Sessions.MaxTotalMB = 0;
+        }
+
+        if (cfg.Sessions.TrashRetentionDays < 1)
+        {
+            cfg.Sessions.TrashRetentionDays = 1;
+        }
     }
 
     private static void NormalizeToolOutput(ToolOutputConfig output)
@@ -3000,6 +3079,17 @@ public static partial class ConfigLoader
               "type": "object",
               "properties": {
                 "enabled": { "type": "boolean" }
+              }
+            },
+            "sessions": {
+              "type": "object",
+              "description": "Session retention/prune policy (w8 session prune and pruneOnStart). Zero disables a limit.",
+              "properties": {
+                "retentionDays": { "type": "integer", "minimum": 0, "default": 0, "description": "Soft-delete sessions older than N days (0 = disabled)" },
+                "maxPerDirectory": { "type": "integer", "minimum": 0, "default": 0, "description": "Keep at most N newest sessions per cwd directory (0 = disabled)" },
+                "maxTotalMB": { "type": "integer", "minimum": 0, "default": 0, "description": "Soft-delete oldest sessions until total size fits N MB (0 = disabled)" },
+                "trashRetentionDays": { "type": "integer", "minimum": 1, "default": 7, "description": "Permanently delete .trash entries older than N days" },
+                "pruneOnStart": { "type": "boolean", "default": false, "description": "Run prune once before entering ACP when any limit is enabled" }
               }
             }
           },

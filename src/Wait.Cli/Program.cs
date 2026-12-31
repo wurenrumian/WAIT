@@ -20,6 +20,11 @@ if (args.Length > 0 && args[0] == "bench")
     return BenchCommand.Run(args[1..], Console.Out);
 }
 
+if (args.Length > 0 && args[0] == "session")
+{
+    return SessionCommand.Run(args[1..], Console.Out, Console.Error);
+}
+
 var parsed = ArgParser.Parse(args);
 var dialect = new OrcaAcpDialect();
 
@@ -77,6 +82,29 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
         }
 
         var config = configResult.Config;
+
+        if (config.Sessions is { PruneOnStart: true } sessionsConfig && SessionAdmin.HasPruneLimits(sessionsConfig))
+        {
+            try
+            {
+                var pruneResult = SessionAdmin.Prune(new SessionPruneOptions(
+                    SessionStore.ResolveRoot(null),
+                    DryRun: false,
+                    Yes: true,
+                    RetentionDays: sessionsConfig.RetentionDays,
+                    MaxPerDirectory: sessionsConfig.MaxPerDirectory,
+                    MaxTotalMB: sessionsConfig.MaxTotalMB,
+                    TrashRetentionDays: sessionsConfig.TrashRetentionDays));
+                trace.Log(
+                    "sessions",
+                    $"pruneOnStart actions={pruneResult.Actions.Count} freed={pruneResult.FreedBytes} error={pruneResult.Error ?? "(none)"}");
+            }
+            catch (Exception ex)
+            {
+                trace.Log("sessions", $"pruneOnStart failed: {ex.Message}");
+            }
+        }
+
         var processRunner = new Win32JobProcessRunner();
         var fileStore = new Win32AtomicFileStore();
         var imageCodec = new Win32WicImageCodec();
@@ -146,5 +174,7 @@ static void PrintHelp(IAcpDialect dialect)
     Console.WriteLine("  w8 doctor");
     Console.WriteLine("  w8 memory [--json]");
     Console.WriteLine("  w8 bench [all|idle|text|images|codemode] [--json] [--quick]");
+    Console.WriteLine("  w8 session list|show|export|rename|rm|prune|check|search [options] (w8 session --help)");
+    Console.WriteLine("  w8 session --help");
     Console.WriteLine("  w8 --version");
 }

@@ -219,21 +219,68 @@ public sealed class SessionStore : IDisposable
             return null;
         }
 
+        var filePath = FindSessionFile(rootDir, stem);
+        return filePath is null ? null : OpenPath(filePath);
+    }
+
+    /// <summary>
+    /// Locates &lt;sessionId&gt;.jsonl under the root directory (or one of its cwd subdirectories).
+    /// Accepts a bare session id (with or without the .jsonl suffix). Returns null when not found.
+    /// </summary>
+    public static string? FindSessionFile(string rootDir, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string root;
+        try
+        {
+            root = Path.GetFullPath(rootDir);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        if (!Directory.Exists(root))
+        {
+            return null;
+        }
+
+        var stem = sessionId.Trim();
+        if (stem.EndsWith(JsonlExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            stem = stem[..^JsonlExtension.Length];
+        }
+
+        if (stem.Length == 0 || stem.Contains('/') || stem.Contains('\\') || stem.Contains("..", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         var fileName = stem + JsonlExtension;
         var direct = Path.Combine(root, fileName);
         if (File.Exists(direct))
         {
-            return OpenFile(direct);
+            return direct;
         }
 
         try
         {
             foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(static d => d, StringComparer.Ordinal))
             {
+                var name = Path.GetFileName(dir);
+                if (name.StartsWith('.'))
+                {
+                    continue;
+                }
+
                 var candidate = Path.Combine(dir, fileName);
                 if (File.Exists(candidate))
                 {
-                    return OpenFile(candidate);
+                    return candidate;
                 }
             }
         }
@@ -247,6 +294,111 @@ public sealed class SessionStore : IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>Directory containing the session file, or null when the session does not exist.</summary>
+    public static string? GetSessionDirectory(string rootDir, string sessionId)
+    {
+        var file = FindSessionFile(rootDir, sessionId);
+        return file is null ? null : Path.GetDirectoryName(file);
+    }
+
+    /// <summary>
+    /// Enumerates all session .jsonl paths under the root (top-level and one cwd-directory level,
+    /// skipping dot-directories such as .locks/.trash/.corrupt). Sorted ordinal for determinism.
+    /// </summary>
+    public static IReadOnlyList<string> EnumerateSessionFiles(string rootDir)
+    {
+        var results = new List<string>();
+        if (string.IsNullOrWhiteSpace(rootDir))
+        {
+            return results;
+        }
+
+        string root;
+        try
+        {
+            root = Path.GetFullPath(rootDir);
+        }
+        catch (Exception)
+        {
+            return results;
+        }
+
+        if (!Directory.Exists(root))
+        {
+            return results;
+        }
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*" + JsonlExtension, SearchOption.TopDirectoryOnly))
+            {
+                results.Add(file);
+            }
+
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                if (Path.GetFileName(dir).StartsWith('.'))
+                {
+                    continue;
+                }
+
+                foreach (var file in Directory.EnumerateFiles(dir, "*" + JsonlExtension, SearchOption.TopDirectoryOnly))
+                {
+                    results.Add(file);
+                }
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        results.Sort(StringComparer.Ordinal);
+        return results;
+    }
+
+    /// <summary>Enumerates all session ids under the root (sorted ordinal).</summary>
+    public static IReadOnlyList<string> EnumerateSessionIds(string rootDir)
+    {
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in EnumerateSessionFiles(rootDir))
+        {
+            var id = Path.GetFileNameWithoutExtension(file);
+            if (id.Length > 0 && seen.Add(id))
+            {
+                ids.Add(id);
+            }
+        }
+
+        return ids;
+    }
+
+    /// <summary>True when the id is a safe single path segment (no separators, traversal, or invalid chars).</summary>
+    public static bool IsValidSessionId(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)
+            || sessionId.Contains('/')
+            || sessionId.Contains('\\')
+            || sessionId.Contains("..", StringComparison.Ordinal)
+            || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            return false;
+        }
+
+        foreach (var c in sessionId)
+        {
+            if (char.IsControl(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Opens the newest session (largest file name) under the cwd's encoded directory.</summary>
@@ -284,7 +436,7 @@ public sealed class SessionStore : IDisposable
             return null;
         }
 
-        return latest is null ? null : OpenFile(Path.Combine(dir, latest));
+        return latest is null ? null : OpenPath(Path.Combine(dir, latest));
     }
 
     public string AppendUserMessage(string text, IReadOnlyList<SessionImage>? images = null)
@@ -606,11 +758,7 @@ public sealed class SessionStore : IDisposable
 
     private static void ValidateSessionId(string sessionId)
     {
-        if (string.IsNullOrWhiteSpace(sessionId)
-            || sessionId.Contains('/')
-            || sessionId.Contains('\\')
-            || sessionId.Contains("..", StringComparison.Ordinal)
-            || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        if (!IsValidSessionId(sessionId))
         {
             throw new ArgumentException($"Invalid session id: '{sessionId}'.", nameof(sessionId));
         }
@@ -639,7 +787,7 @@ public sealed class SessionStore : IDisposable
         return sb.Length == 0 ? "root" : sb.ToString();
     }
 
-    private static SessionStore OpenFile(string filePath)
+    public static SessionStore OpenPath(string filePath)
     {
         var sessionDirectory = Path.GetDirectoryName(filePath) ?? ".";
         var sessionId = Path.GetFileNameWithoutExtension(filePath);

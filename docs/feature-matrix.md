@@ -53,7 +53,7 @@ tags: [feature-matrix, roadmap]
 | `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
 | 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
 | `todo` 工具 / 后台 task 工具 / `web_search` / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉） | — |
-| `wait://session/*` 只读会话选择器 | ⬜ | 供 read/grep 读历史会话 | T-0029 |
+| `wait://session/*` 只读会话选择器 | ✅ | read/grep 读取渲染 transcript（offset/limit/literal/caseSensitive/context/limit），权限 resource 保持原始 URI | T-0029 |
 
 ## 4. 上下文管理（对标 omp）
 
@@ -79,9 +79,9 @@ tags: [feature-matrix, roadmap]
 | v1 既有会话读取兼容 | ✅ | `LegacySessionLogEntry` | T-0033 |
 | append-only reduction 重放 + 不变量校验 | ✅ | `ReductionReplayer` | T-0004 |
 | 压缩后视图重建（`BuildRawMessages` 应用最新 compaction） | ✅ | | T-0033 |
-| `w8 session list/show/export [--json]` 与 `wait://session/current` | ⬜ | | T-0029 |
-| 会话锁文件（防并行写冲突/stale 锁清理） | ⬜ | | T-0034/T-0035 |
-| `w8 session rename/rm/prune/check/search`（`.trash/` 软删、`--purge`/`--dry-run`/`--yes`、retention、孤儿 logs/blobs、`check --fix`→`.corrupt/`） | ⬜ | | T-0034 |
+| `w8 session list/show/export [--json]` 与 `wait://session/current` | ✅ | table/`--json`/`--raw`/`--limit`/`--format`/`--output`；坏 JSONL 行 warning | T-0029 |
+| 会话锁文件（防并行写冲突/stale 锁清理） | ✅ | `<root>/.locks/<id>.lock`；Runtime open/load 加锁、Dispose 释放、60s 心跳/死 pid 接管；崩溃恢复条目仍待 T-0035 | T-0034/T-0035 |
+| `w8 session rename/rm/prune/check/search`（`.trash/` 软删、`--purge`/`--dry-run`/`--yes`、retention、孤儿 logs/blobs、`check --fix`→`.corrupt/`） | ✅ | 软删保留 meta.json；`check` 校验 header v2/id/父链/角色；`sessions` 配置 + `pruneOnStart` | T-0034 |
 | 崩溃/宿主退出韧性（`tool_execution_start`/`session_exit` 条目、未完成 turn 修复、有界优雅退出、stdout 断管不崩、后台服务不离线） | ⬜ | | T-0035 |
 | omp 会话 JSONL 导出 | ❌ | 已退役（v2 方案取代） | T-0033 |
 | 会话树/分支（branch/fork） | ❌ | v0 不提供 | — |
@@ -99,13 +99,15 @@ tags: [feature-matrix, roadmap]
 | 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030 |
 | 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
 | 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
-| commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env:}`；旧数组形状保留 warning | T-0032 |
+| commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env}`；旧数组形状保留 warning | T-0032 |
+| `sessions` 配置（retentionDays / maxPerDirectory / maxTotalMB / trashRetentionDays / pruneOnStart） | ✅ | schema/dump 已接入；非正数归一化；pruneOnStart 在进入 ACP 前执行 | T-0034 |
 
 ## 7. CLI / 运维 / 平台
 
 | 特性 | 状态 | 说明 | 任务 |
 |---|---|---|---|
 | `w8 acp` / `w8 config dump|schema` / `w8 doctor` / `w8 memory [--json]` / `w8 bench` | ✅ | | T-0005/T-0015 |
+| `w8 session` 子命令（list/show/export/rename/rm/prune/check/search） | ✅ | JSON 走 source-gen `SessionCliJsonContext`，NativeAOT 清洁 | T-0029/T-0034 |
 | `scripts/verify.ps1`（测试 + AOT 发布告警白名单 + 冒烟） | ✅ | | T-0019 |
 | NativeAOT win-x64 单文件发布（`out/win-x64/w8.exe`） | ✅ | 仅 Jint 内部 5 条 IL 告警（白名单），Wait.Cli 自身 0 告警 | T-0019 |
 | 内存基准四场景（idle/text/images/codemode，预算 40/200/120/30 MB） | ✅ | EXP-0001 实测全过 | T-0015 |

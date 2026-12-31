@@ -5,6 +5,7 @@ using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Cli.Platform;
 using Wait.Cli.Providers;
+using Wait.Cli.Session;
 using Wait.Cli.Tools.Skills;
 
 namespace Wait.Cli.Tools.Builtin;
@@ -19,12 +20,18 @@ public sealed class ReadTool : ITool
 
     private readonly WaitConfig _config;
     private readonly IImageCodec _imageCodec;
+    private readonly string? _sessionRoot;
     private IReadOnlyList<SkillInfo>? _skills;
 
-    public ReadTool(WaitConfig config, IImageCodec imageCodec)
+    public ReadTool(WaitConfig config, IImageCodec imageCodec) : this(config, imageCodec, sessionRoot: null)
+    {
+    }
+
+    public ReadTool(WaitConfig config, IImageCodec imageCodec, string? sessionRoot)
     {
         _config = config;
         _imageCodec = imageCodec;
+        _sessionRoot = string.IsNullOrWhiteSpace(sessionRoot) ? null : sessionRoot;
     }
 
     public string Name => "read";
@@ -107,6 +114,11 @@ public sealed class ReadTool : ITool
         if (rawPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
             return ReadLocalLog(invocation, rawPath, offset, limit, maxPageBytes, maxLineChars);
+        }
+
+        if (rawPath.StartsWith("wait://", StringComparison.OrdinalIgnoreCase))
+        {
+            return ReadWaitSession(invocation, rawPath, offset, limit, maxPageBytes, maxLineChars);
         }
 
         return await ReadFileAsync(
@@ -195,6 +207,79 @@ public sealed class ReadTool : ITool
         }
 
         return new ToolResult(textResult, IsError: false, Kind: "read");
+    }
+
+    private ToolResult ReadWaitSession(
+        ToolInvocation invocation,
+        string rawPath,
+        int offset,
+        int limit,
+        int maxPageBytes,
+        int maxLineChars)
+    {
+        var sessionRoot = ResolveSessionRoot(invocation);
+        var resolved = SessionSelector.Resolve(rawPath, sessionRoot, invocation.SessionId);
+        if (resolved.Status != SessionSelectorStatus.Ok)
+        {
+            return ToolArguments.Error(resolved.Error ?? $"Invalid wait://session URI: {rawPath}");
+        }
+
+        var store = SessionStore.Open(sessionRoot, resolved.SessionId);
+        if (store is null)
+        {
+            return ToolArguments.Error($"Session not found: {resolved.SessionId}");
+        }
+
+        string rendered;
+        using (store)
+        {
+            rendered = SessionSelector.RenderSessionText(store);
+        }
+
+        using var reader = new StringReader(rendered);
+        var (textResult, error) = FormatLines(reader, offset, limit, maxPageBytes, maxLineChars);
+        if (error is not null)
+        {
+            return ToolArguments.Error(error);
+        }
+
+        return new ToolResult(
+            textResult,
+            IsError: false,
+            Kind: "read",
+            Locations: [new ToolLocation(rawPath)]);
+    }
+
+    private string ResolveSessionRoot(ToolInvocation invocation)
+    {
+        if (!string.IsNullOrWhiteSpace(_sessionRoot))
+        {
+            return _sessionRoot!;
+        }
+
+        if (!string.IsNullOrWhiteSpace(invocation.LogsDirectory))
+        {
+            try
+            {
+                var logs = Path.GetFullPath(invocation.LogsDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var sessionDirectory = Path.GetDirectoryName(logs);
+                if (!string.IsNullOrEmpty(sessionDirectory))
+                {
+                    var root = Path.GetDirectoryName(sessionDirectory);
+                    if (!string.IsNullOrEmpty(root))
+                    {
+                        return root;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Fall through to the configured/default session root.
+            }
+        }
+
+        return SessionStore.ResolveRoot(null);
     }
 
     private async Task<ToolResult> ReadFileAsync(

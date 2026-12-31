@@ -32,6 +32,7 @@ public sealed class WaitConfig
     public Dictionary<string, ProviderConfig>? Providers { get; set; }
     public Dictionary<string, ModelConfig>? Models { get; set; }
     public WebSearchConfig? Websearch { get; set; }
+    public SessionsConfig? Sessions { get; set; }
 
     /// <summary>Agents that are not hidden or disabled (available for selection / listing).</summary>
     public IReadOnlyDictionary<string, AgentConfig> AvailableAgents()
@@ -455,6 +456,25 @@ public sealed class ThinkingConfig
 public sealed class WebSearchConfig
 {
     public bool? Enabled { get; set; }
+}
+
+/// <summary>Session retention/prune policy (top-level <c>sessions</c>). Zero disables a limit.</summary>
+public sealed class SessionsConfig
+{
+    /// <summary>Soft-delete sessions older than N days (0 = disabled).</summary>
+    public int RetentionDays { get; set; }
+
+    /// <summary>Keep at most N newest sessions per cwd directory (0 = disabled).</summary>
+    public int MaxPerDirectory { get; set; }
+
+    /// <summary>Soft-delete oldest sessions until total session bytes fit N MB (0 = disabled).</summary>
+    public long MaxTotalMB { get; set; }
+
+    /// <summary>Permanently delete .trash entries older than N days (minimum 1, default 7).</summary>
+    public int TrashRetentionDays { get; set; } = 7;
+
+    /// <summary>Run prune once before entering ACP when any limit is enabled.</summary>
+    public bool PruneOnStart { get; set; }
 }
 
 public sealed class ShellConfigJsonConverter : JsonConverter<ShellConfig>
