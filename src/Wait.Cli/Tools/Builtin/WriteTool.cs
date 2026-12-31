@@ -4,7 +4,7 @@ using Wait.Cli.Platform;
 
 namespace Wait.Cli.Tools.Builtin;
 
-public sealed class WriteTool : ITool
+public sealed class WriteTool : ITool, IToolDiffPreview
 {
     private readonly IAtomicFileStore _fileStore;
 
@@ -28,31 +28,12 @@ public sealed class WriteTool : ITool
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
         var args = invocation.Arguments;
-        if (!ToolArguments.IsObject(args))
-        {
-            return Task.FromResult(ToolArguments.Error("Arguments must be a JSON object."));
-        }
-
-        if (!ToolArguments.TryGetRequiredString(args, "path", out var rawPath, out var error))
+        if (!TryParse(args, invocation.Cwd, out var rawPath, out var fullPath, out var content, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        if (string.IsNullOrWhiteSpace(rawPath))
-        {
-            return Task.FromResult(ToolArguments.Error("Argument 'path' must not be empty."));
-        }
-
-        if (!ToolArguments.TryGetRequiredString(args, "content", out var content, out error))
-        {
-            return Task.FromResult(ToolArguments.Error(error));
-        }
-
-        if (!ToolArguments.TryResolvePath(invocation.Cwd, rawPath, out var fullPath, out error))
-        {
-            return Task.FromResult(ToolArguments.Error(error));
-        }
-
+        var oldContent = TryReadOldContent(fullPath, out var canDiff);
         try
         {
             _fileStore.WriteAllText(fullPath, content);
@@ -63,10 +44,77 @@ public sealed class WriteTool : ITool
         }
 
         var bytes = Encoding.UTF8.GetByteCount(content);
+        var diffs = canDiff && !string.Equals(oldContent, content, StringComparison.Ordinal)
+            ? new[] { new ToolDiff(fullPath, oldContent, content) }
+            : null;
         return Task.FromResult(new ToolResult(
             $"Wrote {bytes} bytes to {rawPath}",
             IsError: false,
             Kind: "edit",
-            Locations: new[] { new ToolLocation(fullPath) }));
+            Locations: new[] { new ToolLocation(fullPath) },
+            Diffs: diffs));
+    }
+
+    public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
+    {
+        if (!TryParse(arguments, cwd, out _, out var fullPath, out var content, out _))
+        {
+            return null;
+        }
+
+        var oldContent = TryReadOldContent(fullPath, out var canDiff);
+        return canDiff && !string.Equals(oldContent, content, StringComparison.Ordinal)
+            ? [new ToolDiff(fullPath, oldContent, content)]
+            : null;
+    }
+
+    private static bool TryParse(
+        JsonElement args,
+        string cwd,
+        out string rawPath,
+        out string fullPath,
+        out string content,
+        out string error)
+    {
+        rawPath = string.Empty;
+        fullPath = string.Empty;
+        content = string.Empty;
+        if (!ToolArguments.IsObject(args))
+        {
+            error = "Arguments must be a JSON object.";
+            return false;
+        }
+
+        if (!ToolArguments.TryGetRequiredString(args, "path", out rawPath, out error))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            error = "Argument 'path' must not be empty.";
+            return false;
+        }
+
+        if (!ToolArguments.TryGetRequiredString(args, "content", out content, out error))
+        {
+            return false;
+        }
+
+        return ToolArguments.TryResolvePath(cwd, rawPath, out fullPath, out error);
+    }
+
+    private string? TryReadOldContent(string fullPath, out bool canDiff)
+    {
+        try
+        {
+            canDiff = true;
+            return _fileStore.ReadAllTextOrNull(fullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            canDiff = false;
+            return null;
+        }
     }
 }

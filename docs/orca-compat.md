@@ -83,6 +83,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - **压缩回执（`jwC` / `qwC`）**：成功匹配 `/^Compaction complete\. Tokens: (\d+) -> (\d+) /`（**注意末尾必须有空格**）；失败/跳过匹配 `compaction failed`、`nothing to compact` / `already compacted`。
 - **plan 结束回复**：`planEndsReply: true` —— 在 `replying` 阶段收到非空 `plan` 更新会把状态切到 `wakeup-after-reply`，下一次 `tool_call` 或文本会触发新 UI 气泡边界；发送 `plan` 需避开正文中途无意拆段。
 - **工具卡片**：`normalizeToolUpdate`（`UwC`）对 `$ ` 开头的 shell 输出做去重与 `exitCode` 提取（直接给结构化 `rawOutput: { stdout, stderr, exitCode }` 更稳）；`write` 带 `rawInput.path` → 规范化为 `Write`。
+- **文件 diff 透明性**：`tool_call` 与 `tool_call_update` 走 `AcpToolCallUpdate` 形状（ACP 字段名为 `content`，不是 `toolContent`）；`edit`/`write` 在 `content` 数组中附带完整 `{type:"diff", path, oldText?, newText}`（整文件前后文，创建文件省略 `oldText`），并始终带 `locations`（文件 chip）；`ask` 模式的权限请求 `toolCall` 同样附带 diff 预览与 `locations`。`edit` 的文本输出仍按 20 hunk/200 字符截断，只影响模型上下文与文本卡，不影响 diff 块。
 - **失败分类**：`Provider request failed: ...`（限流/用量识别）；`authenticationRequired`（`-32603` 且 `data.details` 以 `No API key found for ` 开头）；`sessionLost`（`-32603` 且 `data.details` 为 `ACP cancel cleanup timed out` 或 `Unsupported ACP session: <id>`）；通知 `_omp/retry/end`。
 - **会话转向（`sessionSteering: live` / `QYt`）**：仅当 `session/new` 返回 `_meta.steering.supported === true` 时启用，Orca 发扩展方法 `_session/steering`（`{ sessionId, prompt }`），期待 `{ outcome: "injected" | "promptRequired" | "failed" }`；v0 未实现时不要声明 `_meta.steering`。
 - **技能描述**：工具/命令名以 `skill:` 开头时取描述。

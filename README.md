@@ -1,8 +1,9 @@
 # WAIT
 
-**W**ithout **A**ny **I**nterface **T**oolkit — the `w8` command.
+A pure agent runtime — the `w8` command. The name is literal: the host launches
+it and it waits on stdio for requests.
 
-A headless Agent Client Protocol (ACP) runtime for Orca's chat UI. No TUI, no GUI,
+A pure Agent Client Protocol (ACP) runtime for Orca's chat UI. No TUI, no GUI,
 no plugin system: a single stdio server with lean context handling, MCP as the
 only extension surface, and a small memory budget.
 

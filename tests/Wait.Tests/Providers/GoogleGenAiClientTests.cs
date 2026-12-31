@@ -23,12 +23,18 @@ public sealed class GoogleGenAiClientTests
 
         var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
 
+        var startEvent = Assert.IsType<ToolCallStartEvent>(events[3]);
+        Assert.Equal(0, startEvent.Index);
+        Assert.Equal("read", startEvent.Name);
+        Assert.StartsWith("call_", startEvent.CallId);
+        Assert.NotEqual("call_0", startEvent.CallId);
+
         var expected = new ModelStreamEvent[]
         {
             new TextDeltaEvent("Hel"),
             new TextDeltaEvent("lo"),
             new ThoughtDeltaEvent("consider"),
-            new ToolCallStartEvent(0, "call_0", "read"),
+            new ToolCallStartEvent(0, startEvent.CallId, "read"),
             new ToolCallArgsDeltaEvent(0, "{\"path\":\"a.txt\"}"),
             new ToolCallEndEvent(0),
             new UsageEvent(11, 4),
@@ -134,5 +140,79 @@ public sealed class GoogleGenAiClientTests
         Assert.Contains("quota exceeded", ex.Message);
         Assert.Equal(429, ex.StatusCode);
         Assert.True(ex.Retryable);
+    }
+
+    [Fact]
+    public async Task MultiTurnToolCalls_HaveUniqueCallIds_AndPreserveTurn1ToolName()
+    {
+        var sse = TestHttp.SseData(
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"new_tool\",\"args\":{\"x\":1}}}]},\"finishReason\":\"STOP\"}]}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var messages = new List<ChatMessage>
+        {
+            ProviderFixtures.User("hi"),
+            ProviderFixtures.Assistant(new ToolUsePart("call_0", "old_tool", "{\"x\":0}")),
+            ProviderFixtures.Tool("call_0", "old result"),
+        };
+        var request = ProviderFixtures.Request(
+            "google-generative-ai",
+            messages,
+            provider: ProviderFixtures.Provider("google-generative-ai", baseUrl: "https://api.test/v1beta", auth: null, apiKey: "gemini-key"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var start = Assert.IsType<ToolCallStartEvent>(events[0]);
+        Assert.Equal("new_tool", start.Name);
+        Assert.NotEqual("call_0", start.CallId);
+        Assert.StartsWith("call_", start.CallId);
+
+        var contents = handler.Requests[0].Json().GetProperty("contents");
+        var functionResponse = contents[2].GetProperty("parts")[0].GetProperty("functionResponse");
+        Assert.Equal("old_tool", functionResponse.GetProperty("name").GetString());
+        Assert.Equal("old result", functionResponse.GetProperty("response").GetProperty("result").GetString());
+    }
+
+    [Fact]
+    public async Task UsageEvent_IsEmittedBeforeCompletedEvent_WhenUsageArrivesAfterFinishChunk()
+    {
+        var sse = TestHttp.SseData(
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}",
+            "{\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3}}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "google-generative-ai",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("google-generative-ai", baseUrl: "https://api.test/v1beta", auth: null, apiKey: "gemini-key"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var usageIndex = events.FindIndex(e => e is UsageEvent);
+        var completedIndex = events.FindIndex(e => e is CompletedEvent);
+        Assert.True(usageIndex >= 0);
+        Assert.True(completedIndex > usageIndex);
+        Assert.Equal(new UsageEvent(7, 3), events[usageIndex]);
+        Assert.Equal(new CompletedEvent("end_turn"), events[completedIndex]);
+    }
+
+    [Fact]
+    public async Task ThinkingBudget_IsCappedByMaxOutputTokens()
+    {
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "google-generative-ai",
+            [ProviderFixtures.User("hi")],
+            effort: "high",
+            maxOutputTokens: 2048,
+            provider: ProviderFixtures.Provider("google-generative-ai", baseUrl: "https://api.test/v1beta", auth: null, apiKey: "gemini-key"));
+
+        await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var thinking = handler.Requests[0].Json().GetProperty("generationConfig").GetProperty("thinkingConfig");
+        var budget = thinking.GetProperty("thinkingBudget").GetInt64();
+        Assert.InRange(budget, 1024, 2047);
+        Assert.True(thinking.GetProperty("includeThoughts").GetBoolean());
     }
 }

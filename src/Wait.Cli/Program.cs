@@ -27,19 +27,18 @@ if (args.Length > 0 && args[0] == "session")
     return SessionCommand.Run(args[1..], Console.Out, Console.Error);
 }
 
+var dialect = new OrcaAcpDialect();
 var parsed = ArgParser.Parse(args);
 if (parsed.Error is not null)
 {
     Console.Error.WriteLine(parsed.Error);
     if (parsed.Kind == CliCommandKind.Unknown)
     {
-        PrintHelp(Console.Error);
+        PrintHelp(Console.Error, dialect);
     }
 
     return 2;
 }
-
-var dialect = new OrcaAcpDialect();
 
 switch (parsed.Kind)
 {
@@ -57,7 +56,7 @@ switch (parsed.Kind)
         return await RunAcpAsync(parsed, dialect).ConfigureAwait(false);
 
     default:
-        PrintHelp(Console.Out);
+        PrintHelp(Console.Out, dialect);
         return 0;
 }
 
@@ -342,9 +341,9 @@ static void WriteStartupFailure(Exception ex)
     }
 }
 
-static void PrintHelp(TextWriter output)
+static void PrintHelp(TextWriter output, IAcpDialect dialect)
 {
-    output.WriteLine($"WAIT (w8) — headless ACP runtime (dialect version 1.0.0)");
+    output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
     output.WriteLine("Usage:");
     output.WriteLine("  w8 acp [--trace-file <path>] [--trace-stderr]");
     output.WriteLine("  w8 config dump [--json] | config schema");

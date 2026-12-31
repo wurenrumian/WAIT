@@ -5,7 +5,7 @@ using Wait.Cli.Platform;
 
 namespace Wait.Cli.Tools.Builtin;
 
-public sealed class EditTool : ITool
+public sealed class EditTool : ITool, IToolDiffPreview
 {
     private const int MaxDiffLineChars = 200;
     private const int MaxDiffHunks = 20;
@@ -33,44 +33,90 @@ public sealed class EditTool : ITool
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
         var args = invocation.Arguments;
-        if (!ToolArguments.IsObject(args))
-        {
-            return Task.FromResult(ToolArguments.Error("Arguments must be a JSON object."));
-        }
-
-        if (!ToolArguments.TryGetRequiredString(args, "path", out var rawPath, out var error))
+        if (!TryPrepare(args, invocation.Cwd, out var plan, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
+        }
+
+        try
+        {
+            _fileStore.WriteAllText(plan.FullPath, plan.Updated);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return Task.FromResult(ToolArguments.Error($"Failed to write '{plan.RawPath}': {ex.Message}"));
+        }
+
+        var output = BuildDiff(plan.Content, plan.OldString, plan.NewString, plan.Indices);
+        return Task.FromResult(new ToolResult(
+            output,
+            IsError: false,
+            Kind: "edit",
+            Locations: new[] { new ToolLocation(plan.FullPath, plan.FirstLine) },
+            Diffs: new[] { new ToolDiff(plan.FullPath, plan.Content, plan.Updated) }));
+    }
+
+    public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
+    {
+        return TryPrepare(arguments, cwd, out var plan, out _)
+            ? [new ToolDiff(plan.FullPath, plan.Content, plan.Updated)]
+            : null;
+    }
+
+    private readonly record struct EditPlan(
+        string RawPath,
+        string FullPath,
+        string Content,
+        string OldString,
+        string NewString,
+        string Updated,
+        int FirstLine,
+        List<int> Indices);
+
+    private bool TryPrepare(JsonElement args, string cwd, out EditPlan plan, out string error)
+    {
+        plan = default;
+        if (!ToolArguments.IsObject(args))
+        {
+            error = "Arguments must be a JSON object.";
+            return false;
+        }
+
+        if (!ToolArguments.TryGetRequiredString(args, "path", out var rawPath, out error))
+        {
+            return false;
         }
 
         if (string.IsNullOrWhiteSpace(rawPath))
         {
-            return Task.FromResult(ToolArguments.Error("Argument 'path' must not be empty."));
+            error = "Argument 'path' must not be empty.";
+            return false;
         }
 
         if (!ToolArguments.TryGetRequiredStringAlias(args, "oldString", "old_string", out var oldString, out error))
         {
-            return Task.FromResult(ToolArguments.Error(error));
+            return false;
         }
 
         if (!ToolArguments.TryGetRequiredStringAlias(args, "newString", "new_string", out var newString, out error))
         {
-            return Task.FromResult(ToolArguments.Error(error));
+            return false;
         }
 
         if (!ToolArguments.TryGetOptionalBoolAlias(args, "replaceAll", "replace_all", out var replaceAllOpt, out error))
         {
-            return Task.FromResult(ToolArguments.Error(error));
+            return false;
         }
 
         if (oldString.Length == 0)
         {
-            return Task.FromResult(ToolArguments.Error("Argument 'oldString' must not be empty."));
+            error = "Argument 'oldString' must not be empty.";
+            return false;
         }
 
-        if (!ToolArguments.TryResolvePath(invocation.Cwd, rawPath, out var fullPath, out error))
+        if (!ToolArguments.TryResolvePath(cwd, rawPath, out var fullPath, out error))
         {
-            return Task.FromResult(ToolArguments.Error(error));
+            return false;
         }
 
         string? content;
@@ -80,25 +126,28 @@ public sealed class EditTool : ITool
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return Task.FromResult(ToolArguments.Error($"Failed to read '{rawPath}': {ex.Message}"));
+            error = $"Failed to read '{rawPath}': {ex.Message}";
+            return false;
         }
 
         if (content is null)
         {
-            return Task.FromResult(ToolArguments.Error($"File not found: {rawPath}"));
+            error = $"File not found: {rawPath}";
+            return false;
         }
 
         var indices = FindOccurrences(content, oldString);
         if (indices.Count == 0)
         {
-            return Task.FromResult(ToolArguments.Error($"oldString not found in {rawPath}."));
+            error = $"oldString not found in {rawPath}.";
+            return false;
         }
 
         var replaceAll = replaceAllOpt ?? false;
         if (!replaceAll && indices.Count != 1)
         {
-            return Task.FromResult(ToolArguments.Error(
-                $"oldString occurs {indices.Count} times in {rawPath}. Provide a more unique string or set replaceAll=true."));
+            error = $"oldString occurs {indices.Count} times in {rawPath}. Provide a more unique string or set replaceAll=true.";
+            return false;
         }
 
         var firstLine = LineNumberAt(content, indices[0]);
@@ -106,21 +155,9 @@ public sealed class EditTool : ITool
             ? ReplaceAll(content, oldString, newString, indices)
             : content.Remove(indices[0], oldString.Length).Insert(indices[0], newString);
 
-        try
-        {
-            _fileStore.WriteAllText(fullPath, updated);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            return Task.FromResult(ToolArguments.Error($"Failed to write '{rawPath}': {ex.Message}"));
-        }
-
-        var output = BuildDiff(content, oldString, newString, indices);
-        return Task.FromResult(new ToolResult(
-            output,
-            IsError: false,
-            Kind: "edit",
-            Locations: new[] { new ToolLocation(fullPath, firstLine) }));
+        plan = new EditPlan(rawPath, fullPath, content, oldString, newString, updated, firstLine, indices);
+        error = string.Empty;
+        return true;
     }
 
     private static List<int> FindOccurrences(string content, string needle)
