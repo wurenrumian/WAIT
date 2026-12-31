@@ -369,13 +369,15 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
             "max" => 16384L,
             _ => 4096L,
         };
-        var budget = Math.Max(1024, Math.Min(maxTokens - 1, desired));
-        if (maxTokens <= budget)
+        // Anthropic thinking requires budget_tokens >= 1024 and < max_tokens. When the
+        // fitted output cap is at the floor (1024), drop thinking rather than inflate
+        // max_tokens past the window budget.
+        if (maxTokens <= 1024)
         {
-            maxTokens = budget + maxTokens;
+            return maxTokens;
         }
 
-        thinkingBudget = budget;
+        thinkingBudget = Math.Min(maxTokens - 1, Math.Max(1024L, desired));
         return maxTokens;
     }
 
