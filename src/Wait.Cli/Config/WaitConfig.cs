@@ -63,9 +63,101 @@ public sealed class PermissionRuleConfig
     };
 }
 
+public sealed class McpTimeoutConfig
+{
+    /// <summary>Connection/startup timeout in milliseconds (default 30000).</summary>
+    public int? Startup { get; set; }
+
+    /// <summary>Catalog (tools/list) timeout in milliseconds; accepted for OpenCode compatibility and currently ignored.</summary>
+    public int? Catalog { get; set; }
+
+    /// <summary>Tool call execution timeout in milliseconds (default 30000).</summary>
+    public int? Execution { get; set; }
+}
+
+/// <summary>Accepts either the legacy integer timeout (maps startup + execution) or an object.</summary>
+public sealed class McpTimeoutJsonConverter : JsonConverter<McpTimeoutConfig>
+{
+    public override McpTimeoutConfig Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var ms))
+        {
+            return new McpTimeoutConfig { Startup = ms, Execution = ms };
+        }
+
+        if (reader.TokenType == JsonTokenType.StartObject)
+        {
+            var config = new McpTimeoutConfig();
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                {
+                    return config;
+                }
+
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
+                var name = reader.GetString() ?? string.Empty;
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var value))
+                {
+                    if (name.Equals("startup", StringComparison.OrdinalIgnoreCase))
+                    {
+                        config.Startup = value;
+                    }
+                    else if (name.Equals("catalog", StringComparison.OrdinalIgnoreCase))
+                    {
+                        config.Catalog = value;
+                    }
+                    else if (name.Equals("execution", StringComparison.OrdinalIgnoreCase))
+                    {
+                        config.Execution = value;
+                    }
+                }
+                else
+                {
+                    reader.Skip();
+                }
+            }
+
+            return config;
+        }
+
+        reader.Skip();
+        return new McpTimeoutConfig();
+    }
+
+    public override void Write(Utf8JsonWriter writer, McpTimeoutConfig value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        if (value.Startup.HasValue)
+        {
+            writer.WriteNumber("startup", value.Startup.Value);
+        }
+
+        if (value.Catalog.HasValue)
+        {
+            writer.WriteNumber("catalog", value.Catalog.Value);
+        }
+
+        if (value.Execution.HasValue)
+        {
+            writer.WriteNumber("execution", value.Execution.Value);
+        }
+
+        writer.WriteEndObject();
+    }
+}
+
 public sealed class McpConfig
 {
-    public int Timeout { get; set; } = 30000;
+    /// <summary>Top-level MCP timeouts; legacy integer form maps startup + execution.</summary>
+    [JsonConverter(typeof(McpTimeoutJsonConverter))]
+    public McpTimeoutConfig Timeout { get; set; } = new() { Startup = 30000, Execution = 30000 };
+
     public Dictionary<string, McpServerConfig>? Servers { get; set; }
 }
 
@@ -79,8 +171,28 @@ public sealed class McpServerConfig
     public List<string>? Args { get; set; }
     public Dictionary<string, string>? Environment { get; set; }
     public Dictionary<string, string>? Headers { get; set; }
+    public string? Cwd { get; set; }
+
+    /// <summary>OpenCode v2: disabled servers are not loaded.</summary>
+    public bool? Disabled { get; set; }
+
+    /// <summary>Per-server timeouts (startup = connect, execution = tool call, catalog ignored).</summary>
+    [JsonConverter(typeof(McpTimeoutJsonConverter))]
+    public McpTimeoutConfig? Timeout { get; set; }
+
+    /// <summary>Deprecated alias for <see cref="Disabled"/> (inverted).</summary>
     public bool? Enabled { get; set; }
+
+    /// <summary>Deprecated flat timeout alias (maps startup + execution).</summary>
     public int? TimeoutMs { get; set; }
+
+    public bool IsDisabled => Disabled ?? (Enabled == false);
+
+    public int ResolveStartupTimeout(int fallback) =>
+        Timeout?.Startup is > 0 ? Timeout.Startup.Value : TimeoutMs is > 0 ? TimeoutMs.Value : fallback;
+
+    public int ResolveExecutionTimeout(int fallback) =>
+        Timeout?.Execution is > 0 ? Timeout.Execution.Value : TimeoutMs is > 0 ? TimeoutMs.Value : fallback;
 
     public bool IsRemote =>
         string.Equals(Type, "remote", StringComparison.OrdinalIgnoreCase) ||
@@ -132,6 +244,9 @@ public sealed class ShellConfig
 
 public sealed class ToolOutputConfig
 {
+    /// <summary>OpenCode v2 max_lines: outputs with more lines are truncated/spilled (default 2000).</summary>
+    public int MaxLines { get; set; } = 2000;
+
     public int MaxLineChars { get; set; } = 768;
     public int InlineMaxBytes { get; set; } = 51200;
     public int HeadBytes { get; set; } = 20480;

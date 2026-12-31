@@ -1,11 +1,23 @@
-# 配置规格（OpenCode 形状）
+# 配置规格（OpenCode v2 形状）
 
-- 文件：`~/.config/wait/config.jsonc`（用户级）+ 项目内 `.wait/config.jsonc`（向上查找，多个逐级合并）+ `--config <file>` overlay。
-- 格式：JSONC（允许注释与尾逗号）+ `$schema`（发布我们自己的 schema 供编辑器补全/校验）。
-- 分层优先级（高 → 低）：managed（预留，占位） > 项目（从当前目录向上，更近层优先） > 用户 > omp/Magpie 只读兼容输入 > 默认值。对象深合并；普通数组默认替换；**`permissions` 规则数组按优先级从高到低前置拼接（高优先级层排在前面），匹配时一律先匹配先生效（first-match-wins）**。
-- 未知顶层键：忽略并 warning；`lsp`、`plugins`、`plugin`、`formatter`、`snapshots`、`watcher`、`share`、`policies` 明确忽略（可直接抄 OpenCode 配置不报错）。
-- 命令：`w8 config dump [--json]` 打印最终合并结果与来源；`w8 config schema` 打印 JSON Schema。
-- 环境变量可覆盖：`WAIT_CONFIG`（overlay 路径）、`WAIT_MODEL`（默认模型）等（v0 最少）。
+- 文件（JSONC：允许注释与尾逗号；`$schema` 指向我们自己的 schema 供编辑器补全/校验）：
+  - 用户级：`~/.config/wait/config.jsonc`
+  - 项目级（从 cwd 向上查找每一级目录）：
+    - 直接文件：`wait.jsonc`、`wait.json`（同级 `.jsonc` 优先）
+    - 目录文件：`.wait/config.jsonc`、`.wait/config.json`（同级 `.jsonc` 优先）
+  - overlay：`--config <file>` 或 `WAIT_CONFIG`
+  - managed：`WAIT_MANAGED_CONFIG`（若设置且文件存在；v0 最高优先级）
+- 合并顺序（低 → 高，后者覆盖前者）：
+  1. `omp compat` 只读兼容输入（`models.yml` / `config.yml` 的 `modelRoles.default`）
+  2. 用户级 `~/.config/wait/config.jsonc`
+  3. 项目直接文件（远 → 近）：`wait.json` → `wait.jsonc`
+  4. 项目 `.wait` 目录文件（远 → 近）：`.wait/config.json` → `.wait/config.jsonc`（覆盖直接文件）
+  5. overlay（`--config` / `WAIT_CONFIG`）
+  6. managed（`WAIT_MANAGED_CONFIG` / `ConfigLoadOptions.ManagedPath`）
+  - 对象深合并；普通数组由高层替换；`permissions` 数组按低 → 高追加（见下）。
+  - `w8 config dump [--json]` 打印最终合并结果、来源（高 → 低）与 warning；`w8 config schema` 打印 JSON Schema。
+- 未知顶层键：忽略并 warning（不再静默丢弃；`lsp`/`theme`/`policies` 等 OpenCode 键也会得到 `unknown top-level key` warning，方便直接复制 opencode 配置）。
+- 环境变量覆盖：`WAIT_CONFIG`（overlay 路径）、`WAIT_MANAGED_CONFIG`（managed 路径）、`WAIT_MODEL`（默认模型）；字符串值支持 `{env:NAME}` 插值（未设置会 warning 并替换为空串）。
 
 ## v0 顶层键
 
@@ -13,21 +25,21 @@
 |---|---|---|
 | `$schema` | string | schema URL/路径 |
 | `model` | string | 默认模型 id（`provider/model` 或模型表中 id） |
-| `default_agent` | string | 默认 agent 名（`agents` 的键） |
+| `default_agent` | string | 默认 agent 名（`agents` 的键；缺省用 `build`） |
 | `agents` | map | 见下 |
-| `permissions` | array | 有序规则：`{ action, resource, effect }` |
-| `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（默认 30000ms） |
-| `compaction` | object | `{ auto: true, keepRecentTokens: 20000, reservePercent: 15, reserveMinTokens: 16384, maxTokens: 690000, preSummary: true, preSummaryAtPercent: 0.8 }` |
+| `permissions` | array | 有序规则：`{ action, resource, effect }`（last-match-wins，见下） |
+| `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（对象或旧数字）；兼容直接挂 `mcp.<name>` |
+| `compaction` | object | 见下（OpenCode 新键 + 旧 omp 扁平键别名） |
 | `instructions` | array | 额外指令文件/glob 路径（默认还会读 `AGENTS.md`/`WAIT.md`） |
 | `skills` | array | skills 目录（`SKILL.md` 渐进披露） |
 | `commands` | array | 自定义命令 markdown 目录（可选） |
 | `shell` | string/object | `"auto"`（默认）\| `"cmd"` \| `"powershell"` \| `"pwsh"` \| `"git-bash"` \| 路径；对象可带 `{ path, args, timeoutMs }` |
-| `tool_output` | object | `{ maxLineChars: 768, inlineMaxBytes: 51200, headBytes: 20480, tailBytes: 20480, tailLines: 500 }` |
+| `tool_output` | object | `max_lines` / `max_bytes`（OpenCode）+ wait 扩展键，见下 |
 | `images` | object | `{ noAutoResize: false, maxDimension: 1568, maxBytes: 524288, evictionStep: 0.25, blockImages: false }` |
 | `codeMode` | object | `{ enabled: false, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }` |
-| `providers` | object | 模型提供方（见下）；支持 `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、无鉴权（`auth: "none"`）与 `promptCacheSessionHeader` |
+| `providers` | object | 模型提供方（`openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、`auth: "none"`、`promptCacheSessionHeader`） |
 | `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
-| `websearch` | object | 占位，v0 可不实现 |
+| `websearch` | object | 占位 |
 
 ### agents
 
@@ -38,45 +50,152 @@
     "mode": "primary",            // primary（v0）；subagent 占位，v0 忽略不报错
     "model": "magpie/auto/deepseek-v4.1-flash",
     "system": "extra instructions…",
-    "permissions": [ { "action": "edit", "resource": "**", "effect": "ask" } ]
+    "permissions": [ { "action": "edit", "resource": "*", "effect": "ask" } ]
   }
 }
 ```
 
-### permissions（有序规则，高优先级层置顶，先匹配先生效）
+## permissions（OpenCode v2 语义）
+
+### 合并顺序与求值
+
+- 规则合并为**低优先级在先、高优先级在后追加**：
+  `base policy → user → project(远→近，直接文件→.wait) → overlay → agent（当前 activeAgent.permissions） → managed`
+  - OpenCode 中 managed 通过独立 policies 强制生效；v0 简化为放在规则列表最高优先级（最后），文档注明差异。
+- 求值：**last-match-wins**（从规则列表末尾往前找第一条匹配）；无任何匹配 → `Ask`。
+- 多资源操作：`PermissionEngine.EvaluateMany(action, resources)` — 任一 `deny` → `deny`；否则任一 `ask` → `ask`；否则 `allow`（空集合 → `allow`）。
+- 虚拟路径例外：当前会话自身的溢出日志 `local://<N>.log` 由 `read` 内置沙箱校验（仅 `^\d+\.log$`），放行且不弹窗；非法 `local://` 直接 deny。
+
+### 基础策略（base policy，最低优先级注入）
 
 ```jsonc
-"permissions": [
-  { "action": "read",  "resource": "**",                   "effect": "allow" },
-  { "action": "edit",  "resource": "**",                   "effect": "ask"   },
-  { "action": "shell", "resource": "rm -rf*",              "effect": "deny"  },
-  { "action": "shell", "resource": "**",                   "effect": "ask"   },
-  { "action": "mcp",   "resource": "github/*",             "effect": "allow" }
+[
+  { "action": "*",     "resource": "*",           "effect": "allow" },
+  { "action": "read",  "resource": "*.env",       "effect": "ask"   },
+  { "action": "read",  "resource": "*.env.*",     "effect": "ask"   },
+  { "action": "read",  "resource": "*.env.example","effect": "allow" }
 ]
 ```
 
-- 合并顺序：最终规则列表为 `[agent.permissions, managed, project(近→远), user, defaults]`，按序扫描，**命中第一条即生效（first-match-wins）**；这样项目级规则不会被用户级 `**` 兜底吞掉。
-- `action`: `read | edit | shell | webfetch | mcp | …`（v0 实现 read/edit/shell/mcp）。
-- `resource`: glob（路径、命令前缀、`<server>/<tool>`）；`effect`: `allow | ask | deny`。ask 走 ACP `session/request_permission`。
-- 虚拟路径例外：当前会话自身的溢出日志 `local://<N>.log` 由 `read` 内置沙箱校验（仅限 `^\d+\.log$`），默认放行且不触发工作区外权限弹窗。
+即默认实际为 allow（用户任何规则可覆盖）；未匹配默认 `Ask` 仍作为引擎兜底。`config.Permissions` 包含基础策略 + 用户/项目/agent/managed 规则（低 → 高）。
 
-### mcp（唯一扩展点）
+### 匹配算法
+
+- `action` 与 `resource` 都按**整值通配**：`*` = 任意字符（含 `/`），`?` = 单个字符，其他为字面量（不再有 `**` 路径段语义；旧 `**` 等价于 `*`）。
+- 反斜杠归一化为 `/`；Windows 下大小写不敏感，其他平台大小写敏感。
+- `shell` 规则 resource 以 ` *` 结尾时也匹配无参数命令：`git status *` 匹配 `git status`。
+- `resource` 在 `read` / `edit` / `external_directory` 开头为 `~`、`~/`、`$HOME`、`$HOME/` 时在加载时展开为用户目录一次。
+- 独立工具函数：`PermissionEngine.WildcardMatch(pattern, text)`；旧的 `PermissionEngine.GlobMatch`（支持 `**` 路径段）保留为通用路径工具。
+- v0 简化：shell 整串匹配（不拆复合命令）；`allow_always` 仅会话级内存缓存，不持久化为项目规则（后续任务）。
+- `external_directory`：提供 `PermissionEngine.CheckExternalDirectory(path, cwd, worktreeRoot?)`；路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）。工具层接入留待后续（本轮未改内置工具）。
+
+### 动作与工具对应
+
+| 工具 / 场景 | action | resource |
+|---|---|---|
+| `read` | `read` | 文件路径 / `local://N.log` |
+| `write` / `edit` | `edit` | 文件路径（`write`/`edit` 共用 `edit`） |
+| `glob` | `glob` | glob pattern |
+| `grep` | `grep` | pattern |
+| `shell` | `shell` | 整条命令 |
+| MCP 工具 `<server>/<tool>` | `<server>_<tool>`（非 `[A-Za-z0-9_-]` 字符替换为 `_`，保留 `-`） | `*` |
+| `mcp_search`（CodeMode） | `read` | `query` |
+| `code_execute`（CodeMode 外层） | `execute` | `*` |
+| 工作区外路径（待接线） | `external_directory` | 完整路径 |
+
+### 权限配置示例
+
+```jsonc
+"permissions": [
+  { "action": "read",  "resource": "*",              "effect": "allow" },
+  { "action": "read",  "resource": "~/secrets/*",    "effect": "deny"  },
+  { "action": "edit",  "resource": "*",              "effect": "ask"   },
+  { "action": "shell", "resource": "rm -rf *",       "effect": "deny"  },
+  { "action": "shell", "resource": "git status *",   "effect": "allow" },
+  { "action": "github_*", "resource": "*",           "effect": "allow" }
+]
+```
+
+## mcp
 
 ```jsonc
 "mcp": {
-  "timeout": 30000,
+  "timeout": { "startup": 30000, "catalog": 30000, "execution": 30000 }, // 或旧数字：同时映射 startup + execution
   "servers": {
-    "github": { "type": "local",  "command": ["npx", "-y", "@modelcontextprotocol/server-github"], "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" }, "enabled": true },
-    "magpie": { "type": "remote", "url": "http://127.0.0.1:3425/mcp/magpie/hub/omp", "enabled": true },
-    "docs":   { "type": "remote", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer {env:DOCS_TOKEN}" }, "enabled": false }
-  }
+    "github": {
+      "type": "local",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" },
+      "cwd": "C:/work",
+      "timeout": { "startup": 10000, "execution": 60000 },
+      "disabled": false
+    },
+    "magpie": { "type": "remote", "url": "http://127.0.0.1:3425/mcp/magpie/hub/omp", "disabled": false }
+  },
+  "docs": { "type": "remote", "url": "https://example.com/mcp", "disabled": true } // 兼容别名：mcp.<name> = mcp.servers.<name>
 }
 ```
 
-- 传输支持：`local`（stdio 子进程）与 `remote` / `http`（Streamable HTTP，兼容 `~/.omp/agent/mcp.json` 的 `"type": "http"` 写法）。`command` / `headers` 支持 `{env:NAME}` 插值；`enabled: false` 不加载。
-- 多源合并优先级（按 server 名称去重）：`config.jsonc`（`mcp.servers`） > ACP `session/new` 传入的 `mcpServers` > `~/.omp/agent/mcp.json`（及项目 `.omp/mcp.json`）只读兼容输入。这样既保证 `config.jsonc` 覆盖权，又避免 Orca `ownMcpServers` 去重导致 Magpie hub 两头漏载。
+- 传输：`local`/`stdio`（子进程）与 `remote`/`http`（Streamable HTTP）。`command`/`url`/`environment`/`headers`/`cwd` 支持 `{env:NAME}` 插值。
+- `disabled: true` 不加载；旧键 `enabled` 作为反义别名并 warning（`enabled is deprecated, use disabled`），两者同时存在时 `disabled` 优先。
+- `timeout`：
+  - 顶层 `mcp.timeout` 接受对象 `{ startup, catalog, execution }` 或旧数字；旧数字映射 `startup` 与 `execution`（默认均 30000ms）。
+  - 每个 server 的 `timeout: { startup?, catalog?, execution? }`：`startup` → 连接/初始化超时；`execution` → 工具调用超时；`catalog` 接受但忽略（v0 工具列表沿用默认/执行超时）。缺省回退顶层值。
+  - 旧 per-server `timeoutMs` 作为别名（映射 startup + execution）并 warning；同层出现 `timeout` 时新键优先。
+- 兼容别名 `mcp.<name>` 直接挂在 `mcp` 下：合并进 `mcp.servers.<name>`；同名时显式 `mcp.servers.<name>` 优先。
+- 多源合并优先级（按 server 名称去重，disabled 条目在去重后跳过并遮蔽低源同名条目）：
+  `config.jsonc`（`mcp.servers` / `mcp.<name>`） > ACP `session/new` 的 `mcpServers` > omp `~/.omp/agent/mcp.json` 只读兼容输入。
 
-### providers / models
+## compaction
+
+默认值不变：`auto=true, keepRecentTokens=20000, reservePercent=15, reserveMinTokens=16384, maxTokens=690000, preSummary=true, preSummaryAtPercent=0.8`。
+
+OpenCode v2 新键（推荐）：
+
+```jsonc
+"compaction": {
+  "auto": true,
+  "background": true,             // → preSummary（后台预摘要）
+  "buffer": "45%",                // 字符串 "<百分比>%" → reservePercent；整数 → reserveMinTokens，同时 reservePercent=0
+  "keep": { "tokens": 20000 },    // → keepRecentTokens
+  "reserved": 16384,              // → reserveMinTokens
+  "preserve_recent_tokens": 20000 // → keepRecentTokens 别名（与 keep.tokens 同义）
+}
+```
+
+| 输入键 | 映射 | 备注 |
+|---|---|---|
+| `auto` | `Auto` | 同义 |
+| `background` | `PreSummary` | 新键，优先于 `preSummary` |
+| `buffer: "45%"` | `ReservePercent = 45` | `ReserveMinTokens` 保持默认/原值（生效值为二者最大） |
+| `buffer: 7000` | `ReserveMinTokens = 7000`, `ReservePercent = 0` | 整数按 token 数 |
+| `keep.tokens` | `KeepRecentTokens` | 新键 |
+| `reserved` | `ReserveMinTokens` | 新键 |
+| `preserve_recent_tokens` | `KeepRecentTokens` | OpenCode 别名 |
+| `tail_turns` | 接受并忽略 | warning |
+| `prune` | 接受并忽略（deprecated） | warning |
+| `keepRecentTokens` / `reservePercent` / `reserveMinTokens` / `maxTokens` / `preSummary` / `preSummaryAtPercent` / `compactionInstructions` | 旧键别名，继续生效 | 出现即 warning；同层有新键时新键优先；每层先归一化再合并，跨层按文件优先级正常覆盖 |
+
+## tool_output
+
+```jsonc
+"tool_output": {
+  "max_lines": 2000,        // OpenCode v2：超过行数触发截断/落盘（新字段 MaxLines，默认 2000；当前仅解析，截断器接线见未决）
+  "max_bytes": 51200,       // OpenCode v2：→ inlineMaxBytes（超过后落盘 local://N.log）
+  "maxLineChars": 768,      // wait 扩展
+  "inlineMaxBytes": 51200,  // wait 扩展（max_bytes 的新键优先于此键）
+  "headBytes": 20480,
+  "tailBytes": 20480,
+  "tailLines": 500,
+  "readDefaultLimit": 2000,
+  "readMaxPageBytes": 51200,
+  "readMaxLineChars": 2000,
+  "globLimit": 100,
+  "grepLimit": 100
+}
+```
+
+## providers / models
 
 ```jsonc
 "providers": {
@@ -97,40 +216,44 @@
     "maxOutput": 393216,
     "vision": true,
     "thinking": { "mode": "effort", "efforts": ["low", "high", "max"] }
-  },
-  "magpie/auto/gpt-6.3-astra": {
-    "provider": "magpie",
-    "api": "openai-responses",
-    "name": "GPT-6.3 Astra",
-    "contextWindow": 922000,
-    "maxOutput": 128000,
-    "vision": true,
-    "thinking": { "mode": "effort", "efforts": ["low", "medium", "high"] }
   }
 }
 ```
 
-- 兼容输入（只读，不回写）：启动时从 `PI_CODING_AGENT_DIR`（默认 `~/.omp/agent`）**只读导入** `models.yml`（Magpie 维护的路由模型表）和 `config.yml` 的 `modelRoles.default` 作为低优先级兼容输入；`config.jsonc` 显式配置的同名 provider/model/default 优先生效。**`w8` 不再覆写 `~/.omp/agent/models.yml`**，避免与 Magpie 互相覆盖。
+- 只读兼容输入：从 `PI_CODING_AGENT_DIR`（默认 `~/.omp/agent`）只读导入 `models.yml` 与 `config.yml` 的 `modelRoles.default`；`config.jsonc` 同名 provider/model/default 优先生效；`w8` 不回写。
 
-### shell
+## shell
 
 ```jsonc
 "shell": "auto"   // 或 "cmd" | "powershell" | "pwsh" | "git-bash" | "/bin/sh" 或 { "path": "…", "args": ["-c"], "timeoutMs": 120000 }
 ```
 
-### images / tool_output / compaction / codeMode
+## 新旧键别名表（汇总）
 
-见 [上下文策略](./context-policy.md) 的默认值；三个键的字段名与默认值直接对齐 omp 文档（`images.noAutoResize`、`images.evictionStep`、`compaction.keepRecentTokens` 等），便于对照。
+| 旧 / wait 键 | 新 / OpenCode 键 | 行为 |
+|---|---|---|
+| `mcp.servers.<n>.enabled` | `mcp.servers.<n>.disabled` | 反义映射 + warning；两者同在 `disabled` 优先 |
+| `mcp.servers.<n>.timeoutMs` | `mcp.servers.<n>.timeout` | 映射 startup + execution + warning；同层 `timeout` 优先 |
+| `mcp.<n>` | `mcp.servers.<n>` | 直接别名，合并进 servers；显式 servers 同名优先 |
+| `mcp.timeout: 30000` | `mcp.timeout: {startup,execution}` | 数字映射两者 |
+| `compaction.preSummary` | `compaction.background` | warning，新键优先 |
+| `compaction.keepRecentTokens` | `compaction.keep.tokens` / `preserve_recent_tokens` | warning，新键优先 |
+| `compaction.reservePercent` | `compaction.buffer: "N%"` | warning，新键优先 |
+| `compaction.reserveMinTokens` | `compaction.reserved` / `buffer: N` | warning，新键优先 |
+| `compaction.maxTokens`, `preSummaryAtPercent`, `compactionInstructions` | 无（wait 扩展） | 保留功能 + warning |
+| `tool_output.inlineMaxBytes` | `tool_output.max_bytes` | 新键优先；旧键保留扩展能力 |
+| `tool_output.max_lines` | `tool_output.maxLines` | 解析时归一化 |
 
 ## 默认值（关键项）
 
 - `model`: 无（必须配置或 `WAIT_MODEL`）
-- `mcp.timeout`: 30000
-- `compaction.auto`: true；`keepRecentTokens`: 20000；`preSummary`: true（达到自动压缩阈值 80% 时在 turn 结束后的空闲期后台预摘要）；`preSummaryAtPercent`: 0.8
-- `shell`: auto
+- `mcp.timeout.startup` / `execution`: 30000
+- `compaction.auto`: true；`keepRecentTokens`: 20000；`reservePercent`: 15；`reserveMinTokens`: 16384；`maxTokens`: 690000；`preSummary`: true；`preSummaryAtPercent`: 0.8
+- `shell`: auto / timeoutMs 120000
+- `tool_output.max_lines`: 2000；`max_bytes`: 51200；其余见上
 - `images.noAutoResize`: false；`maxDimension`: 1568；`maxBytes`: 524288；`evictionStep`: 0.25；`blockImages`: false
-- `tool_output`: 见上；`read` 默认读 300 行（`read.defaultLimit`）
 - `codeMode.enabled`: false
+- `permissions`: base policy 见上
 
 ## 会话存储
 
@@ -138,6 +261,7 @@
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 
-- 沿用：`$schema`、`model`、`default_agent`、`agents`、`permissions`、`mcp.servers`、`compaction`、`instructions`、`commands`、`skills`、`shell`、`providers/models`、`websearch`。
-- OpenCode v2 里已弃用/我们忽略：`plugin`、`provider`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`plugin`。
-- 我们新增（OpenCode 没有）：`codeMode`、`tool_output`、`images`（omp 语义照搬）、`agents[].permissions` 覆盖。
+- 沿用：`$schema`、`model`、`default_agent`、`agents`、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`commands`、`skills`、`shell`、`providers/models`、`websearch`。
+- OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`provider`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`。
+- wait 扩展（OpenCode 没有）：`codeMode`、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`agents[].permissions` 合并。
+- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`external_directory` 仅引擎 helper 尚未接入工具；`allow_always` 不持久化；`tool_output.max_lines` 仅解析尚未接入截断器。

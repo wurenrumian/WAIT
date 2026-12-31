@@ -78,7 +78,7 @@ public sealed class ConfigLoaderTests
               /* block comment */
               "compaction": {
                 "auto": false,
-                "keepRecentTokens": 1234,
+                "keep": { "tokens": 1234 },
               },
             }
             """);
@@ -101,7 +101,8 @@ public sealed class ConfigLoaderTests
         var result = t.Load();
         Assert.Null(result.Config.Model);
         Assert.Empty(result.Warnings);
-        Assert.Equal(30000, result.Config.Mcp!.Timeout);
+        Assert.Equal(30000, result.Config.Mcp!.Timeout.Startup);
+        Assert.Equal(30000, result.Config.Mcp.Timeout.Execution);
 
         using var t2 = new TempEnv();
         t2.WriteProject("", "// only a comment\n/* and a block */\n");
@@ -141,7 +142,9 @@ public sealed class ConfigLoaderTests
         var result = t.Load();
         var c = result.Config;
 
-        Assert.Equal(30000, c.Mcp!.Timeout);
+        Assert.Equal(30000, c.Mcp!.Timeout.Startup);
+        Assert.Equal(30000, c.Mcp.Timeout.Execution);
+        Assert.Null(c.Mcp.Timeout.Catalog);
         Assert.NotNull(c.Mcp.Servers);
         Assert.True(c.Compaction!.Auto);
         Assert.Equal(20000, c.Compaction.KeepRecentTokens);
@@ -151,7 +154,8 @@ public sealed class ConfigLoaderTests
         Assert.Equal("cmd", c.Shell!.Kind);
         Assert.Equal(120000, c.Shell.TimeoutMs);
 
-        Assert.Equal(768, c.ToolOutput!.MaxLineChars);
+        Assert.Equal(2000, c.ToolOutput!.MaxLines);
+        Assert.Equal(768, c.ToolOutput.MaxLineChars);
         Assert.Equal(51200, c.ToolOutput.InlineMaxBytes);
         Assert.Equal(20480, c.ToolOutput.HeadBytes);
         Assert.Equal(20480, c.ToolOutput.TailBytes);
@@ -195,7 +199,7 @@ public sealed class ConfigLoaderTests
     }
 
     [Fact]
-    public void DeepMerge_ArrayReplace_PermissionsHighFirst_EndToEnd()
+    public void DeepMerge_ArrayReplace_PermissionsLowToHigh_EndToEnd()
     {
         using var t = new TempEnv();
         var nested = Path.Combine(t.Cwd, "sub", "leaf");
@@ -263,18 +267,23 @@ public sealed class ConfigLoaderTests
         Assert.Contains("sub", result.Sources[1].Path);
         Assert.EndsWith(Path.Combine("proj", ".wait", "config.jsonc"), result.Sources[2].Path);
 
-        // Final permissions: [agent, managed, project near, project far, user].
+        // Final permissions (low -> high): base policy, user, project far, project near,
+        // agent (merged user -> far -> near), managed.
         var effects = c.Permissions!.Select(p => $"{p.Action}:{p.Resource}:{p.Effect}").ToArray();
-        Assert.Equal(7, effects.Length);
-        Assert.Equal("edit:src/**:allow", effects[0]);
-        Assert.Equal("read:**:allow", effects[1]);
-        Assert.Equal("edit:**:ask", effects[2]);
-        Assert.Equal("shell:secret*:deny", effects[3]);
-        Assert.Equal("shell:dotnet test*:allow", effects[4]);
+        Assert.Equal(11, effects.Length);
+        Assert.Equal("*:*:allow", effects[0]);
+        Assert.Equal("read:*.env:ask", effects[1]);
+        Assert.Equal("read:*.env.*:ask", effects[2]);
+        Assert.Equal("read:*.env.example:allow", effects[3]);
+        Assert.Equal("shell:**:ask", effects[4]);
         Assert.Equal("shell:rm -rf*:deny", effects[5]);
-        Assert.Equal("shell:**:ask", effects[6]);
+        Assert.Equal("shell:dotnet test*:allow", effects[6]);
+        Assert.Equal("edit:**:ask", effects[7]);
+        Assert.Equal("read:**:allow", effects[8]);
+        Assert.Equal("edit:src/**:allow", effects[9]);
+        Assert.Equal("shell:secret*:deny", effects[10]);
 
-        // End-to-end first-match-wins.
+        // End-to-end last-match-wins: later (higher priority) rules override earlier ones.
         var engine = result.Permissions;
         Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "dotnet test --no-build"));
         Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "rm -rf /tmp/x"));
@@ -282,6 +291,11 @@ public sealed class ConfigLoaderTests
         Assert.Equal(PermissionEffect.Allow, engine.Evaluate("edit", "src/Program.cs"));
         Assert.Equal(PermissionEffect.Ask, engine.Evaluate("edit", "docs/a.md"));
         Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "git push"));
+        // Base policy: env example/plain allow; the merged agent rule "read ** allow" overrides the
+        // base-policy "*.env ask" for this config.
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("read", "app.env"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("read", "app.env.example"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("read", "README.md"));
     }
 
     [Fact]
@@ -307,7 +321,8 @@ public sealed class ConfigLoaderTests
             """);
 
         var planResult = t.Load();
-        Assert.Equal("shell:**:deny", $"{planResult.Config.Permissions![0].Action}:{planResult.Config.Permissions[0].Resource}:{planResult.Config.Permissions[0].Effect}");
+        var planRule = planResult.Config.Permissions![^1];
+        Assert.Equal("shell:**:deny", $"{planRule.Action}:{planRule.Resource}:{planRule.Effect}");
         Assert.Equal(PermissionEffect.Deny, planResult.Permissions.Evaluate("shell", "ls"));
         Assert.Equal("p/plan", planResult.Catalog.DefaultModelId);
 
@@ -351,9 +366,9 @@ public sealed class ConfigLoaderTests
         var result = t.Load();
 
         Assert.Contains("unknown top-level key: bogus_key", result.Warnings);
-        Assert.DoesNotContain(result.Warnings, w => w.Contains("lsp"));
-        Assert.DoesNotContain(result.Warnings, w => w.Contains("theme"));
-        Assert.DoesNotContain(result.Warnings, w => w.Contains("share"));
+        Assert.Contains("unknown top-level key: lsp", result.Warnings);
+        Assert.Contains("unknown top-level key: theme", result.Warnings);
+        Assert.Contains("unknown top-level key: share", result.Warnings);
     }
 
     [Fact]

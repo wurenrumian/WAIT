@@ -92,8 +92,8 @@ public sealed class McpHttpTests
 
         Assert.True(registry.TryGet("remote/hello", out var tool));
         Assert.Equal("Say hello", tool.Description);
-        Assert.Equal("mcp", tool.PermissionAction);
-        Assert.Equal("remote/hello", tool.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
+        Assert.Equal("remote_hello", tool.PermissionAction);
+        Assert.Equal("*", tool.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
 
         var callResult = await tool.ExecuteAsync(McpTestData.Invocation("{\"who\":\"orca\"}"), CancellationToken.None);
         Assert.Equal("hi there", callResult.Output);

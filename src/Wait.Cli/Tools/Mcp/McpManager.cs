@@ -15,7 +15,20 @@ public sealed record McpServerSpec(
     IReadOnlyList<string> Args,
     IReadOnlyDictionary<string, string> Environment,
     IReadOnlyDictionary<string, string> Headers,
-    int TimeoutMs);
+    int TimeoutMs,
+    int StartupTimeoutMs = 0,
+    string? Cwd = null)
+{
+    /// <summary>Startup/connect timeout; falls back to <see cref="TimeoutMs"/> when unset.</summary>
+    public int EffectiveStartupTimeoutMs => StartupTimeoutMs > 0 ? StartupTimeoutMs : TimeoutMs;
+}
+
+/// <summary>Marker for tools proxied from an MCP server (used by code-mode discovery/bindings).</summary>
+public interface IMcpTool : ITool
+{
+    string ServerName { get; }
+    string ToolName { get; }
+}
 
 /// <summary>Testability and lifecycle knobs for <see cref="McpManager"/>.</summary>
 public sealed class McpManagerOptions
@@ -184,7 +197,8 @@ public sealed class McpManager : IAsyncDisposable
         OmpCompatSnapshot? compat,
         IReadOnlyList<AcpMcpServer>? sessionServers)
     {
-        var defaultTimeout = config.Mcp?.Timeout is > 0 ? config.Mcp!.Timeout : DefaultTimeoutMs;
+        var defaultStartup = config.Mcp?.Timeout?.Startup is > 0 ? config.Mcp.Timeout.Startup.Value : DefaultTimeoutMs;
+        var defaultExecution = config.Mcp?.Timeout?.Execution is > 0 ? config.Mcp.Timeout.Execution.Value : DefaultTimeoutMs;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var result = new List<McpServerSpec>();
 
@@ -202,7 +216,7 @@ public sealed class McpManager : IAsyncDisposable
                     continue;
                 }
 
-                if (server.Enabled == false)
+                if (server.IsDisabled)
                 {
                     continue;
                 }
@@ -213,7 +227,6 @@ public sealed class McpManager : IAsyncDisposable
                     argv.Add(Interpolate(part));
                 }
 
-                var timeout = server.TimeoutMs is > 0 ? server.TimeoutMs.Value : defaultTimeout;
                 result.Add(new McpServerSpec(
                     name,
                     server.IsRemote,
@@ -221,7 +234,9 @@ public sealed class McpManager : IAsyncDisposable
                     argv,
                     InterpolateMap(server.Environment),
                     InterpolateMap(server.Headers),
-                    timeout));
+                    server.ResolveExecutionTimeout(defaultExecution),
+                    server.ResolveStartupTimeout(defaultStartup),
+                    server.Cwd is null ? null : Interpolate(server.Cwd)));
             }
         }
 
@@ -260,7 +275,8 @@ public sealed class McpManager : IAsyncDisposable
                     argv,
                     InterpolateMap(server.Env),
                     InterpolateMap(server.Headers),
-                    defaultTimeout));
+                    defaultExecution,
+                    defaultStartup));
             }
         }
 
@@ -304,7 +320,8 @@ public sealed class McpManager : IAsyncDisposable
                     argv,
                     InterpolateMap(entry.Env),
                     InterpolateMap(entry.Headers),
-                    defaultTimeout));
+                    defaultExecution,
+                    defaultStartup));
             }
         }
 
@@ -508,6 +525,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
     private readonly int _idleTimeoutMs;
     private readonly int _maxListPages;
     private readonly int _timeoutMs;
+    private readonly int _startupTimeoutMs;
     private McpConnection? _connection;
     private long _lastUsedTicks;
     private int _activeCalls;
@@ -531,6 +549,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         _idleTimeoutMs = options.IdleTimeoutMs;
         _maxListPages = options.MaxToolListPages > 0 ? options.MaxToolListPages : 20;
         _timeoutMs = spec.TimeoutMs > 0 ? spec.TimeoutMs : 30000;
+        _startupTimeoutMs = spec.EffectiveStartupTimeoutMs > 0 ? spec.EffectiveStartupTimeoutMs : _timeoutMs;
         Touch();
     }
 
@@ -578,7 +597,23 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         var connection = new McpConnection(transport, _timeoutMs, _trace);
         try
         {
-            await connection.InitializeAsync(ct).ConfigureAwait(false);
+            using var startupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            startupCts.CancelAfter(_startupTimeoutMs);
+            await connection.InitializeAsync(startupCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+
+            throw new McpTransportException(
+                $"MCP server '{Spec.Name}' initialization timed out after {_startupTimeoutMs} ms.");
         }
         catch
         {
@@ -798,7 +833,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
     }
 }
 
-internal sealed class McpTool : ITool
+internal sealed class McpTool : IMcpTool
 {
     private readonly McpServerRuntime _runtime;
     private readonly McpToolDescriptor _descriptor;
@@ -807,18 +842,71 @@ internal sealed class McpTool : ITool
     {
         _runtime = runtime;
         _descriptor = descriptor;
-        Name = $"{runtime.Spec.Name}/{descriptor.Name}";
+        ServerName = runtime.Spec.Name;
+        ToolName = descriptor.Name;
+        Name = $"{ServerName}/{ToolName}";
+        PermissionAction = BuildPermissionAction(ServerName, ToolName);
     }
 
     public string Name { get; }
+
+    public string ServerName { get; }
+
+    public string ToolName { get; }
 
     public string Description => _descriptor.Description;
 
     public string ParametersJsonSchema => _descriptor.InputSchemaJson;
 
-    public string PermissionAction => "mcp";
+    public string PermissionAction { get; }
 
-    public string PermissionResource(JsonElement arguments, string cwd) => Name;
+    public string PermissionResource(JsonElement arguments, string cwd) => "*";
+
+    /// <summary>
+    /// OpenCode v2 MCP permission action: &lt;server&gt;_&lt;tool&gt; with every character
+    /// outside [A-Za-z0-9_-] replaced by '_' (dash and underscore are preserved).
+    /// </summary>
+    public static string BuildPermissionAction(string server, string tool) =>
+        SanitizeActionPart(server) + "_" + SanitizeActionPart(tool);
+
+    private static string SanitizeActionPart(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        char[]? chars = null;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (IsSafeActionChar(c))
+            {
+                if (chars is not null)
+                {
+                    chars[i] = c;
+                }
+
+                continue;
+            }
+
+            if (chars is null)
+            {
+                chars = value.ToCharArray();
+            }
+
+            chars[i] = '_';
+        }
+
+        return chars is null ? value : new string(chars);
+    }
+
+    private static bool IsSafeActionChar(char c) =>
+        (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_' ||
+        c == '-';
 
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct) =>
         _runtime.ExecuteToolAsync(_descriptor.Name, invocation.Arguments, ct);

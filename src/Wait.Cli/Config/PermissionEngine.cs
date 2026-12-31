@@ -15,23 +15,51 @@ public sealed record PermissionRule(
     PermissionEffect Effect);
 
 /// <summary>
-/// Ordered permission evaluator.
-/// Rules are merged highest-priority-first ([agent, managed, project(near->far), user, defaults])
-/// and evaluated first-match-wins so project rules override user-level catch-all rules.
+/// OpenCode v2 permission evaluator.
+/// Rules are ordered low priority -> high priority and evaluated with last-match-wins
+/// (scan from the end, first match wins). Wildcards are whole-value: '*' matches any run of
+/// characters (including '/'), '?' matches one character. No match yields Ask.
 /// </summary>
 public sealed partial class PermissionEngine
 {
-    private readonly IReadOnlyList<PermissionRule> _rules;
+    /// <summary>Built-in base policy injected at the lowest priority before user rules.</summary>
+    public static readonly IReadOnlyList<PermissionRule> BasePolicy =
+    [
+        new PermissionRule("*", "*", PermissionEffect.Allow),
+        new PermissionRule("read", "*.env", PermissionEffect.Ask),
+        new PermissionRule("read", "*.env.*", PermissionEffect.Ask),
+        new PermissionRule("read", "*.env.example", PermissionEffect.Allow),
+    ];
 
-    public PermissionEngine(IReadOnlyList<PermissionRule> orderedRules)
+    private readonly PermissionRule[] _rules;
+    private readonly string? _home;
+
+    public PermissionEngine(IReadOnlyList<PermissionRule> orderedRulesLowToHigh, string? home = null)
     {
-        _rules = orderedRules;
+        ArgumentNullException.ThrowIfNull(orderedRulesLowToHigh);
+        _home = string.IsNullOrEmpty(home)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : home;
+
+        _rules = new PermissionRule[orderedRulesLowToHigh.Count];
+        for (var i = 0; i < orderedRulesLowToHigh.Count; i++)
+        {
+            var rule = orderedRulesLowToHigh[i];
+            _rules[i] = new PermissionRule(
+                NormalizeSlashes(rule.Action),
+                ExpandHome(rule.Action, rule.Resource, _home),
+                rule.Effect);
+        }
     }
 
-    public static PermissionEngine FromLayers(params IReadOnlyList<PermissionRule>?[] layersHighToLow)
+    /// <summary>Normalized rules in evaluation order (low -> high priority).</summary>
+    public IReadOnlyList<PermissionRule> Rules => _rules;
+
+    /// <summary>Joins layers low -> high priority (later layers override earlier ones).</summary>
+    public static PermissionEngine FromLayers(params IReadOnlyList<PermissionRule>?[] layersLowToHigh)
     {
         var merged = new List<PermissionRule>();
-        foreach (var layer in layersHighToLow)
+        foreach (var layer in layersLowToHigh)
         {
             if (layer is not null)
             {
@@ -60,6 +88,9 @@ public sealed partial class PermissionEngine
 
     public PermissionEffect Evaluate(string action, string resource)
     {
+        action ??= string.Empty;
+        resource ??= string.Empty;
+
         // Built-in sandbox exemption for current session's overflow logs.
         if (action.Equals("read", StringComparison.OrdinalIgnoreCase) &&
             resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
@@ -69,21 +100,20 @@ public sealed partial class PermissionEngine
                 : PermissionEffect.Deny;
         }
 
-        var normalizedResource = NormalizeResource(action, resource);
-        foreach (var rule in _rules)
+        var normalizedAction = NormalizeSlashes(action);
+        var normalizedResource = NormalizeSlashes(resource);
+        var ignoreCase = OperatingSystem.IsWindows();
+
+        // last-match-wins: scan from the highest priority rule down.
+        for (var i = _rules.Length - 1; i >= 0; i--)
         {
-            if (!ActionMatches(rule.Action, action))
+            var rule = _rules[i];
+            if (!ActionMatches(rule.Action, normalizedAction, ignoreCase))
             {
                 continue;
             }
 
-            var normalizedPattern = NormalizeResource(action, rule.Resource);
-            var isPathAction = IsPathAction(action);
-            if (GlobMatch(
-                normalizedPattern,
-                normalizedResource,
-                ignoreCase: OperatingSystem.IsWindows() && isPathAction,
-                singleStarCrossesSlash: !isPathAction))
+            if (ResourceMatches(normalizedAction, rule.Resource, normalizedResource, ignoreCase))
             {
                 return rule.Effect;
             }
@@ -93,24 +123,245 @@ public sealed partial class PermissionEngine
         return PermissionEffect.Ask;
     }
 
-    private static bool ActionMatches(string ruleAction, string action)
+    /// <summary>
+    /// Evaluates multiple resources for one action: any deny wins, otherwise any ask wins,
+    /// otherwise allow (an empty resource set evaluates to allow).
+    /// </summary>
+    public PermissionEffect EvaluateMany(string action, IEnumerable<string> resources)
     {
-        return ruleAction == "*" || ruleAction.Equals(action, StringComparison.OrdinalIgnoreCase);
+        ArgumentNullException.ThrowIfNull(resources);
+
+        var result = PermissionEffect.Allow;
+        foreach (var resource in resources)
+        {
+            var effect = Evaluate(action, resource);
+            if (effect == PermissionEffect.Deny)
+            {
+                return PermissionEffect.Deny;
+            }
+
+            if (effect == PermissionEffect.Ask)
+            {
+                result = PermissionEffect.Ask;
+            }
+        }
+
+        return result;
     }
 
-    private static bool IsPathAction(string action)
+    /// <summary>
+    /// OpenCode external_directory helper for callers before read/edit.
+    /// Paths inside the cwd (or worktree root) are never external and return Allow.
+    /// External paths are evaluated against the "external_directory" action (base policy allows).
+    /// </summary>
+    public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null)
     {
-        return action.Equals("read", StringComparison.OrdinalIgnoreCase) ||
-               action.Equals("edit", StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return PermissionEffect.Ask;
+        }
+
+        if (path.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
+        {
+            return PermissionEffect.Allow;
+        }
+
+        var ignoreCase = OperatingSystem.IsWindows();
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var fullPath = ResolveFullPath(path, cwd);
+        if (IsInside(fullPath, cwd, comparison) ||
+            (!string.IsNullOrWhiteSpace(worktreeRoot) && IsInside(fullPath, worktreeRoot, comparison)))
+        {
+            return PermissionEffect.Allow;
+        }
+
+        return Evaluate("external_directory", fullPath);
     }
 
-    private static string NormalizeResource(string action, string value)
+    /// <summary>
+    /// Whole-value wildcard matcher: '*' matches any characters (including '/'),
+    /// '?' matches exactly one character, everything else is literal.
+    /// </summary>
+    public static bool WildcardMatch(string pattern, string text, bool ignoreCase = false)
     {
-        return IsPathAction(action) ? value.Replace('\\', '/') : value;
+        pattern ??= string.Empty;
+        text ??= string.Empty;
+
+        var pi = 0;
+        var ti = 0;
+        var starIndex = -1;
+        var starMatch = 0;
+
+        while (ti < text.Length)
+        {
+            if (pi < pattern.Length && (pattern[pi] == '?' || CharsEqual(pattern[pi], text[ti], ignoreCase)))
+            {
+                pi++;
+                ti++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIndex = pi++;
+                starMatch = ti;
+            }
+            else if (starIndex >= 0)
+            {
+                pi = starIndex + 1;
+                ti = ++starMatch;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < pattern.Length && pattern[pi] == '*')
+        {
+            pi++;
+        }
+
+        return pi == pattern.Length;
+    }
+
+    /// <summary>
+    /// Expands a leading ~, ~/, $HOME or $HOME/ to the user home for path-like actions
+    /// (read, edit, external_directory) and normalizes backslashes to '/'.
+    /// </summary>
+    public static string ExpandHome(string action, string resource, string? home)
+    {
+        var normalizedAction = NormalizeSlashes(action ?? string.Empty);
+        var normalized = NormalizeSlashes(resource ?? string.Empty);
+        if (string.IsNullOrEmpty(home) || !IsHomeExpandableAction(normalizedAction))
+        {
+            return normalized;
+        }
+
+        var normalizedHome = NormalizeSlashes(home).TrimEnd('/');
+        if (normalizedHome.Length == 0)
+        {
+            return normalized;
+        }
+
+        if (normalized == "~")
+        {
+            return normalizedHome;
+        }
+
+        if (normalized.StartsWith("~/", StringComparison.Ordinal))
+        {
+            return normalizedHome + normalized[1..];
+        }
+
+        if (normalized == "$HOME")
+        {
+            return normalizedHome;
+        }
+
+        if (normalized.StartsWith("$HOME/", StringComparison.Ordinal))
+        {
+            return normalizedHome + normalized[5..];
+        }
+
+        return normalized;
+    }
+
+    private static bool ActionMatches(string ruleAction, string action, bool ignoreCase)
+    {
+        return WildcardMatch(NormalizeSlashes(ruleAction), NormalizeSlashes(action), ignoreCase);
+    }
+
+    private static bool ResourceMatches(string action, string pattern, string resource, bool ignoreCase)
+    {
+        var normalizedPattern = NormalizeSlashes(pattern);
+        if (WildcardMatch(normalizedPattern, resource, ignoreCase))
+        {
+            return true;
+        }
+
+        // OpenCode shell trailing " *": "git status *" also matches the bare command "git status".
+        if (IsAction(action, "shell") &&
+            normalizedPattern.Length > 2 &&
+            normalizedPattern.EndsWith(" *", StringComparison.Ordinal))
+        {
+            return string.Equals(resource, normalizedPattern[..^2], ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    private static bool IsHomeExpandableAction(string action)
+    {
+        return IsAction(action, "read") || IsAction(action, "edit") || IsAction(action, "external_directory");
+    }
+
+    private static bool IsAction(string left, string right)
+    {
+        return string.Equals(NormalizeSlashes(left), right, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeSlashes(string value)
+    {
+        return value.Contains('\\') ? value.Replace('\\', '/') : value;
+    }
+
+    private static bool CharsEqual(char a, char b, bool ignoreCase)
+    {
+        if (a == b)
+        {
+            return true;
+        }
+
+        return ignoreCase && char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
+    }
+
+    private static string ResolveFullPath(string path, string? baseDirectory)
+    {
+        try
+        {
+            if (Path.IsPathRooted(path))
+            {
+                return Path.GetFullPath(path);
+            }
+
+            if (!string.IsNullOrWhiteSpace(baseDirectory))
+            {
+                return Path.GetFullPath(Path.Combine(baseDirectory, path));
+            }
+
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    private static bool IsInside(string fullPath, string? root, StringComparison comparison)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return false;
+        }
+
+        var resolvedRoot = ResolveFullPath(root!, null);
+        var normalizedPath = NormalizeSlashes(fullPath).TrimEnd('/');
+        var normalizedRoot = NormalizeSlashes(resolvedRoot).TrimEnd('/');
+        if (normalizedRoot.Length == 0)
+        {
+            return false;
+        }
+
+        if (normalizedPath.Equals(normalizedRoot, comparison))
+        {
+            return true;
+        }
+
+        return normalizedPath.StartsWith(normalizedRoot + "/", comparison);
     }
 
     /// <summary>
     /// Simple, allocation-light glob matcher supporting *, **, and ?.
+    /// Retained as a general-purpose path glob utility; permissions use WildcardMatch.
     /// </summary>
     public static bool GlobMatch(
         string pattern,

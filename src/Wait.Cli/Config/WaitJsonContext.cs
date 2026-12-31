@@ -17,6 +17,7 @@ namespace Wait.Cli.Config;
 [JsonSerializable(typeof(AgentConfig))]
 [JsonSerializable(typeof(PermissionRuleConfig))]
 [JsonSerializable(typeof(McpConfig))]
+[JsonSerializable(typeof(McpTimeoutConfig))]
 [JsonSerializable(typeof(McpServerConfig))]
 [JsonSerializable(typeof(CompactionConfig))]
 [JsonSerializable(typeof(ShellConfig))]

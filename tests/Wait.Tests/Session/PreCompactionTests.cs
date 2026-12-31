@@ -140,7 +140,7 @@ public sealed class PreCompactionTests
             var loaded = ConfigLoader.Load(new ConfigLoadOptions(Cwd: work, OverlayPath: overlay, OmpAgentDir: omp, Env: env));
             Assert.False(loaded.Config.Compaction!.PreSummary);
             Assert.Equal(0.65, loaded.Config.Compaction.PreSummaryAtPercent);
-            Assert.Empty(loaded.Warnings);
+            Assert.Contains(loaded.Warnings, w => w.Contains("compaction.preSummary is deprecated", StringComparison.Ordinal));
 
             var sw = new StringWriter();
             Assert.Equal(0, ConfigCommand.Run(["schema"], sw));

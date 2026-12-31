@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Tools.Builtin;
+using Wait.Cli.Tools.Mcp;
 
 namespace Wait.Cli.Tools.CodeMode;
 
@@ -60,25 +61,19 @@ public sealed class McpSearchTool : ITool
         var totalMatches = 0;
         foreach (var tool in _registry.All)
         {
-            if (tool.PermissionAction != "mcp")
+            if (tool is not IMcpTool mcpTool)
             {
                 continue;
             }
 
-            var slash = tool.Name.IndexOf('/');
-            if (slash <= 0 || slash == tool.Name.Length - 1)
-            {
-                continue;
-            }
-
-            var serverName = tool.Name[..slash];
+            var serverName = mcpTool.ServerName;
             if (!string.IsNullOrEmpty(server) &&
                 !string.Equals(serverName, server, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var haystack = $"{serverName} {tool.Name[(slash + 1)..]} {tool.Description}";
+            var haystack = $"{serverName} {mcpTool.ToolName} {tool.Description}";
             var matched = true;
             foreach (var term in terms)
             {
@@ -194,7 +189,6 @@ public sealed class McpSearchTool : ITool
 /// </summary>
 public sealed class CodeExecuteTool : ITool
 {
-    private const string PermissionResourceValue = "code_execute";
     private readonly ToolRegistry _registry;
     private readonly ICodeEngine _engine;
     private readonly CodeModeConfig _config;
@@ -214,9 +208,9 @@ public sealed class CodeExecuteTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"code":{"type":"string","description":"JavaScript source to execute synchronously; call MCP tools as mcp.<server>.<tool>(args)"}},"required":["code"]}""";
 
-    public string PermissionAction => "mcp";
+    public string PermissionAction => "execute";
 
-    public string PermissionResource(JsonElement arguments, string cwd) => PermissionResourceValue;
+    public string PermissionResource(JsonElement arguments, string cwd) => "*";
 
     public async Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
@@ -284,19 +278,13 @@ public sealed class CodeExecuteTool : ITool
         var byServer = new Dictionary<string, List<CodeToolBinding>>(StringComparer.Ordinal);
         foreach (var tool in _registry.All)
         {
-            if (tool.PermissionAction != "mcp")
+            if (tool is not IMcpTool mcpTool)
             {
                 continue;
             }
 
-            var slash = tool.Name.IndexOf('/');
-            if (slash <= 0 || slash == tool.Name.Length - 1)
-            {
-                continue;
-            }
-
-            var server = tool.Name[..slash];
-            var toolName = tool.Name[(slash + 1)..];
+            var server = mcpTool.ServerName;
+            var toolName = mcpTool.ToolName;
             var fullName = tool.Name;
             if (!byServer.TryGetValue(server, out var list))
             {

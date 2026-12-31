@@ -97,6 +97,17 @@ public sealed class ConfigCommandTests
         Assert.True(props.TryGetProperty("mcp", out _));
         Assert.True(props.TryGetProperty("codeMode", out _));
         Assert.True(props.TryGetProperty("tool_output", out _));
+
+        var compaction = props.GetProperty("compaction").GetProperty("properties");
+        Assert.True(compaction.TryGetProperty("buffer", out _));
+        Assert.True(compaction.TryGetProperty("background", out _));
+        Assert.True(compaction.TryGetProperty("keep", out _));
+        var toolOutput = props.GetProperty("tool_output").GetProperty("properties");
+        Assert.True(toolOutput.TryGetProperty("max_lines", out _));
+        Assert.True(toolOutput.TryGetProperty("max_bytes", out _));
+        var mcpServer = doc.RootElement.GetProperty("$defs").GetProperty("mcpServer").GetProperty("properties");
+        Assert.True(mcpServer.TryGetProperty("disabled", out _));
+        Assert.True(mcpServer.TryGetProperty("timeout", out _));
     }
 
     [Fact]

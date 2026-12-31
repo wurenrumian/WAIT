@@ -8,9 +8,12 @@ namespace Wait.Cli.Config;
 
 /// <summary>
 /// Layered JSONC configuration loader (OpenCode-shaped). Layers high -> low:
-/// managed > overlay (WAIT_CONFIG / --config) > project (.wait/config.jsonc, near -> far) >
+/// managed (WAIT_MANAGED_CONFIG / options) > overlay (WAIT_CONFIG / --config) >
+/// project (.wait/config.jsonc near -> far, then wait.jsonc/wait.json near -> far) >
 /// user (~/.config/wait/config.jsonc) > omp compat (read-only) > defaults.
-/// Null values never override lower layers; arrays replace; permissions concatenate high-first.
+/// Null values never override lower layers; arrays replace; permissions concatenate low-first
+/// (base policy -> user -> project far -> near -> overlay -> agent -> managed) and are
+/// evaluated last-match-wins.
 /// </summary>
 public static partial class ConfigLoader
 {
@@ -19,13 +22,6 @@ public static partial class ConfigLoader
         "$schema", "model", "default_agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "commands", "shell", "tool_output", "images", "codeMode",
         "providers", "models", "websearch",
-    };
-
-    // Known OpenCode/omp keys we tolerate silently (explicitly ignored).
-    private static readonly HashSet<string> IgnoredTopLevelKeys = new(StringComparer.Ordinal)
-    {
-        "lsp", "plugins", "plugin", "formatter", "snapshots", "watcher", "share", "policies",
-        "provider", "small_model", "theme", "keybinds", "tui",
     };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
@@ -43,11 +39,23 @@ public static partial class ConfigLoader
 
         // Merged tree accumulated high -> low. Lower layers only fill gaps / merge objects.
         var merged = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var applied = new List<AppliedLayer>();
 
-        // 1. managed (placeholder layer; only read when explicitly provided and present).
-        if (!string.IsNullOrWhiteSpace(options.ManagedPath))
+        // 1. managed (highest priority; explicit option or WAIT_MANAGED_CONFIG env).
+        var managedRaw = !string.IsNullOrWhiteSpace(options.ManagedPath)
+            ? options.ManagedPath
+            : GetEnv(options, "WAIT_MANAGED_CONFIG");
+        if (!string.IsNullOrWhiteSpace(managedRaw))
         {
-            TryApplyFile(ResolvePath(options.ManagedPath, cwd), "managed", merged, sources, warnings);
+            var managedPath = ResolvePath(managedRaw!, cwd);
+            if (File.Exists(managedPath))
+            {
+                TryApplyFile(managedPath, "managed", merged, sources, warnings, applied);
+            }
+            else
+            {
+                warnings.Add($"managed config not found: {managedPath}");
+            }
         }
 
         // 2. overlay (explicit option or WAIT_CONFIG env).
@@ -59,7 +67,7 @@ public static partial class ConfigLoader
             var overlayPath = ResolvePath(overlayRaw, cwd);
             if (File.Exists(overlayPath))
             {
-                TryApplyFile(overlayPath, "overlay", merged, sources, warnings);
+                TryApplyFile(overlayPath, "overlay", merged, sources, warnings, applied);
             }
             else
             {
@@ -67,10 +75,10 @@ public static partial class ConfigLoader
             }
         }
 
-        // 3. project layer: walk upward, nearest first.
+        // 3. project layer: walk upward, .wait files near -> far, then direct files near -> far.
         foreach (var projectFile in FindProjectConfigs(cwd))
         {
-            TryApplyFile(projectFile, "project", merged, sources, warnings);
+            TryApplyFile(projectFile, "project", merged, sources, warnings, applied);
         }
 
         // 4. user layer.
@@ -81,7 +89,7 @@ public static partial class ConfigLoader
             userFile = Path.Combine(userHome, ".config", "wait", "config.jsonc");
             if (File.Exists(userFile))
             {
-                TryApplyFile(userFile, "user", merged, sources, warnings);
+                TryApplyFile(userFile, "user", merged, sources, warnings, applied);
             }
         }
 
@@ -98,21 +106,13 @@ public static partial class ConfigLoader
         // 8. defaults.
         ApplyDefaults(config);
 
-        // 9. permissions: [activeAgent.permissions, merged layer rules].
+        // 9. permissions (low -> high): base policy -> user -> project far->near ->
+        // overlay -> agent -> managed. Evaluated last-match-wins.
         var activeAgent = FindActiveAgent(config);
-        var layerPermissions = config.Permissions ?? [];
-        var agentPermissions = activeAgent?.Permissions;
-        var orderedPermissions = new List<PermissionRuleConfig>(
-            layerPermissions.Count + (agentPermissions?.Count ?? 0));
-        if (agentPermissions is { Count: > 0 })
-        {
-            orderedPermissions.AddRange(agentPermissions);
-        }
-
-        orderedPermissions.AddRange(layerPermissions);
+        var orderedPermissions = BuildOrderedPermissions(applied, activeAgent, options, warnings);
         config.Permissions = orderedPermissions;
 
-        var engine = new PermissionEngine(orderedPermissions.Select(r => r.ToRule()).ToArray());
+        var engine = new PermissionEngine(orderedPermissions.Select(r => r.ToRule()).ToArray(), userHome);
 
         // 10. env model override + catalog resolution.
         var waitModel = GetEnv(options, "WAIT_MODEL");
@@ -199,24 +199,58 @@ public static partial class ConfigLoader
         return string.IsNullOrWhiteSpace(realEnvDir) ? null : realEnvDir;
     }
 
+    private sealed record AppliedLayer(string Layer, string Path, Dictionary<string, object?> Tree);
+
+    /// <summary>
+    /// Project configs in merge-apply order (high -> low):
+    /// per directory from near to far, .wait/config.jsonc (then config.json) first,
+    /// then direct wait.jsonc (then wait.json). Reversing gives OpenCode's merge order:
+    /// all direct files far -> near, then all .wait files far -> near (.wait wins).
+    /// </summary>
     private static IEnumerable<string> FindProjectConfigs(string cwd)
     {
+        var dirs = new List<string>();
         var dir = cwd;
         while (!string.IsNullOrEmpty(dir))
         {
-            var candidate = Path.Combine(dir, ".wait", "config.jsonc");
-            if (File.Exists(candidate))
-            {
-                yield return candidate;
-            }
-
+            dirs.Add(dir);
             var parent = Directory.GetParent(dir);
             if (parent is null || parent.FullName == dir)
             {
-                yield break;
+                break;
             }
 
             dir = parent.FullName;
+        }
+
+        foreach (var d in dirs)
+        {
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(d, ".wait", "config.jsonc"),
+                         Path.Combine(d, ".wait", "config.json"),
+                     })
+            {
+                if (File.Exists(candidate))
+                {
+                    yield return candidate;
+                }
+            }
+        }
+
+        foreach (var d in dirs)
+        {
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(d, "wait.jsonc"),
+                         Path.Combine(d, "wait.json"),
+                     })
+            {
+                if (File.Exists(candidate))
+                {
+                    yield return candidate;
+                }
+            }
         }
     }
 
@@ -225,7 +259,8 @@ public static partial class ConfigLoader
         string layer,
         Dictionary<string, object?> merged,
         List<ConfigSource> sources,
-        List<string> warnings)
+        List<string> warnings,
+        List<AppliedLayer>? applied = null)
     {
         if (!File.Exists(path))
         {
@@ -251,18 +286,24 @@ public static partial class ConfigLoader
 
         foreach (var key in parsed.Keys)
         {
-            if (!AllowedTopLevelKeys.Contains(key) && !IgnoredTopLevelKeys.Contains(key))
+            if (!AllowedTopLevelKeys.Contains(key))
             {
-                var warning = $"unknown top-level key: {key}";
-                if (!warnings.Contains(warning))
-                {
-                    warnings.Add(warning);
-                }
+                AddWarning(warnings, $"unknown top-level key: {key}");
             }
         }
 
+        NormalizeLayer(parsed, path, warnings);
         sources.Add(new ConfigSource(layer, path));
+        applied?.Add(new AppliedLayer(layer, path, parsed));
         MergeInto(merged, parsed, isMap: false);
+    }
+
+    private static void AddWarning(List<string> warnings, string warning)
+    {
+        if (!warnings.Contains(warning))
+        {
+            warnings.Add(warning);
+        }
     }
 
     private static Dictionary<string, object?>? ParseJsonc(string text, string path, List<string> warnings)
@@ -425,8 +466,10 @@ public static partial class ConfigLoader
             if (key.Equals("permissions", StringComparison.OrdinalIgnoreCase) &&
                 existing is List<object?> existingPerms && value is List<object?> lowerPerms)
             {
-                // High-priority layer rules already present; append lower priority after.
-                existingPerms.AddRange(lowerPerms.Select(Clone));
+                // Rules concatenate low priority first -> high priority appended last
+                // (last-match-wins). Existing list holds higher-priority layers, so the
+                // lower layer is prepended.
+                existingPerms.InsertRange(0, lowerPerms.Select(Clone));
                 continue;
             }
 
@@ -512,6 +555,472 @@ public static partial class ConfigLoader
             ["providers"] = providers,
             ["models"] = models,
         };
+    }
+
+    // ------------------------------------------------------------------ layer normalization (OpenCode v2 keys)
+
+    private static bool TryGetKey(Dictionary<string, object?> dict, string name, out string actualKey)
+    {
+        if (dict.ContainsKey(name))
+        {
+            actualKey = name;
+            return true;
+        }
+
+        foreach (var key in dict.Keys)
+        {
+            if (key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                actualKey = key;
+                return true;
+            }
+        }
+
+        actualKey = name;
+        return false;
+    }
+
+    private static void SetKey(Dictionary<string, object?> dict, string name, object? value)
+    {
+        if (TryGetKey(dict, name, out var actualKey))
+        {
+            dict[actualKey] = value;
+            return;
+        }
+
+        dict[name] = value;
+    }
+
+    private static bool RemoveKey(Dictionary<string, object?> dict, string name)
+    {
+        if (TryGetKey(dict, name, out var actualKey))
+        {
+            return dict.Remove(actualKey);
+        }
+
+        return false;
+    }
+
+    private static bool TryGetLong(object? value, out long number)
+    {
+        switch (value)
+        {
+            case long l:
+                number = l;
+                return true;
+            case int i:
+                number = i;
+                return true;
+            case double d when Math.Abs(d % 1) < double.Epsilon:
+                number = (long)d;
+                return true;
+            default:
+                number = 0;
+                return false;
+        }
+    }
+
+    private static string? GetStringValue(Dictionary<string, object?> dict, string name)
+    {
+        return TryGetKey(dict, name, out var key) && dict[key] is string value ? value : null;
+    }
+
+    private static void NormalizeLayer(Dictionary<string, object?> tree, string path, List<string> warnings)
+    {
+        if (TryGetKey(tree, "compaction", out var compactionKey) &&
+            tree[compactionKey] is Dictionary<string, object?> compaction)
+        {
+            NormalizeCompaction(compaction, path, warnings);
+        }
+
+        if (TryGetKey(tree, "mcp", out var mcpKey) && tree[mcpKey] is Dictionary<string, object?> mcp)
+        {
+            NormalizeMcp(mcp, path, warnings);
+        }
+
+        if (TryGetKey(tree, "tool_output", out var toolOutputKey) &&
+            tree[toolOutputKey] is Dictionary<string, object?> toolOutput)
+        {
+            NormalizeToolOutput(toolOutput, path, warnings);
+        }
+    }
+
+    private static readonly string[] LegacyCompactionKeys =
+    [
+        "keepRecentTokens", "reservePercent", "reserveMinTokens", "maxTokens",
+        "preSummary", "preSummaryAtPercent", "compactionInstructions",
+    ];
+
+    private static void NormalizeCompaction(Dictionary<string, object?> compaction, string path, List<string> warnings)
+    {
+        foreach (var key in LegacyCompactionKeys)
+        {
+            if (TryGetKey(compaction, key, out var actualKey) && compaction[actualKey] is not null)
+            {
+                AddWarning(warnings, $"compaction.{key} is deprecated (in {path})");
+            }
+        }
+
+        if (TryGetKey(compaction, "background", out var backgroundKey) && compaction[backgroundKey] is not null)
+        {
+            if (compaction[backgroundKey] is bool background)
+            {
+                SetKey(compaction, "preSummary", background);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.background in {path}: expected boolean");
+            }
+
+            RemoveKey(compaction, "background");
+        }
+
+        if (TryGetKey(compaction, "buffer", out var bufferKey) && compaction[bufferKey] is not null)
+        {
+            var buffer = compaction[bufferKey];
+            if (buffer is string percentText)
+            {
+                var trimmed = percentText.Trim();
+                if (trimmed.EndsWith('%') &&
+                    double.TryParse(trimmed[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var percent))
+                {
+                    SetKey(compaction, "reservePercent", percent);
+                }
+                else
+                {
+                    AddWarning(warnings, $"invalid compaction.buffer in {path}: expected \"<percent>%\" or token count");
+                }
+            }
+            else if (TryGetLong(buffer, out var tokens) && tokens >= 0)
+            {
+                SetKey(compaction, "reserveMinTokens", tokens);
+                SetKey(compaction, "reservePercent", 0L);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.buffer in {path}: expected \"<percent>%\" or token count");
+            }
+
+            RemoveKey(compaction, "buffer");
+        }
+
+        if (TryGetKey(compaction, "keep", out var keepKey) && compaction[keepKey] is not null)
+        {
+            if (compaction[keepKey] is Dictionary<string, object?> keep &&
+                TryGetKey(keep, "tokens", out var tokensKey) &&
+                TryGetLong(keep[tokensKey], out var keepTokens))
+            {
+                SetKey(compaction, "keepRecentTokens", keepTokens);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.keep in {path}: expected {{ \"tokens\": <int> }}");
+            }
+
+            RemoveKey(compaction, "keep");
+        }
+
+        if (TryGetKey(compaction, "reserved", out var reservedKey) && compaction[reservedKey] is not null)
+        {
+            if (TryGetLong(compaction[reservedKey], out var reservedTokens))
+            {
+                SetKey(compaction, "reserveMinTokens", reservedTokens);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.reserved in {path}: expected integer");
+            }
+
+            RemoveKey(compaction, "reserved");
+        }
+
+        if (TryGetKey(compaction, "preserve_recent_tokens", out var preserveKey) &&
+            compaction[preserveKey] is not null)
+        {
+            if (TryGetLong(compaction[preserveKey], out var preservedTokens))
+            {
+                SetKey(compaction, "keepRecentTokens", preservedTokens);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.preserve_recent_tokens in {path}: expected integer");
+            }
+
+            RemoveKey(compaction, "preserve_recent_tokens");
+        }
+
+        if (RemoveKey(compaction, "tail_turns"))
+        {
+            AddWarning(warnings, $"compaction.tail_turns is not supported and was ignored (in {path})");
+        }
+
+        if (RemoveKey(compaction, "prune"))
+        {
+            AddWarning(warnings, $"compaction.prune is deprecated and was ignored (in {path})");
+        }
+    }
+
+    private static void NormalizeMcp(Dictionary<string, object?> mcp, string path, List<string> warnings)
+    {
+        // Direct mcp.<name> entries are aliases for mcp.servers.<name> (OpenCode compatible).
+        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "servers", "timeout" };
+        var aliasEntries = new List<KeyValuePair<string, object?>>();
+        foreach (var (key, value) in mcp.ToArray())
+        {
+            if (!reserved.Contains(key) && value is Dictionary<string, object?>)
+            {
+                aliasEntries.Add(new KeyValuePair<string, object?>(key, value));
+            }
+        }
+
+        if (TryGetKey(mcp, "timeout", out var timeoutKey) && mcp[timeoutKey] is not null)
+        {
+            NormalizeTimeoutValue(mcp, timeoutKey, "mcp.timeout", path, warnings);
+        }
+
+        var hasServers = false;
+        Dictionary<string, object?> servers;
+        if (TryGetKey(mcp, "servers", out var serversKey) &&
+            mcp[serversKey] is Dictionary<string, object?> existingServers)
+        {
+            hasServers = true;
+            servers = existingServers;
+        }
+        else
+        {
+            servers = new Dictionary<string, object?>(StringComparer.Ordinal);
+        }
+
+        foreach (var (name, value) in aliasEntries)
+        {
+            RemoveKey(mcp, name);
+            if (!servers.ContainsKey(name))
+            {
+                servers[name] = Clone(value);
+            }
+        }
+
+        if (hasServers || aliasEntries.Count > 0)
+        {
+            SetKey(mcp, "servers", servers);
+        }
+
+        foreach (var (name, value) in servers)
+        {
+            if (value is Dictionary<string, object?> server)
+            {
+                NormalizeMcpServer(name, server, path, warnings);
+            }
+        }
+    }
+
+    private static void NormalizeMcpServer(
+        string name,
+        Dictionary<string, object?> server,
+        string path,
+        List<string> warnings)
+    {
+        if (TryGetKey(server, "enabled", out var enabledKey) && server[enabledKey] is not null)
+        {
+            if (server[enabledKey] is bool enabled && !TryGetKey(server, "disabled", out _))
+            {
+                SetKey(server, "disabled", !enabled);
+            }
+
+            RemoveKey(server, "enabled");
+            AddWarning(warnings, $"mcp.servers.{name}.enabled is deprecated, use disabled (in {path})");
+        }
+
+        if (TryGetKey(server, "timeoutMs", out var timeoutMsKey) && server[timeoutMsKey] is not null)
+        {
+            if (TryGetLong(server[timeoutMsKey], out var timeoutMs) &&
+                timeoutMs > 0 &&
+                !TryGetKey(server, "timeout", out _))
+            {
+                SetKey(server, "timeout", new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["startup"] = timeoutMs,
+                    ["execution"] = timeoutMs,
+                });
+            }
+
+            RemoveKey(server, "timeoutMs");
+            AddWarning(warnings, $"mcp.servers.{name}.timeoutMs is deprecated, use timeout (in {path})");
+        }
+
+        if (TryGetKey(server, "timeout", out var timeoutKey) && server[timeoutKey] is not null)
+        {
+            NormalizeTimeoutValue(server, timeoutKey, $"mcp.servers.{name}.timeout", path, warnings);
+        }
+    }
+
+    private static void NormalizeTimeoutValue(
+        Dictionary<string, object?> owner,
+        string timeoutKey,
+        string label,
+        string path,
+        List<string> warnings)
+    {
+        var value = owner[timeoutKey];
+        if (TryGetLong(value, out var milliseconds))
+        {
+            owner[timeoutKey] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["startup"] = milliseconds,
+                ["execution"] = milliseconds,
+            };
+            return;
+        }
+
+        if (value is not Dictionary<string, object?> timeoutObj)
+        {
+            AddWarning(warnings, $"invalid {label} in {path}: expected integer or object {{startup,catalog,execution}}");
+            RemoveKey(owner, timeoutKey);
+            return;
+        }
+
+        foreach (var key in timeoutObj.Keys.ToArray())
+        {
+            var raw = timeoutObj[key];
+            if (raw is null)
+            {
+                continue;
+            }
+
+            if (TryGetLong(raw, out var ms) && ms > 0)
+            {
+                timeoutObj[key] = ms;
+                continue;
+            }
+
+            AddWarning(warnings, $"invalid {label}.{key} in {path}: expected positive integer");
+            timeoutObj.Remove(key);
+        }
+    }
+
+    private static void NormalizeToolOutput(Dictionary<string, object?> toolOutput, string path, List<string> warnings)
+    {
+        if (TryGetKey(toolOutput, "max_lines", out var maxLinesKey) && toolOutput[maxLinesKey] is not null)
+        {
+            if (TryGetLong(toolOutput[maxLinesKey], out var maxLines) && maxLines > 0)
+            {
+                SetKey(toolOutput, "maxLines", maxLines);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid tool_output.max_lines in {path}: expected positive integer");
+            }
+
+            RemoveKey(toolOutput, "max_lines");
+        }
+
+        if (TryGetKey(toolOutput, "max_bytes", out var maxBytesKey) && toolOutput[maxBytesKey] is not null)
+        {
+            if (TryGetLong(toolOutput[maxBytesKey], out var maxBytes) && maxBytes > 0)
+            {
+                SetKey(toolOutput, "inlineMaxBytes", maxBytes);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid tool_output.max_bytes in {path}: expected positive integer");
+            }
+
+            RemoveKey(toolOutput, "max_bytes");
+        }
+    }
+
+    // ------------------------------------------------------------------ permissions assembly
+
+    private static List<PermissionRuleConfig> BuildOrderedPermissions(
+        List<AppliedLayer> applied,
+        AgentConfig? activeAgent,
+        ConfigLoadOptions options,
+        List<string> warnings)
+    {
+        var home = ResolveHome(options);
+        var rules = new List<PermissionRuleConfig>();
+        foreach (var baseRule in PermissionEngine.BasePolicy)
+        {
+            rules.Add(PermissionRuleConfig.FromRule(baseRule));
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "user")
+            {
+                AddLayerPermissionRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        // Reverse apply order: direct files far -> near, then .wait far -> near (.wait wins).
+        for (var i = applied.Count - 1; i >= 0; i--)
+        {
+            if (applied[i].Layer == "project")
+            {
+                AddLayerPermissionRules(rules, applied[i], options, warnings, home);
+            }
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "overlay")
+            {
+                AddLayerPermissionRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        if (activeAgent?.Permissions is { Count: > 0 } agentRules)
+        {
+            foreach (var rule in agentRules)
+            {
+                rule.Resource = PermissionEngine.ExpandHome(rule.Action, rule.Resource, home);
+                rules.Add(rule);
+            }
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "managed")
+            {
+                AddLayerPermissionRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        return rules;
+    }
+
+    private static void AddLayerPermissionRules(
+        List<PermissionRuleConfig> output,
+        AppliedLayer layer,
+        ConfigLoadOptions options,
+        List<string> warnings,
+        string? home)
+    {
+        if (!TryGetKey(layer.Tree, "permissions", out var key) || layer.Tree[key] is not List<object?> raw)
+        {
+            return;
+        }
+
+        var list = InterpolateValue(raw, options, warnings) as List<object?> ?? raw;
+        foreach (var item in list)
+        {
+            if (item is not Dictionary<string, object?> ruleMap)
+            {
+                AddWarning(warnings, $"invalid permission rule in {layer.Path}: expected an object");
+                continue;
+            }
+
+            var action = GetStringValue(ruleMap, "action") ?? string.Empty;
+            var resource = GetStringValue(ruleMap, "resource") ?? string.Empty;
+            var effect = GetStringValue(ruleMap, "effect") ?? "ask";
+
+            output.Add(new PermissionRuleConfig
+            {
+                Action = action,
+                Resource = PermissionEngine.ExpandHome(action, resource, home),
+                Effect = effect,
+            });
+        }
     }
 
     // ------------------------------------------------------------------ env
@@ -678,7 +1187,16 @@ public static partial class ConfigLoader
 
         cfg.Mcp ??= new McpConfig();
         cfg.Mcp.Servers ??= new Dictionary<string, McpServerConfig>(StringComparer.Ordinal);
-        cfg.Mcp.Timeout = cfg.Mcp.Timeout > 0 ? cfg.Mcp.Timeout : 30000;
+        cfg.Mcp.Timeout ??= new McpTimeoutConfig();
+        if (cfg.Mcp.Timeout.Startup is not > 0)
+        {
+            cfg.Mcp.Timeout.Startup = 30000;
+        }
+
+        if (cfg.Mcp.Timeout.Execution is not > 0)
+        {
+            cfg.Mcp.Timeout.Execution = 30000;
+        }
 
         cfg.Compaction ??= new CompactionConfig();
 
@@ -701,6 +1219,11 @@ public static partial class ConfigLoader
 
     private static void NormalizeToolOutput(ToolOutputConfig output)
     {
+        if (output.MaxLines <= 0)
+        {
+            output.MaxLines = 2000;
+        }
+
         if (output.ReadDefaultLimit <= 0)
         {
             output.ReadDefaultLimit = 2000;
@@ -936,29 +1459,56 @@ public static partial class ConfigLoader
             },
             "permissions": {
               "type": "array",
+              "description": "OpenCode v2 permission rules, merged low -> high priority (base policy -> user -> project far->near -> overlay -> agent -> managed) and evaluated last-match-wins. Built-in base policy: */* allow, read *.env ask, read *.env.* ask, read *.env.example allow.",
               "items": { "$ref": "#/$defs/permissionRule" }
             },
             "mcp": {
               "type": "object",
+              "description": "MCP servers. Servers may be declared under mcp.servers or directly under mcp.<name> (legacy alias).",
               "properties": {
-                "timeout": { "type": "integer", "minimum": 1, "default": 30000 },
+                "timeout": {
+                  "description": "Global MCP timeouts. Legacy integer maps to both startup and execution.",
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1, "default": 30000 },
+                    { "$ref": "#/$defs/mcpTimeout" }
+                  ]
+                },
                 "servers": {
                   "type": "object",
                   "additionalProperties": { "$ref": "#/$defs/mcpServer" }
                 }
-              }
+              },
+              "additionalProperties": { "$ref": "#/$defs/mcpServer" }
             },
             "compaction": {
               "type": "object",
               "properties": {
                 "auto": { "type": "boolean", "default": true },
-                "keepRecentTokens": { "type": "integer", "default": 20000 },
-                "reservePercent": { "type": "number", "default": 15 },
-                "reserveMinTokens": { "type": "integer", "default": 16384 },
-                "maxTokens": { "type": "integer", "default": 690000 },
-                "compactionInstructions": { "type": "string" },
-                "preSummary": { "type": "boolean", "default": true },
-                "preSummaryAtPercent": { "type": "number", "default": 0.8, "minimum": 0, "maximum": 1 }
+                "background": { "type": "boolean", "default": true, "description": "OpenCode v2 alias for preSummary (background pre-summary)" },
+                "buffer": {
+                  "description": "Reserved context buffer: \"<percent>%\" maps to reservePercent; an integer maps to reserveMinTokens (reservePercent = 0)",
+                  "oneOf": [
+                    { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?%$" },
+                    { "type": "integer", "minimum": 0 }
+                  ]
+                },
+                "keep": {
+                  "type": "object",
+                  "properties": {
+                    "tokens": { "type": "integer", "minimum": 0, "description": "Keep recent tokens (maps to keepRecentTokens)" }
+                  }
+                },
+                "reserved": { "type": "integer", "minimum": 0, "description": "OpenCode v2 alias mapping to reserveMinTokens" },
+                "preserve_recent_tokens": { "type": "integer", "minimum": 0, "description": "OpenCode v2 alias mapping to keepRecentTokens" },
+                "tail_turns": { "description": "Accepted and ignored (warning)" },
+                "prune": { "description": "Deprecated OpenCode key; accepted and ignored (warning)" },
+                "keepRecentTokens": { "type": "integer", "default": 20000, "deprecated": true },
+                "reservePercent": { "type": "number", "default": 15, "deprecated": true },
+                "reserveMinTokens": { "type": "integer", "default": 16384, "deprecated": true },
+                "maxTokens": { "type": "integer", "default": 690000, "deprecated": true },
+                "compactionInstructions": { "type": "string", "deprecated": true },
+                "preSummary": { "type": "boolean", "default": true, "deprecated": true },
+                "preSummaryAtPercent": { "type": "number", "default": 0.8, "minimum": 0, "maximum": 1, "deprecated": true }
               }
             },
             "instructions": { "type": "array", "items": { "type": "string" } },
@@ -973,6 +1523,9 @@ public static partial class ConfigLoader
             "tool_output": {
               "type": "object",
               "properties": {
+                "max_lines": { "type": "integer", "minimum": 1, "default": 2000, "description": "OpenCode v2: spill/truncate output exceeding this many lines (maps to maxLines)" },
+                "max_bytes": { "type": "integer", "minimum": 1, "default": 51200, "description": "OpenCode v2: inline size limit before spilling to local://N.log (maps to inlineMaxBytes)" },
+                "maxLines": { "type": "integer", "default": 2000 },
                 "maxLineChars": { "type": "integer", "default": 768 },
                 "inlineMaxBytes": { "type": "integer", "default": 51200 },
                 "headBytes": { "type": "integer", "default": 20480 },
@@ -1025,9 +1578,17 @@ public static partial class ConfigLoader
           "$defs": {
             "permissionRule": {
               "type": "object",
+              "description": "Whole-value wildcard rule: '*' matches any characters (including '/'), '?' matches one character, backslashes normalize to '/'. Rules are last-match-wins; no match -> ask.",
               "properties": {
-                "action": { "type": "string", "examples": ["read", "edit", "shell", "webfetch", "mcp"] },
-                "resource": { "type": "string" },
+                "action": {
+                  "type": "string",
+                  "description": "Wildcard or action name: read, edit, glob, grep, shell, execute, external_directory, webfetch, websearch, <server>_<tool> (MCP; non [A-Za-z0-9_-] chars replaced by '_').",
+                  "examples": ["read", "edit", "glob", "grep", "shell", "execute", "external_directory", "github_get_issue"]
+                },
+                "resource": {
+                  "type": "string",
+                  "description": "Resource to match: path (read/edit/external_directory expand leading ~, ~/, $HOME, $HOME/), command (shell trailing ' *' also matches the bare command), query, or '*' for MCP tools."
+                },
                 "effect": { "type": "string", "enum": ["allow", "ask", "deny"], "default": "ask" }
               },
               "required": ["action", "resource"]
@@ -1043,6 +1604,14 @@ public static partial class ConfigLoader
                 "tools": { "type": "array", "items": { "type": "string" } }
               }
             },
+            "mcpTimeout": {
+              "type": "object",
+              "properties": {
+                "startup": { "type": "integer", "minimum": 1, "default": 30000, "description": "Connect/startup timeout (ms)" },
+                "catalog": { "type": "integer", "minimum": 1, "description": "Accepted for OpenCode compatibility and ignored" },
+                "execution": { "type": "integer", "minimum": 1, "default": 30000, "description": "Tool call timeout (ms)" }
+              }
+            },
             "mcpServer": {
               "type": "object",
               "properties": {
@@ -1056,9 +1625,17 @@ public static partial class ConfigLoader
                 },
                 "args": { "type": "array", "items": { "type": "string" } },
                 "environment": { "type": "object", "additionalProperties": { "type": "string" } },
+                "cwd": { "type": "string", "description": "Working directory for local stdio servers" },
                 "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-                "enabled": { "type": "boolean" },
-                "timeoutMs": { "type": "integer" }
+                "disabled": { "type": "boolean", "default": false, "description": "OpenCode v2: disabled servers are not loaded" },
+                "timeout": {
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1 },
+                    { "$ref": "#/$defs/mcpTimeout" }
+                  ]
+                },
+                "enabled": { "type": "boolean", "deprecated": true, "description": "Deprecated alias for !disabled (warning)" },
+                "timeoutMs": { "type": "integer", "deprecated": true, "description": "Deprecated alias mapping to timeout.startup and timeout.execution (warning)" }
               }
             },
             "shellObject": {

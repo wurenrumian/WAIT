@@ -21,21 +21,20 @@ public sealed class McpResolveTests
             {
                 Mcp = new McpConfig
                 {
-                    Timeout = 1234,
+                    Timeout = new McpTimeoutConfig { Startup = 1234, Execution = 1234 },
                     Servers = new Dictionary<string, McpServerConfig>
                     {
                         ["shared"] = new()
                         {
                             Type = "local",
                             Command = new List<string> { "cfg-exe", "--flag" },
-                            Enabled = true,
-                            TimeoutMs = 999,
+                            Timeout = new McpTimeoutConfig { Startup = 999, Execution = 999 },
                         },
                         ["disabled-cfg"] = new()
                         {
                             Type = "remote",
                             Url = "http://cfg-disabled/mcp",
-                            Enabled = false,
+                            Disabled = true,
                         },
                         ["cfg-only"] = new()
                         {
@@ -243,8 +242,8 @@ public sealed class McpStdioTests
 
         Assert.True(context.Registry.TryGet("alpha/first", out var first));
         Assert.Equal("First tool", first.Description);
-        Assert.Equal("mcp", first.PermissionAction);
-        Assert.Equal("alpha/first", first.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
+        Assert.Equal("alpha_first", first.PermissionAction);
+        Assert.Equal("*", first.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
         using (var schema = JsonDocument.Parse(first.ParametersJsonSchema))
         {
             Assert.Equal("number", schema.RootElement.GetProperty("properties").GetProperty("a").GetProperty("type").GetString());
@@ -509,5 +508,45 @@ public sealed class McpStdioTests
         Assert.False(workingProcess.Killed);
         await manager.DisposeAsync();
         Assert.True(workingProcess.Killed);
+    }
+
+    [Fact]
+    public async Task Stdio_McpToolPermissionActionSanitizesServerAndToolNames()
+    {
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id,
+                        "{\"tools\":[{\"name\":\"get.issue-v2\",\"description\":\"Issue\"}]}");
+                default:
+                    return null;
+            }
+        });
+
+        var config = new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    ["my-server.v2"] = new()
+                    {
+                        Type = "local",
+                        Command = new List<string> { "fake-mcp" },
+                    },
+                },
+            },
+        };
+
+        await using var context = await StdioTestContext.CreateAsync(script, config);
+        Assert.True(context.Registry.TryGet("my-server.v2/get.issue-v2", out var tool));
+        Assert.Equal("my-server_v2_get_issue-v2", tool.PermissionAction);
+        Assert.Equal("*", tool.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
     }
 }

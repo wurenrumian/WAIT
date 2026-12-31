@@ -9,6 +9,7 @@ using Wait.Cli.Session;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.Builtin;
 using Wait.Cli.Tools.Commands;
+using Wait.Cli.Tools.Mcp;
 using Wait.Cli.Tools.Skills;
 using Wait.Cli.Transport;
 using Wait.Tests.Support;
@@ -56,11 +57,19 @@ public sealed class CodeModeSessionTests
             .Replace("__PERMISSIONS__", permissionsJson, StringComparison.Ordinal)
             .Replace("__CODEMODE__", codeModeJson, StringComparison.Ordinal);
 
-    private sealed class FakeMcpTool : ITool
+    private sealed class FakeMcpTool : IMcpTool
     {
-        public FakeMcpTool(string name) => Name = name;
+        public FakeMcpTool(string name)
+        {
+            Name = name;
+            var slash = name.IndexOf('/');
+            ServerName = slash > 0 ? name[..slash] : name;
+            ToolName = slash > 0 && slash < name.Length - 1 ? name[(slash + 1)..] : string.Empty;
+        }
 
         public string Name { get; }
+        public string ServerName { get; }
+        public string ToolName { get; }
         public int Calls { get; private set; }
         public string? LastArgsJson { get; private set; }
         public bool? LastHadSubToolCaller { get; private set; }
@@ -491,6 +500,7 @@ public sealed class CodeModeSessionTests
         const string askPermissions = """
             [
               { "action": "read", "resource": "**", "effect": "allow" },
+              { "action": "execute", "resource": "*", "effect": "ask" },
               { "action": "mcp", "resource": "**", "effect": "ask" }
             ]
             """;
@@ -522,7 +532,7 @@ public sealed class CodeModeSessionTests
         var fake = new FakeMcpTool("fake-server/echo");
         const string allowOuterDenySub = """
             [
-              { "action": "mcp", "resource": "code_execute", "effect": "allow" },
+              { "action": "execute", "resource": "*", "effect": "allow" },
               { "action": "mcp", "resource": "**", "effect": "deny" }
             ]
             """;

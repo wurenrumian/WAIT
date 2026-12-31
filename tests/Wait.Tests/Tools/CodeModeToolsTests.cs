@@ -3,13 +3,14 @@ using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.CodeMode;
+using Wait.Cli.Tools.Mcp;
 using Xunit;
 
 namespace Wait.Tests.Tools;
 
 public sealed class CodeModeToolsTests
 {
-    private sealed class FakeMcpTool : ITool
+    private sealed class FakeMcpTool : IMcpTool
     {
         private readonly Func<JsonElement, ToolResult> _execute;
 
@@ -20,19 +21,24 @@ public sealed class CodeModeToolsTests
             Func<JsonElement, ToolResult>? execute = null)
         {
             Name = name;
+            var slash = name.IndexOf('/');
+            ServerName = slash > 0 ? name[..slash] : name;
+            ToolName = slash > 0 && slash < name.Length - 1 ? name[(slash + 1)..] : string.Empty;
             Description = description;
             ParametersJsonSchema = schema;
             _execute = execute ?? (_ => new ToolResult($"tool:{name}"));
         }
 
         public string Name { get; }
+        public string ServerName { get; }
+        public string ToolName { get; }
         public string Description { get; }
         public string ParametersJsonSchema { get; }
-        public string PermissionAction => "mcp";
+        public string PermissionAction => $"{ServerName}_{ToolName}";
         public int Calls { get; private set; }
         public JsonElement? LastArgs { get; private set; }
 
-        public string PermissionResource(JsonElement arguments, string cwd) => Name;
+        public string PermissionResource(JsonElement arguments, string cwd) => "*";
 
         public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
         {
@@ -499,8 +505,8 @@ public sealed class CodeModeToolsTests
         using var doc = JsonDocument.Parse("{}");
 
         Assert.Equal("code_execute", tool.Name);
-        Assert.Equal("mcp", tool.PermissionAction);
-        Assert.Equal("code_execute", tool.PermissionResource(doc.RootElement, Path.GetTempPath()));
+        Assert.Equal("execute", tool.PermissionAction);
+        Assert.Equal("*", tool.PermissionResource(doc.RootElement, Path.GetTempPath()));
         Assert.Contains("mcp.<server>.<tool>", tool.Description);
         Assert.Contains("synchronous", tool.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("\"code\"", tool.ParametersJsonSchema);
