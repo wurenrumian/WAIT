@@ -119,22 +119,31 @@ public sealed partial class PermissionEngine
         action ??= string.Empty;
         resource ??= string.Empty;
 
-        // Built-in sandbox exemption for current session's overflow logs.
-        if (action.Equals("read", StringComparison.OrdinalIgnoreCase) &&
-            resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
+        // Virtual URI validation applies to every action; malformed URIs are rejected
+        // outright so traversal cannot slip through non-read actions.
+        if (resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
-            return TryParseSafeLocalLog(resource, out _)
-                ? PermissionEffect.Allow
-                : PermissionEffect.Deny;
-        }
+            if (!TryParseSafeLocalLog(resource, out _))
+            {
+                return PermissionEffect.Deny;
+            }
 
-        // skill:// resource reads are resolved from discovered skills only.
-        if (action.Equals("read", StringComparison.OrdinalIgnoreCase) &&
-            resource.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
+            if (action.Equals("read", StringComparison.OrdinalIgnoreCase))
+            {
+                return PermissionEffect.Allow;
+            }
+        }
+        else if (resource.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
         {
-            return TryParseSafeSkillUri(resource, out _)
-                ? PermissionEffect.Allow
-                : PermissionEffect.Deny;
+            if (!TryParseSafeSkillUri(resource, out _))
+            {
+                return PermissionEffect.Deny;
+            }
+
+            if (action.Equals("read", StringComparison.OrdinalIgnoreCase))
+            {
+                return PermissionEffect.Allow;
+            }
         }
 
         var normalizedAction = NormalizeSlashes(action);
@@ -145,7 +154,7 @@ public sealed partial class PermissionEngine
         for (var i = _rules.Length - 1; i >= 0; i--)
         {
             var rule = _rules[i];
-            if (!ActionMatches(rule.Action, normalizedAction, ignoreCase))
+            if (!ActionMatches(rule.Action, normalizedAction))
             {
                 continue;
             }
@@ -198,15 +207,26 @@ public sealed partial class PermissionEngine
             return PermissionEffect.Ask;
         }
 
-        if (path.StartsWith("local://", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
+        if (path.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
-            return PermissionEffect.Allow;
+            return TryParseSafeLocalLog(path, out _) ? PermissionEffect.Allow : PermissionEffect.Deny;
+        }
+
+        if (path.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
+        {
+            return TryParseSafeSkillUri(path, out _) ? PermissionEffect.Allow : PermissionEffect.Deny;
         }
 
         var ignoreCase = OperatingSystem.IsWindows();
         var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var fullPath = ResolveFullPath(path, cwd);
+        if (fullPath is null)
+        {
+            // Fail closed when the path cannot be resolved.
+            return PermissionEffect.Deny;
+        }
+
+        fullPath = ResolveLinks(fullPath);
         if (IsInside(fullPath, cwd, comparison) ||
             (!string.IsNullOrWhiteSpace(worktreeRoot) && IsInside(fullPath, worktreeRoot, comparison)))
         {
@@ -303,9 +323,9 @@ public sealed partial class PermissionEngine
         return normalized;
     }
 
-    private static bool ActionMatches(string ruleAction, string action, bool ignoreCase)
+    private static bool ActionMatches(string ruleAction, string action)
     {
-        return WildcardMatch(NormalizeSlashes(ruleAction), NormalizeSlashes(action), ignoreCase);
+        return WildcardMatch(NormalizeSlashes(ruleAction), NormalizeSlashes(action), ignoreCase: true);
     }
 
     private static bool ResourceMatches(string action, string pattern, string resource, bool ignoreCase)
@@ -329,8 +349,20 @@ public sealed partial class PermissionEngine
 
     private static bool IsHomeExpandableAction(string action)
     {
-        return IsAction(action, "read") || IsAction(action, "edit") || IsAction(action, "external_directory");
+        // Any rule action pattern that can match a path-bearing action (including "*", glob, grep,
+        // or wildcard variants) must expand ~ / $HOME, otherwise deny rules silently stop matching.
+        foreach (var target in PathActions)
+        {
+            if (WildcardMatch(NormalizeSlashes(action), target, ignoreCase: true))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
+
+    private static readonly string[] PathActions = ["read", "edit", "external_directory", "glob", "grep"];
 
     private static bool IsAction(string left, string right)
     {
@@ -352,7 +384,7 @@ public sealed partial class PermissionEngine
         return ignoreCase && char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
     }
 
-    private static string ResolveFullPath(string path, string? baseDirectory)
+    private static string? ResolveFullPath(string path, string? baseDirectory)
     {
         try
         {
@@ -370,7 +402,53 @@ public sealed partial class PermissionEngine
         }
         catch
         {
-            return path;
+            return null;
+        }
+    }
+
+    private static string ResolveLinks(string fullPath)
+    {
+        try
+        {
+            var current = fullPath;
+            var suffix = new Stack<string>();
+            while (!string.IsNullOrEmpty(current) && !File.Exists(current) && !Directory.Exists(current))
+            {
+                var parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || parent == current)
+                {
+                    break;
+                }
+
+                var name = Path.GetFileName(current);
+                if (!string.IsNullOrEmpty(name))
+                {
+                    suffix.Push(name);
+                }
+
+                current = parent;
+            }
+
+            if (!string.IsNullOrEmpty(current) && (File.Exists(current) || Directory.Exists(current)))
+            {
+                var target = File.ResolveLinkTarget(current, returnFinalTarget: true);
+                if (target is not null)
+                {
+                    current = target.FullName;
+                }
+            }
+
+            while (suffix.Count > 0)
+            {
+                current = Path.Combine(current, suffix.Pop());
+            }
+
+            var resolved = Path.GetFullPath(current);
+            return resolved;
+        }
+        catch
+        {
+            return fullPath;
         }
     }
 
@@ -382,11 +460,17 @@ public sealed partial class PermissionEngine
         }
 
         var resolvedRoot = ResolveFullPath(root!, null);
+        if (resolvedRoot is null)
+        {
+            return false;
+        }
+
         var normalizedPath = NormalizeSlashes(fullPath).TrimEnd('/');
         var normalizedRoot = NormalizeSlashes(resolvedRoot).TrimEnd('/');
         if (normalizedRoot.Length == 0)
         {
-            return false;
+            // Unix root "/": every absolute path is inside it.
+            return normalizedPath.StartsWith('/');
         }
 
         if (normalizedPath.Equals(normalizedRoot, comparison))
@@ -407,107 +491,122 @@ public sealed partial class PermissionEngine
         bool ignoreCase = false,
         bool singleStarCrossesSlash = false)
     {
-        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return MatchCore(pattern.AsSpan(), text.AsSpan(), comparison, singleStarCrossesSlash);
-    }
+        pattern ??= string.Empty;
+        text ??= string.Empty;
 
-    private static bool MatchCore(
-        ReadOnlySpan<char> pattern,
-        ReadOnlySpan<char> text,
-        StringComparison cmp,
-        bool singleStarCrossesSlash)
-    {
-        var pi = 0;
-        var ti = 0;
-
-        while (pi < pattern.Length)
+        var m = pattern.Length;
+        var n = text.Length;
+        if (m == 0)
         {
-            if (pattern[pi] == '*')
-            {
-                var isDoubleStar = pi + 1 < pattern.Length && pattern[pi + 1] == '*';
-                if (isDoubleStar)
-                {
-                    pi += 2;
-                    if (pi < pattern.Length && pattern[pi] == '/')
-                    {
-                        // Match zero or more directory segments (so **/foo matches foo and a/b/foo).
-                        if (MatchCore(pattern[(pi + 1)..], text, cmp, singleStarCrossesSlash))
-                        {
-                            return true;
-                        }
-
-                        pi++;
-                        for (var k = ti; k <= text.Length; k++)
-                        {
-                            if ((k == ti || text[k - 1] == '/') && MatchCore(pattern[pi..], text[k..], cmp, singleStarCrossesSlash))
-                            {
-                                return true;
-                            }
-                        }
-
-                        return false;
-                    }
-
-                    if (pi == pattern.Length)
-                    {
-                        return true;
-                    }
-
-                    for (var k = ti; k <= text.Length; k++)
-                    {
-                        if (MatchCore(pattern[pi..], text[k..], cmp, singleStarCrossesSlash))
-                        {
-                            return true;
-                        }
-                    }
-
-                    return false;
-                }
-
-                pi++;
-                for (var k = ti; k <= text.Length; k++)
-                {
-                    if (!singleStarCrossesSlash && k > ti && text[k - 1] == '/')
-                    {
-                        break;
-                    }
-
-                    if (MatchCore(pattern[pi..], text[k..], cmp, singleStarCrossesSlash))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-
-            if (ti >= text.Length)
-            {
-                return false;
-            }
-
-            if (pattern[pi] == '?')
-            {
-                if (!singleStarCrossesSlash && text[ti] == '/')
-                {
-                    return false;
-                }
-
-                pi++;
-                ti++;
-                continue;
-            }
-
-            if (!pattern.Slice(pi, 1).Equals(text.Slice(ti, 1), cmp))
-            {
-                return false;
-            }
-
-            pi++;
-            ti++;
+            return n == 0;
         }
 
-        return ti == text.Length;
+        // Iterative DP over pattern rows keeps pathological patterns (*a*a*a*...b, **/**/**)
+        // linear in O(m*n) time with no recursion/backtracking blow-up.
+        // Only rows pi+1..pi+3 are ever referenced, so 4 rolling rows suffice.
+        var rows = new bool[4][];
+        for (var i = 0; i < 4; i++)
+        {
+            rows[i] = new bool[n + 1];
+        }
+
+        bool[] Row(int index) => rows[index & 3];
+
+        // Base row: empty pattern matches only empty text.
+        var baseRow = Row(m);
+        Array.Clear(baseRow);
+        baseRow[n] = true;
+
+        for (var pi = m - 1; pi >= 0; pi--)
+        {
+            var row = Row(pi);
+            Array.Clear(row);
+            var p = pattern[pi];
+
+            if (p == '*')
+            {
+                if (pi + 1 < m && pattern[pi + 1] == '*')
+                {
+                    var dpi = pi + 2;
+                    if (dpi < m && pattern[dpi] == '/')
+                    {
+                        // "**/": zero segments (skip "**/") or match after any '/' boundary.
+                        var after = Row(dpi + 1);
+                        var anyAfterSlash = false;
+                        for (var ti = n; ti >= 0; ti--)
+                        {
+                            if (ti < n && text[ti] == '/' && after[ti + 1])
+                            {
+                                anyAfterSlash = true;
+                            }
+
+                            row[ti] = after[ti] || anyAfterSlash;
+                        }
+                    }
+                    else if (dpi >= m)
+                    {
+                        // Trailing "**" matches everything including empty.
+                        for (var ti = 0; ti <= n; ti++)
+                        {
+                            row[ti] = true;
+                        }
+                    }
+                    else
+                    {
+                        var next = Row(dpi);
+                        row[n] = next[n];
+                        for (var ti = n - 1; ti >= 0; ti--)
+                        {
+                            row[ti] = next[ti] || row[ti + 1];
+                        }
+                    }
+                }
+                else
+                {
+                    var next = Row(pi + 1);
+                    if (singleStarCrossesSlash)
+                    {
+                        row[n] = next[n];
+                        for (var ti = n - 1; ti >= 0; ti--)
+                        {
+                            row[ti] = next[ti] || row[ti + 1];
+                        }
+                    }
+                    else
+                    {
+                        row[n] = next[n];
+                        for (var ti = n - 1; ti >= 0; ti--)
+                        {
+                            row[ti] = next[ti] || (text[ti] != '/' && row[ti + 1]);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var next = Row(pi + 1);
+                if (p == '?')
+                {
+                    for (var ti = 0; ti < n; ti++)
+                    {
+                        row[ti] = next[ti + 1] && (singleStarCrossesSlash || text[ti] != '/');
+                    }
+
+                    row[n] = false;
+                }
+                else
+                {
+                    for (var ti = 0; ti < n; ti++)
+                    {
+                        row[ti] = next[ti + 1] && CharsEqual(p, text[ti], ignoreCase);
+                    }
+
+                    row[n] = false;
+                }
+            }
+        }
+
+        return Row(0)[0];
     }
 
     [GeneratedRegex(@"^local://(\d+)\.log$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

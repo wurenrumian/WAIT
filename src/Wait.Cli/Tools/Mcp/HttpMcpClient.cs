@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -14,6 +15,8 @@ namespace Wait.Cli.Tools.Mcp;
 public sealed class HttpMcpClient : IMcpTransport
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private const int MaxResponseBytes = 16 * 1024 * 1024;
+    private const int MaxErrorSnippetBytes = 4096;
 
     private readonly string _url;
     private readonly IReadOnlyDictionary<string, string> _headers;
@@ -55,7 +58,7 @@ public sealed class HttpMcpClient : IMcpTransport
             return await ReadSseResponseAsync(response, id, ct).ConfigureAwait(false);
         }
 
-        var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var text = await ReadBodyCappedAsync(response.Content, MaxResponseBytes, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(text))
         {
             throw new McpTransportException($"MCP HTTP response for '{method}' had an empty body.");
@@ -86,7 +89,7 @@ public sealed class HttpMcpClient : IMcpTransport
         // Notifications commonly return 202 Accepted with an empty body.
         try
         {
-            await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            await ReadBodyCappedAsync(response.Content, MaxResponseBytes, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -183,6 +186,12 @@ public sealed class HttpMcpClient : IMcpTransport
             Volatile.Write(ref _sessionId, sessionId);
         }
 
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Session expired on the server: clear the cached session id.
+            Volatile.Write(ref _sessionId, null);
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             var status = (int)response.StatusCode;
@@ -190,7 +199,7 @@ public sealed class HttpMcpClient : IMcpTransport
             string snippet = string.Empty;
             try
             {
-                var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var text = await ReadBodyCappedAsync(response.Content, MaxErrorSnippetBytes, ct).ConfigureAwait(false);
                 if (text.Length > 0)
                 {
                     snippet = text.Length > 300 ? text[..300] : text;
@@ -230,12 +239,83 @@ public sealed class HttpMcpClient : IMcpTransport
         return null;
     }
 
+    private static async Task<string> ReadBodyCappedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var raw = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var capped = new CappedReadStream(raw, maxBytes);
+        using var reader = new StreamReader(capped, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+        return await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+    }
+
+    private sealed class CappedReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _maxBytes;
+        private long _total;
+
+        public CappedReadStream(Stream inner, long maxBytes)
+        {
+            _inner = inner;
+            _maxBytes = maxBytes;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Account(read);
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = _inner.Read(buffer, offset, count);
+            Account(read);
+            return read;
+        }
+
+        private void Account(int read)
+        {
+            _total += read;
+            if (_total > _maxBytes)
+            {
+                throw new McpTransportException($"MCP HTTP response exceeded the {_maxBytes} byte limit.");
+            }
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            // Underlying stream is owned by the HttpResponseMessage content.
+            base.Dispose(disposing);
+        }
+    }
+
     private static async Task<JsonElement> ReadSseResponseAsync(
         HttpResponseMessage response,
         long expectedId,
         CancellationToken ct)
     {
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var raw = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var stream = new CappedReadStream(raw, MaxResponseBytes);
         using var reader = new StreamReader(
             stream,
             Utf8NoBom,
@@ -362,9 +442,37 @@ public sealed class HttpMcpClient : IMcpTransport
         throw new McpTransportException("MCP HTTP response contained neither result nor error.");
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        Interlocked.Exchange(ref _disposed, 1);
-        return ValueTask.CompletedTask;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        var sessionId = Volatile.Read(ref _sessionId);
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var request = new HttpRequestMessage(HttpMethod.Delete, _url);
+            foreach (var (name, value) in _headers)
+            {
+                if (!string.IsNullOrEmpty(name))
+                {
+                    request.Headers.TryAddWithoutValidation(name, value);
+                }
+            }
+
+            request.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId);
+            using var response = await _httpClient.SendAsync(request, cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort session termination.
+        }
     }
 }

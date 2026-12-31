@@ -86,6 +86,14 @@ public sealed class StdioMcpClient : IMcpTransport
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
 
+        // Re-check after publishing the pending entry: the read loop may have hit EOF and
+        // failed all pending requests just before this entry was added.
+        if (_closed)
+        {
+            _pending.TryRemove(id, out _);
+            throw new McpTransportException("MCP stdio server is not running.");
+        }
+
         try
         {
             await SendMessageAsync(id, method, parameters, ct).ConfigureAwait(false);
@@ -286,7 +294,7 @@ public sealed class StdioMcpClient : IMcpTransport
                 {
                     // Server-initiated request (roots/list, sampling, ...): answer with an error
                     // so the server does not block waiting on us.
-                    _ = RespondMethodNotFoundAsync(idElement.Clone());
+                    _ = RespondMethodNotFoundAsync(idElement.Clone(), _readCts.Token);
                 }
 
                 return;
@@ -329,10 +337,11 @@ public sealed class StdioMcpClient : IMcpTransport
         }
     }
 
-    private async Task RespondMethodNotFoundAsync(JsonElement id)
+    private async Task RespondMethodNotFoundAsync(JsonElement id, CancellationToken ct)
     {
         try
         {
+            ct.ThrowIfCancellationRequested();
             var buffer = new ArrayBufferWriter<byte>(128);
             using (var writer = new Utf8JsonWriter(buffer))
             {
@@ -348,7 +357,7 @@ public sealed class StdioMcpClient : IMcpTransport
                 writer.WriteEndObject();
             }
 
-            await _writeLock.WaitAsync().ConfigureAwait(false);
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 if (_closed)
@@ -357,9 +366,9 @@ public sealed class StdioMcpClient : IMcpTransport
                 }
 
                 var stdin = _process.StandardInput;
-                await stdin.WriteAsync(buffer.WrittenMemory).ConfigureAwait(false);
-                await stdin.WriteAsync(Newline).ConfigureAwait(false);
-                await stdin.FlushAsync().ConfigureAwait(false);
+                await stdin.WriteAsync(buffer.WrittenMemory, ct).ConfigureAwait(false);
+                await stdin.WriteAsync(Newline, ct).ConfigureAwait(false);
+                await stdin.FlushAsync(ct).ConfigureAwait(false);
             }
             finally
             {
@@ -419,7 +428,27 @@ public sealed class StdioMcpClient : IMcpTransport
             // Best effort cleanup.
         }
 
-        _ = _readTask;
-        _ = _stderrTask;
+        try
+        {
+            await _readTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Read loop did not converge in time; disposal proceeds.
+        }
+
+        if (_stderrTask is not null)
+        {
+            try
+            {
+                await _stderrTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        _writeLock.Dispose();
+        _readCts.Dispose();
     }
 }

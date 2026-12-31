@@ -198,11 +198,29 @@ internal static class ToolArguments
     {
         fullPath = string.Empty;
         error = string.Empty;
+        if (string.IsNullOrEmpty(path))
+        {
+            error = "Path must not be empty.";
+            return false;
+        }
+
+        if (path.Contains('\0'))
+        {
+            error = "Invalid path: contains a NUL character.";
+            return false;
+        }
+
+        if (ContainsReservedDeviceName(path))
+        {
+            error = $"Invalid path '{path}': reserved device name.";
+            return false;
+        }
+
         try
         {
-            fullPath = Path.IsPathRooted(path)
-                ? Path.GetFullPath(path)
-                : Path.GetFullPath(Path.Combine(cwd, path));
+            // Path.GetFullPath(path, basePath) correctly resolves drive-relative paths
+            // (e.g. "\foo" on Windows) against the provided cwd drive instead of the process drive.
+            fullPath = Path.GetFullPath(path, cwd);
             return true;
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
@@ -210,6 +228,40 @@ internal static class ToolArguments
             error = $"Invalid path '{path}': {ex.Message}";
             return false;
         }
+    }
+
+    private static bool ContainsReservedDeviceName(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        var segments = path.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var segment in segments)
+        {
+            var trimmed = segment.TrimEnd(' ', '.');
+            var dot = trimmed.IndexOf('.');
+            var stem = (dot >= 0 ? trimmed[..dot] : trimmed).Trim();
+            if (stem.Length == 0)
+            {
+                continue;
+            }
+
+            if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+                stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+                stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+                stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+                (stem.Length == 4 &&
+                 (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                  stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+                 stem[3] >= '1' && stem[3] <= '9'))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static string TryReadString(JsonElement args, string name)

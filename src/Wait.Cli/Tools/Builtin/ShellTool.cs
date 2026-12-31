@@ -4,6 +4,7 @@ using Wait.Cli.Config;
 using Wait.Cli.Platform;
 using Wait.Cli.Platform.Windows;
 using Wait.Cli.Protocol;
+using ProcessRunResult = Wait.Cli.Platform.ProcessRunResult;
 
 namespace Wait.Cli.Tools.Builtin;
 
@@ -75,14 +76,35 @@ public sealed class ShellTool : ITool
             }
         }
 
-        var shell = BuiltinTools.ResolveShell(_config);
+        ShellPlan shell;
+        try
+        {
+            shell = BuiltinTools.ResolveShell(_config);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return ToolArguments.Error($"Failed to resolve shell: {ex.Message}");
+        }
+
         var timeoutMs = timeoutOpt ?? (shell.TimeoutMs > 0 ? shell.TimeoutMs : 120000);
-        var result = await _processRunner.RunShellAsync(
-            shell,
-            command,
-            workingDirectory,
-            ct,
-            timeoutMs).ConfigureAwait(false);
+        ProcessRunResult result;
+        try
+        {
+            result = await _processRunner.RunShellAsync(
+                shell,
+                command,
+                workingDirectory,
+                ct,
+                timeoutMs).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return ToolArguments.Error($"Shell execution failed: {ex.Message}");
+        }
 
         var builder = new StringBuilder();
         builder.Append(result.Stdout);

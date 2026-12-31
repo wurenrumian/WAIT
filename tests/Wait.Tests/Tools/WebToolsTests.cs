@@ -262,6 +262,150 @@ public sealed class WebToolsTests
     }
 
     [Fact]
+    public async Task WebFetch_BlocksLoopbackAndMetadataIps_AndRedirectToLoopback()
+    {
+        var handler = new StubHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri == "https://example.com/redirect")
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("http://127.0.0.1/secret");
+                return redirect;
+            }
+
+            if (req.RequestUri.AbsoluteUri == "https://example.com/downgrade")
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("http://example.com/plain");
+                return redirect;
+            }
+
+            return Response(HttpStatusCode.OK, "should not be reached");
+        });
+        using var harness = new ToolHarness();
+        var tool = FetchTool(handler);
+
+        foreach (var url in new[] { "http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data/", "http://[::1]/x", "http://10.0.0.5/" })
+        {
+            var blocked = await tool.ExecuteAsync(
+                new ToolInvocation { CallId = "c", Arguments = JsonSerializer.SerializeToElement(new { url }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+                CancellationToken.None);
+            Assert.True(blocked.IsError, url);
+        }
+
+        Assert.Empty(handler.Requests);
+
+        var redirected = await tool.ExecuteAsync(
+            new ToolInvocation { CallId = "c2", Arguments = JsonSerializer.SerializeToElement(new { url = "https://example.com/redirect" }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+            CancellationToken.None);
+        Assert.True(redirected.IsError);
+        Assert.Contains("Blocked", redirected.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(handler.Requests);
+
+        var downgraded = await tool.ExecuteAsync(
+            new ToolInvocation { CallId = "c3", Arguments = JsonSerializer.SerializeToElement(new { url = "https://example.com/downgrade" }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+            CancellationToken.None);
+        Assert.True(downgraded.IsError);
+        Assert.Contains("downgrade", downgraded.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task WebFetch_HeadingsH1ThroughH6_PreserveLevels()
+    {
+        const string html = "<h1>One</h1><h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6>";
+        var handler = new StubHandler(_ => Response(HttpStatusCode.OK, html));
+        using var harness = new ToolHarness();
+        var result = await FetchTool(handler).ExecuteAsync(
+            new ToolInvocation { CallId = "c1", Arguments = JsonSerializer.SerializeToElement(new { url = "https://example.com/h" }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+            CancellationToken.None);
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("# One", result.Output);
+        Assert.Contains("## Two", result.Output);
+        Assert.Contains("### Three", result.Output);
+        Assert.Contains("#### Four", result.Output);
+        Assert.Contains("##### Five", result.Output);
+        Assert.Contains("###### Six", result.Output);
+        Assert.DoesNotContain("## One", result.Output);
+    }
+
+    [Fact]
+    public async Task WebSearch_Exa_DoesNotSendBearerAuthorization()
+    {
+        var handler = new StubHandler(req =>
+        {
+            Assert.True(req.Headers.TryGetValues("x-api-key", out var keys) && keys.First() == "exa-key");
+            Assert.False(req.Headers.Contains("Authorization"));
+            return Response(HttpStatusCode.OK, """{"results":[{"title":"T","url":"https://e/1","text":"S"}]}""", "application/json");
+        });
+        using var harness = new ToolHarness();
+        var tool = new WebSearchTool(
+            new WaitConfig { Websearch = new WebSearchConfig { Provider = "exa", ApiKey = "exa-key", Endpoint = "https://api.test/exa" } },
+            CreateClient(handler));
+
+        var result = await tool.ExecuteAsync(
+            new ToolInvocation { CallId = "c1", Arguments = JsonSerializer.SerializeToElement(new { query = "q" }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+            CancellationToken.None);
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("T", result.Output);
+    }
+
+    [Fact]
+    public void WebFetch_AdversarialHtml_NoReDoS()
+    {
+        var html = "<pre>" + string.Concat(Enumerable.Repeat("<a href=\"x\"", 4000)) + string.Concat(Enumerable.Repeat("<!--", 2000));
+        var webToolsType = typeof(WebFetchTool).Assembly.GetType("Wait.Cli.Tools.Builtin.WebTools", throwOnError: true)!;
+        var htmlToText = webToolsType.GetMethod("HtmlToText")!;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var output = (string)htmlToText.Invoke(null, new object[] { html, true })!;
+        sw.Stop();
+        Assert.NotNull(output);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"HtmlToText took {sw.Elapsed.TotalSeconds:F2}s");
+    }
+
+    [Fact]
+    public async Task WebSearch_DdgMissingSnippet_DoesNotMisalignUrls()
+    {
+        const string html = """
+            <div class="result"><a class="result__a" href="https://a.example/1">Alpha</a></div>
+            <div class="result"><a class="result__a" href="https://b.example/2">Bravo</a>
+            <a class="result__snippet" href="x">Bravo snippet</a></div>
+            """;
+        var handler = new StubHandler(_ => Response(HttpStatusCode.OK, html));
+        using var harness = new ToolHarness();
+        var tool = new WebSearchTool(new WaitConfig { Websearch = new WebSearchConfig() }, CreateClient(handler));
+
+        var result = await tool.ExecuteAsync(
+            new ToolInvocation { CallId = "c1", Arguments = JsonSerializer.SerializeToElement(new { query = "q" }), SessionId = "s", Cwd = harness.Cwd, LogsDirectory = harness.LogsDirectory },
+            CancellationToken.None);
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("1. Alpha", result.Output);
+        Assert.Contains("https://a.example/1", result.Output);
+        Assert.Contains("2. Bravo", result.Output);
+        Assert.Contains("https://b.example/2", result.Output);
+        Assert.Contains("Bravo snippet", result.Output);
+        // The snippet belongs to Bravo, so it must appear after Bravo's URL line.
+        var bravoIndex = result.Output.IndexOf("https://b.example/2", StringComparison.Ordinal);
+        var snippetIndex = result.Output.IndexOf("Bravo snippet", StringComparison.Ordinal);
+        Assert.True(snippetIndex > bravoIndex);
+    }
+
+    [Fact]
+    public void Decode_StripsUtf8BomAndHandlesTruncatedTail()
+    {
+        var webToolsType = typeof(WebFetchTool).Assembly.GetType("Wait.Cli.Tools.Builtin.WebTools", throwOnError: true)!;
+        var decode = webToolsType.GetMethod("Decode")!;
+        var bytes = new byte[] { 0xEF, 0xBB, 0xBF, (byte)'h', (byte)'i' };
+        Assert.Equal("hi", (string)decode.Invoke(null, new object[] { bytes, "utf-8" })!);
+
+        // Truncated multi-byte UTF-8 sequence at the end is dropped, not mangled.
+        var truncated = Encoding.UTF8.GetBytes("abc中").AsSpan(0, 4).ToArray();
+        Assert.Equal("abc", (string)decode.Invoke(null, new object[] { truncated, "utf-8" })!);
+    }
+
+    [Fact]
     public void WebSearchConfig_LoadsFieldsAndSchema()
     {
         using var temp = new TempDirectory("w8-webcfg-");

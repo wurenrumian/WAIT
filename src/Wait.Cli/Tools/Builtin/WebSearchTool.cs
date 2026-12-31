@@ -97,6 +97,14 @@ public sealed partial class WebSearchTool : ITool
         {
             return ToolArguments.Error($"Web search failed: {ex.Message}");
         }
+        catch (UriFormatException ex)
+        {
+            return ToolArguments.Error($"Web search failed: invalid endpoint URL ({ex.Message}).");
+        }
+        catch (JsonException ex)
+        {
+            return ToolArguments.Error($"Web search failed: invalid JSON response ({ex.Message}).");
+        }
         catch (InvalidOperationException ex)
         {
             return ToolArguments.Error(ex.Message);
@@ -145,15 +153,26 @@ public sealed partial class WebSearchTool : ITool
         }
 
         var hits = new List<SearchHit>();
-        var links = DdgLinkRegex().Matches(response.Body);
-        var snippets = DdgSnippetRegex().Matches(response.Body);
-        for (var i = 0; i < links.Count && hits.Count < numResults; i++)
+        foreach (Match block in DdgResultBlockRegex().Matches(response.Body))
         {
-            var href = WebTools.ParseHtmlEntities(links[i].Groups[1].Value);
-            var title = WebTools.HtmlToText(links[i].Groups[2].Value, markdown: false).Trim();
+            if (hits.Count >= numResults)
+            {
+                break;
+            }
+
+            var body = block.Groups[1].Value;
+            var link = DdgLinkRegex().Match(body);
+            if (!link.Success)
+            {
+                continue;
+            }
+
+            var href = WebTools.ParseHtmlEntities(link.Groups[1].Value);
+            var title = WebTools.HtmlToText(link.Groups[2].Value, markdown: false).Trim();
             var url = DecodeDuckDuckGoUrl(href);
-            var snippet = i < snippets.Count
-                ? WebTools.HtmlToText(snippets[i].Groups[1].Value, markdown: false).Trim()
+            var snippetMatch = DdgSnippetRegex().Match(body);
+            var snippet = snippetMatch.Success
+                ? WebTools.HtmlToText(snippetMatch.Groups[1].Value, markdown: false).Trim()
                 : string.Empty;
             if (url.Length == 0 && title.Length == 0)
             {
@@ -304,9 +323,14 @@ public sealed partial class WebSearchTool : ITool
         return href;
     }
 
-    [GeneratedRegex("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private const int RegexTimeoutMs = 1000;
+
+    [GeneratedRegex("<div[^>]*class=\"[^\"]*\\bresult\\b[^\"]*\"[^>]*>(.*?)</div>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
+    private static partial Regex DdgResultBlockRegex();
+
+    [GeneratedRegex("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
     private static partial Regex DdgLinkRegex();
 
-    [GeneratedRegex("class=\"result__snippet\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    [GeneratedRegex("class=\"result__snippet\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeoutMs)]
     private static partial Regex DdgSnippetRegex();
 }

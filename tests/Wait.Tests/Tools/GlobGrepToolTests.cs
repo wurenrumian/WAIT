@@ -275,6 +275,38 @@ public sealed class GlobGrepToolTests
     }
 
     [Fact]
+    public async Task Grep_SingleFilePath_IsSupported()
+    {
+        using var h = new ToolHarness();
+        WriteFile(h.Cwd, "src/one.cs", "alpha\nbeta\n");
+
+        var result = await h.RunAsync("grep", h.Args(("pattern", "beta"), ("path", "src/one.cs")));
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("src/one.cs:2: beta", result.Output);
+    }
+
+    [Fact]
+    public void GlobGrep_ExternalPath_RequiresExternalDirectoryCheck()
+    {
+        using var h = new ToolHarness();
+        var outside = Path.Combine(Path.GetDirectoryName(h.Cwd)!, "outside");
+        Directory.CreateDirectory(outside);
+        var engine = new Wait.Cli.Config.PermissionEngine(
+        [
+            new Wait.Cli.Config.PermissionRule("*", "*", Wait.Cli.Config.PermissionEffect.Allow),
+            new Wait.Cli.Config.PermissionRule("external_directory", "*", Wait.Cli.Config.PermissionEffect.Deny),
+        ]);
+
+        Assert.Equal(
+            Wait.Cli.Config.PermissionEffect.Allow,
+            engine.CheckExternalDirectory(Path.Combine(h.Cwd, "src"), h.Cwd));
+        Assert.Equal(
+            Wait.Cli.Config.PermissionEffect.Deny,
+            engine.CheckExternalDirectory(outside, h.Cwd));
+    }
+
+    [Fact]
     public void GlobAndGrep_PermissionResources()
     {
         using var h = new ToolHarness();

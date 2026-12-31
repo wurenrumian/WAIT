@@ -250,7 +250,7 @@ public sealed class CodeExecuteTool : ITool
         }
 
         var maxTokens = _config.MaxOutputTokens > 0 ? _config.MaxOutputTokens : 4000;
-        var maxChars = maxTokens * 4;
+        var maxChars = maxTokens > int.MaxValue / 4 ? int.MaxValue : maxTokens * 4;
         var output = result.Output ?? string.Empty;
         var truncated = output.Length > maxChars;
         if (truncated)

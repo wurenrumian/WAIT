@@ -181,7 +181,8 @@ public sealed class EditTool : ITool, IToolDiffPreview
 
     private static string ReplaceAll(string content, string oldString, string newString, List<int> indices)
     {
-        var builder = new StringBuilder(content.Length + (newString.Length - oldString.Length) * indices.Count);
+        var capacity = (long)content.Length + ((long)newString.Length - oldString.Length) * indices.Count;
+        var builder = new StringBuilder((int)Math.Min(int.MaxValue, Math.Max(0L, capacity)));
         var cursor = 0;
         foreach (var index in indices)
         {
@@ -223,11 +224,20 @@ public sealed class EditTool : ITool, IToolDiffPreview
                 lineStart = index;
             }
 
-            var lastReplaced = Math.Min(content.Length - 1, index + oldString.Length - 1);
-            var lineEnd = content.IndexOf('\n', lastReplaced);
-            if (lineEnd < 0)
+            var endExclusive = Math.Min(content.Length, index + oldString.Length);
+            int lineEnd;
+            if (endExclusive > 0 && content[endExclusive - 1] == '\n')
             {
-                lineEnd = content.Length;
+                // The replacement ends with a newline: do not pull the following line into the hunk.
+                lineEnd = endExclusive - 1;
+            }
+            else
+            {
+                lineEnd = endExclusive >= content.Length ? content.Length : content.IndexOf('\n', endExclusive);
+                if (lineEnd < 0)
+                {
+                    lineEnd = content.Length;
+                }
             }
 
             var oldSegment = content[lineStart..lineEnd];

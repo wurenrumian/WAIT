@@ -166,29 +166,27 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 continue;
             }
 
-            var probeLength = Math.Min(bytes.Length, BinaryProbeBytes);
-            var binary = false;
-            for (var i = 0; i < probeLength; i++)
+            var (encoding, offset, isUnicodeBom) = DetectEncoding(bytes);
+            if (!isUnicodeBom)
             {
-                if (bytes[i] == 0)
+                var probeLength = Math.Min(bytes.Length, BinaryProbeBytes);
+                var binary = false;
+                for (var i = 0; i < probeLength; i++)
                 {
-                    binary = true;
-                    break;
+                    if (bytes[i] == 0)
+                    {
+                        binary = true;
+                        break;
+                    }
+                }
+
+                if (binary)
+                {
+                    continue;
                 }
             }
 
-            if (binary)
-            {
-                continue;
-            }
-
-            var offset = 0;
-            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            {
-                offset = 3;
-            }
-
-            var text = Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
+            var text = encoding.GetString(bytes, offset, bytes.Length - offset);
             var rawLines = text.Split('\n');
             var lineCount = rawLines.Length;
             if (lineCount > 0 && rawLines[^1].Length == 0)
@@ -222,6 +220,36 @@ public sealed class ManagedSearchEngine : ISearchEngine
         }
 
         return results;
+    }
+
+    private static (Encoding Encoding, int Offset, bool IsUnicodeBom) DetectEncoding(byte[] bytes)
+    {
+        if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+        {
+            return (new UTF32Encoding(bigEndian: false, byteOrderMark: false), 4, true);
+        }
+
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+        {
+            return (new UTF32Encoding(bigEndian: true, byteOrderMark: false), 4, true);
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            return (new UnicodeEncoding(bigEndian: false, byteOrderMark: false), 2, true);
+        }
+
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            return (new UnicodeEncoding(bigEndian: true, byteOrderMark: false), 2, true);
+        }
+
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            return (Encoding.UTF8, 3, false);
+        }
+
+        return (Encoding.UTF8, 0, false);
     }
 
     private static string TrimCarriageReturn(string line)
