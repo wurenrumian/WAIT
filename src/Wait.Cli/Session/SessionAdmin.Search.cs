@@ -22,6 +22,13 @@ public static partial class SessionAdmin
         foreach (var file in SessionStore.EnumerateSessionFiles(root))
         {
             var id = Path.GetFileNameWithoutExtension(file);
+            if (normalizedCwd is not null
+                && SessionFileScan.TryReadHeader(file, out var headerCwd)
+                && !PathEquals(headerCwd ?? string.Empty, normalizedCwd))
+            {
+                continue;
+            }
+
             SessionStore store;
             try
             {

@@ -241,180 +241,178 @@ public static partial class SessionAdmin
     private static List<SessionCheckIssue> ValidateSessionFile(string sessionId, string file)
     {
         var issues = new List<SessionCheckIssue>();
-        string[] lines;
-        try
-        {
-            lines = File.ReadAllLines(file, Encoding.UTF8);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            issues.Add(new SessionCheckIssue(sessionId, file, null, $"unreadable session file: {ex.Message}"));
-            return issues;
-        }
-
         var headerSeen = false;
         var entryCount = 0;
         string? lastEntryId = null;
         var nonEmptyLines = 0;
-        for (var index = 0; index < lines.Length; index++)
+        try
         {
-            var line = lines[index];
-            if (line.Length == 0)
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var lineNo = 0;
+            while (reader.ReadLine() is { } line)
             {
-                continue;
-            }
-
-            var lineNo = index + 1;
-            nonEmptyLines++;
-            JsonDocument doc;
-            try
-            {
-                doc = JsonDocument.Parse(line);
-            }
-            catch (JsonException ex)
-            {
-                issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"invalid JSON: {ex.Message}"));
-                continue;
-            }
-
-            using (doc)
-            {
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
+                lineNo++;
+                if (line.Length == 0)
                 {
-                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "line is not a JSON object"));
                     continue;
                 }
 
-                if (!root.TryGetProperty("type", out var typeProp) || typeProp.ValueKind != JsonValueKind.String)
+                nonEmptyLines++;
+                JsonDocument doc;
+                try
                 {
-                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "missing string 'type'"));
+                    doc = JsonDocument.Parse(line);
+                }
+                catch (JsonException ex)
+                {
+                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"invalid JSON: {ex.Message}"));
                     continue;
                 }
 
-                var type = typeProp.GetString() ?? string.Empty;
-                if (!headerSeen)
+                using (doc)
                 {
-                    if (type != SessionEventTypes.Session)
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
                     {
-                        issues.Add(new SessionCheckIssue(
-                            sessionId,
-                            file,
-                            lineNo,
-                            $"missing session header (first line type '{type}')"));
-                        headerSeen = true;
+                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "line is not a JSON object"));
                         continue;
                     }
 
-                    headerSeen = true;
-                    if (!root.TryGetProperty("version", out var versionProp)
-                        || versionProp.ValueKind != JsonValueKind.Number
-                        || !versionProp.TryGetInt32(out var version)
-                        || version != 2)
+                    if (!root.TryGetProperty("type", out var typeProp) || typeProp.ValueKind != JsonValueKind.String)
                     {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header version must be 2"));
+                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "missing string 'type'"));
+                        continue;
                     }
 
-                    if (!root.TryGetProperty("id", out var idProp)
-                        || idProp.ValueKind != JsonValueKind.String
-                        || string.IsNullOrEmpty(idProp.GetString()))
+                    var type = typeProp.GetString() ?? string.Empty;
+                    if (!headerSeen)
                     {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header id is empty"));
+                        if (type != SessionEventTypes.Session)
+                        {
+                            issues.Add(new SessionCheckIssue(
+                                sessionId,
+                                file,
+                                lineNo,
+                                $"missing session header (first line type '{type}')"));
+                            headerSeen = true;
+                            continue;
+                        }
+
+                        headerSeen = true;
+                        if (!root.TryGetProperty("version", out var versionProp)
+                            || versionProp.ValueKind != JsonValueKind.Number
+                            || !versionProp.TryGetInt32(out var version)
+                            || version != 2)
+                        {
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header version must be 2"));
+                        }
+
+                        if (!root.TryGetProperty("id", out var idProp)
+                            || idProp.ValueKind != JsonValueKind.String
+                            || string.IsNullOrEmpty(idProp.GetString()))
+                        {
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header id is empty"));
+                        }
+                        else if (!string.Equals(idProp.GetString(), sessionId, StringComparison.Ordinal))
+                        {
+                            issues.Add(new SessionCheckIssue(
+                                sessionId,
+                                file,
+                                lineNo,
+                                $"header id '{idProp.GetString()}' does not match file name '{sessionId}'"));
+                        }
+
+                        if (!root.TryGetProperty("cwd", out var cwdProp) || cwdProp.ValueKind != JsonValueKind.String)
+                        {
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header cwd is missing"));
+                        }
+
+                        continue;
                     }
-                    else if (!string.Equals(idProp.GetString(), sessionId, StringComparison.Ordinal))
+
+                    if (!ValidV2EntryTypes.Contains(type))
+                    {
+                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"unknown entry type '{type}'"));
+                    }
+
+                    string? entryId = null;
+                    if (!root.TryGetProperty("id", out var entryIdProp)
+                        || entryIdProp.ValueKind != JsonValueKind.String
+                        || string.IsNullOrEmpty(entryIdProp.GetString()))
+                    {
+                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "entry id is missing"));
+                    }
+                    else
+                    {
+                        entryId = entryIdProp.GetString();
+                    }
+
+                    string? parentId = null;
+                    if (root.TryGetProperty("parentId", out var parentProp) && parentProp.ValueKind == JsonValueKind.String)
+                    {
+                        parentId = parentProp.GetString();
+                    }
+
+                    var expectedParent = entryCount == 0 ? null : lastEntryId;
+                    if (!string.Equals(parentId, expectedParent, StringComparison.Ordinal))
                     {
                         issues.Add(new SessionCheckIssue(
                             sessionId,
                             file,
                             lineNo,
-                            $"header id '{idProp.GetString()}' does not match file name '{sessionId}'"));
+                            $"parentId '{parentId ?? "null"}' does not match previous entry '{expectedParent ?? "null"}'"));
                     }
 
-                    if (!root.TryGetProperty("cwd", out var cwdProp) || cwdProp.ValueKind != JsonValueKind.String)
+                    if (type == SessionEventTypes.Message)
                     {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "header cwd is missing"));
-                    }
-
-                    continue;
-                }
-
-                if (!ValidV2EntryTypes.Contains(type))
-                {
-                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"unknown entry type '{type}'"));
-                }
-
-                string? entryId = null;
-                if (!root.TryGetProperty("id", out var entryIdProp)
-                    || entryIdProp.ValueKind != JsonValueKind.String
-                    || string.IsNullOrEmpty(entryIdProp.GetString()))
-                {
-                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "entry id is missing"));
-                }
-                else
-                {
-                    entryId = entryIdProp.GetString();
-                }
-
-                string? parentId = null;
-                if (root.TryGetProperty("parentId", out var parentProp) && parentProp.ValueKind == JsonValueKind.String)
-                {
-                    parentId = parentProp.GetString();
-                }
-
-                var expectedParent = entryCount == 0 ? null : lastEntryId;
-                if (!string.Equals(parentId, expectedParent, StringComparison.Ordinal))
-                {
-                    issues.Add(new SessionCheckIssue(
-                        sessionId,
-                        file,
-                        lineNo,
-                        $"parentId '{parentId ?? "null"}' does not match previous entry '{expectedParent ?? "null"}'"));
-                }
-
-                if (type == SessionEventTypes.Message)
-                {
-                    if (!root.TryGetProperty("role", out var roleProp) || roleProp.ValueKind != JsonValueKind.String)
-                    {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message role is missing"));
-                    }
-                    else
-                    {
-                        var role = roleProp.GetString() ?? string.Empty;
-                        if (!ValidRoles.Contains(role))
+                        if (!root.TryGetProperty("role", out var roleProp) || roleProp.ValueKind != JsonValueKind.String)
                         {
-                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"invalid message role '{role}'"));
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message role is missing"));
                         }
-                    }
-
-                    if (!root.TryGetProperty("content", out var contentProp) || contentProp.ValueKind != JsonValueKind.Array)
-                    {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message content must be an array"));
-                    }
-                    else
-                    {
-                        foreach (var part in contentProp.EnumerateArray())
+                        else
                         {
-                            if (part.ValueKind != JsonValueKind.Object
-                                || !part.TryGetProperty("type", out var partType)
-                                || partType.ValueKind != JsonValueKind.String
-                                || string.IsNullOrEmpty(partType.GetString()))
+                            var role = roleProp.GetString() ?? string.Empty;
+                            if (!ValidRoles.Contains(role))
                             {
-                                issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message part is missing 'type'"));
+                                issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"invalid message role '{role}'"));
+                            }
+                        }
+
+                        if (!root.TryGetProperty("content", out var contentProp) || contentProp.ValueKind != JsonValueKind.Array)
+                        {
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message content must be an array"));
+                        }
+                        else
+                        {
+                            foreach (var part in contentProp.EnumerateArray())
+                            {
+                                if (part.ValueKind != JsonValueKind.Object
+                                    || !part.TryGetProperty("type", out var partType)
+                                    || partType.ValueKind != JsonValueKind.String
+                                    || string.IsNullOrEmpty(partType.GetString()))
+                                {
+                                    issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "message part is missing 'type'"));
+                                }
                             }
                         }
                     }
-                }
-                else if (type == SessionEventTypes.Compaction)
-                {
-                    if (!root.TryGetProperty("summary", out var summaryProp) || summaryProp.ValueKind != JsonValueKind.String)
+                    else if (type == SessionEventTypes.Compaction)
                     {
-                        issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "compaction summary is missing"));
+                        if (!root.TryGetProperty("summary", out var summaryProp) || summaryProp.ValueKind != JsonValueKind.String)
+                        {
+                            issues.Add(new SessionCheckIssue(sessionId, file, lineNo, "compaction summary is missing"));
+                        }
                     }
-                }
 
-                entryCount++;
-                lastEntryId = entryId;
+                    entryCount++;
+                    lastEntryId = entryId;
+                }
             }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return [new SessionCheckIssue(sessionId, file, null, $"unreadable session file: {ex.Message}")];
         }
 
         if (nonEmptyLines == 0)

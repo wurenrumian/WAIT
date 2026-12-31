@@ -307,30 +307,12 @@ public static partial class SessionAdmin
         }
 
         var referencedBlobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var remainingText = new StringBuilder();
+        var referencedLogs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in remainingFiles)
         {
             try
             {
-                using var store = SessionStore.OpenPath(file);
-                foreach (var entry in store.Entries)
-                {
-                    if (entry.Content is null)
-                    {
-                        continue;
-                    }
-
-                    foreach (var part in entry.Content)
-                    {
-                        if (part.Type == "image" && !string.IsNullOrEmpty(part.Blob))
-                        {
-                            referencedBlobs.Add(part.Blob);
-                        }
-                    }
-                }
-
-                remainingText.Append(File.ReadAllText(file, Encoding.UTF8));
-                remainingText.Append('\n');
+                SessionFileScan.ScanReferences(file, referencedBlobs, referencedLogs);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -378,13 +360,12 @@ public static partial class SessionAdmin
         var logsDir = Path.Combine(sessionDirectory, "logs");
         if (Directory.Exists(logsDir))
         {
-            var text = remainingText.ToString();
             try
             {
                 foreach (var log in Directory.EnumerateFiles(logsDir, "*.log", SearchOption.TopDirectoryOnly))
                 {
                     var name = Path.GetFileName(log);
-                    if (text.Contains("local://" + name, StringComparison.OrdinalIgnoreCase))
+                    if (referencedLogs.Contains(name))
                     {
                         continue;
                     }

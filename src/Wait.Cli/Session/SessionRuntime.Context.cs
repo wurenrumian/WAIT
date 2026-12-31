@@ -266,9 +266,10 @@ public sealed partial class SessionRuntime
         return view;
     }
 
-    private List<ChatMessage> BuildViewMessagesWithImages()
+    private List<ChatMessage> BuildViewMessagesWithImages(out bool sameAsBaseView)
     {
         IReadOnlyList<ChatMessage> view = BuildViewMessages();
+        sameAsBaseView = true;
         // Evict oldest images if a request exceeds the per-request image budget. Count both
         // user ImagePart and images attached to ToolResultPart.
         var imageCount = 0;
@@ -302,6 +303,7 @@ public sealed partial class SessionRuntime
                 InvalidateContextAnchor();
                 MarkActivity();
                 view = ReductionReplayer.Apply(BuildRawMessages(), _reductions);
+                sameAsBaseView = false;
             }
         }
 
@@ -309,6 +311,7 @@ public sealed partial class SessionRuntime
         var cfg = _svc.Config.Images!;
         if (cfg.BlockImages)
         {
+            sameAsBaseView = false;
             return view.Select(m => m with
             {
                 Parts = m.Parts.Select(p => p switch

@@ -547,12 +547,13 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             _stepCounter++;
 
-            await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
+            var stepFingerprints = await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
             if (await TryAutoCompactAsync(model, ct).ConfigureAwait(false))
             {
                 // Re-read model/provider after compaction (no changes, just clarity).
                 model = _model!;
                 provider = _svc.Catalog.ProviderFor(model)!;
+                stepFingerprints = null;
             }
 
             var text = new StringBuilder();
@@ -583,7 +584,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                 _lastCacheReadTokens = 0;
                 _lastCacheWriteTokens = 0;
 
-                var view = BuildViewMessagesWithImages();
+                var view = BuildViewMessagesWithImages(out var sameAsBaseView);
                 var request = new ModelRequest(
                     model,
                     provider,
@@ -599,7 +600,10 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                 var requestLastMessageId = view.Count > 0 ? view[^1].Id : null;
                 var requestSystemAndTools = SystemAndToolsTokens();
                 UsageAnchor? requestAnchor = null;
-                _lastRequestFingerprints = CacheSuffixGuard.Fingerprint(view);
+                _lastRequestFingerprints = stepFingerprints is not null && sameAsBaseView
+                    ? stepFingerprints
+                    : CacheSuffixGuard.Fingerprint(view);
+                stepFingerprints = null;
                 _lastRequestEpoch = requestEpoch;
                 _lastModelRequestAt = _time.GetUtcNow();
                 MarkActivity();

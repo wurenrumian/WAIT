@@ -591,4 +591,40 @@ public sealed class SessionStoreTests : IDisposable
                 break;
         }
     }
+
+    [Fact]
+    public void Append200Entries_AndReopen_LinearAndConsistent()
+    {
+        var cwd = CreateCwd("perf-200");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        var payload = new string('p', 200);
+        using (var store = SessionStore.Create(sessionsRoot, cwd, sessionId: "s-linear-200"))
+        {
+            for (var i = 0; i < 100; i++)
+            {
+                store.AppendUserMessage($"user {i:D3} {payload}");
+                store.AppendAssistantMessage($"assistant {i:D3} {payload}", stopReason: "stop");
+            }
+
+            Assert.Equal(200, store.Entries.Count);
+        }
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        using var reopened = SessionStore.Open(sessionsRoot, "s-linear-200")!;
+        stopwatch.Stop();
+
+        Assert.Equal(200, reopened.Entries.Count);
+        Assert.Equal("user 000 " + payload, EntryText(reopened.Entries[0]));
+        Assert.Equal("assistant 099 " + payload, EntryText(reopened.Entries[199]));
+        Assert.Empty(reopened.LoadWarnings);
+        Assert.True(stopwatch.ElapsedMilliseconds < 2000, $"OpenPath 200 entries took {stopwatch.ElapsedMilliseconds} ms");
+
+        using var reopenedAgain = SessionStore.Open(sessionsRoot, "s-linear-200")!;
+        Assert.Equal(
+            reopened.Entries.Select(static e => e.Id).ToArray(),
+            reopenedAgain.Entries.Select(static e => e.Id).ToArray());
+        Assert.Equal(
+            reopened.Entries.Select(EntryText).ToArray(),
+            reopenedAgain.Entries.Select(EntryText).ToArray());
+    }
 }

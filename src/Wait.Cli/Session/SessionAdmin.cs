@@ -669,44 +669,27 @@ public static partial class SessionAdmin
             return null;
         }
 
-        SessionStore store;
-        try
-        {
-            store = SessionStore.OpenPath(file);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        if (!SessionFileScan.TryReadSummary(file, out var summary))
         {
             return null;
         }
 
-        using (store)
-        {
-            var messageCount = 0;
-            foreach (var entry in store.Entries)
-            {
-                if (entry.Type == SessionEventTypes.Message)
-                {
-                    messageCount++;
-                }
-            }
-
-            var created = store.Header.Timestamp > 0
-                ? DateTimeOffset.FromUnixTimeMilliseconds(store.Header.Timestamp)
-                : updated;
-            var directory = Path.GetDirectoryName(file) ?? root;
-            return new SessionInfo(
-                store.SessionId,
-                store.Header.Title,
-                store.Header.Cwd,
-                created,
-                updated,
-                store.Header.Model,
-                messageCount,
-                size,
-                SessionLock.IsLocked(root, id),
-                file,
-                directory);
-        }
+        var created = summary.Timestamp > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(summary.Timestamp)
+            : updated;
+        var directory = Path.GetDirectoryName(file) ?? root;
+        return new SessionInfo(
+            id,
+            summary.Title,
+            summary.Cwd,
+            created,
+            updated,
+            summary.Model,
+            summary.MessageCount,
+            size,
+            SessionLock.IsLocked(root, id),
+            file,
+            directory);
     }
 
     private static (string TrashFile, string TrashDir) MoveToTrash(

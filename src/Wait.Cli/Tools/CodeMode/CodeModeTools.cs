@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
@@ -57,7 +56,7 @@ public sealed class McpSearchTool : ITool
             (char[]?)null,
             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-        var matches = new List<ITool>();
+        var matches = new List<IMcpTool>();
         var totalMatches = 0;
         foreach (var tool in _registry.All)
         {
@@ -92,7 +91,7 @@ public sealed class McpSearchTool : ITool
             totalMatches++;
             if (matches.Count < MaxResults)
             {
-                matches.Add(tool);
+                matches.Add(mcpTool);
             }
         }
 
@@ -116,7 +115,7 @@ public sealed class McpSearchTool : ITool
                 sb.Append("\n  ").Append(description);
             }
 
-            sb.Append("\n  schema: ").Append(CompactSchema(tool.ParametersJsonSchema));
+            sb.Append("\n  schema: ").Append(tool.CompactSchema);
         }
 
         if (totalMatches > matches.Count)
@@ -157,29 +156,6 @@ public sealed class McpSearchTool : ITool
         return sb.ToString();
     }
 
-    private static string CompactSchema(string json)
-    {
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            return "{}";
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            var buffer = new ArrayBufferWriter<byte>();
-            using (var writer = new Utf8JsonWriter(buffer))
-            {
-                doc.RootElement.WriteTo(writer);
-            }
-
-            return Encoding.UTF8.GetString(buffer.WrittenSpan);
-        }
-        catch (JsonException)
-        {
-            return CollapseWhitespace(json);
-        }
-    }
 }
 
 /// <summary>

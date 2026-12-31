@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -212,81 +213,148 @@ public static class SummaryBuilder
         }
 
         var limit = Math.Max(1, maxWindows);
-        var budget = Math.Max(1, windowBudgetTokens);
-        var wrapper = ConversationOpen + "\n" + "\n" + ConversationClose;
-        var overhead = TokenEstimator.Estimate(wrapper);
-        var usable = Math.Max(1, budget - overhead);
-
-        var blocks = new string[messages.Count];
-        for (var i = 0; i < messages.Count; i++)
-        {
-            blocks[i] = messages[i] is null
-                ? string.Empty
-                : SerializeMessage(messages[i], options);
-        }
-
+        var usable = ComputeUsableTokens(windowBudgetTokens);
         var index = 0;
-        while (index < blocks.Length)
+        while (index < messages.Count)
         {
             if (result.Count >= limit)
             {
-                var remaining = blocks.Length - index;
-                AppendElision(result, remaining);
+                AppendElision(result, messages.Count - index);
                 break;
             }
 
-            var sb = new StringBuilder();
-            long used = 0;
-            var count = 0;
-            var truncated = false;
-            while (index < blocks.Length)
-            {
-                var block = blocks[index];
-                var tokens = TokenEstimator.Estimate(block);
-                if (used + tokens <= usable)
-                {
-                    if (sb.Length > 0)
-                    {
-                        sb.Append('\n');
-                    }
-
-                    sb.Append(block);
-                    used += tokens;
-                    count++;
-                    index++;
-                    continue;
-                }
-
-                if (count == 0)
-                {
-                    // A single message larger than the whole window: truncate proportionally.
-                    var fitted = TruncateBlockToTokens(block, usable);
-                    if (sb.Length > 0)
-                    {
-                        sb.Append('\n');
-                    }
-
-                    sb.Append(fitted);
-                    count++;
-                    truncated = true;
-                    index++;
-                }
-
-                break;
-            }
-
-            if (count == 0)
+            var window = BuildWindowAt(
+                messages,
+                index,
+                usable,
+                options,
+                appendElision: false,
+                out var nextIndex);
+            if (window is null)
             {
                 // Defensive: no progress possible; skip to avoid an infinite loop.
                 index++;
                 continue;
             }
 
-            var text = ConversationOpen + "\n" + sb + "\n" + ConversationClose;
-            result.Add(new SummaryWindow(text, count, truncated));
+            result.Add(window);
+            index = nextIndex;
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Builds only the next window starting at <paramref name="messages"/>[0], serializing no further
+    /// messages than the budget needs. When <paramref name="maxWindowsRemaining"/> is 1 (the last
+    /// allowed window), leftover messages are elided with the same trailing notice as
+    /// <see cref="BuildWindows"/>.
+    /// </summary>
+    public static SummaryWindow? BuildNextWindow(
+        IReadOnlyList<ChatMessage> messages,
+        long windowBudgetTokens,
+        SummarySerializeOptions? options = null,
+        int maxWindowsRemaining = int.MaxValue)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        options ??= new SummarySerializeOptions();
+        if (messages.Count == 0)
+        {
+            return null;
+        }
+
+        var usable = ComputeUsableTokens(windowBudgetTokens);
+        return BuildWindowAt(
+            messages,
+            0,
+            usable,
+            options,
+            appendElision: maxWindowsRemaining <= 1,
+            out _);
+    }
+
+    private const string WindowWrapper = ConversationOpen + "\n" + "\n" + ConversationClose;
+
+    private static long ComputeUsableTokens(long windowBudgetTokens)
+    {
+        var budget = Math.Max(1, windowBudgetTokens);
+        var overhead = TokenEstimator.Estimate(WindowWrapper);
+        return Math.Max(1, budget - overhead);
+    }
+
+    private static SummaryWindow? BuildWindowAt(
+        IReadOnlyList<ChatMessage> messages,
+        int startIndex,
+        long usable,
+        SummarySerializeOptions options,
+        bool appendElision,
+        out int nextIndex)
+    {
+        var sb = new StringBuilder();
+        long used = 0;
+        var count = 0;
+        var truncated = false;
+        var index = startIndex;
+        while (index < messages.Count)
+        {
+            var message = messages[index];
+            var block = message is null ? string.Empty : SerializeMessage(message, options);
+            var tokens = TokenEstimator.Estimate(block);
+            if (used + tokens <= usable)
+            {
+                if (sb.Length > 0)
+                {
+                    sb.Append('\n');
+                }
+
+                sb.Append(block);
+                used += tokens;
+                count++;
+                index++;
+                continue;
+            }
+
+            if (count == 0)
+            {
+                // A single message larger than the whole window: truncate proportionally.
+                var fitted = TruncateBlockToTokens(block, usable);
+                if (sb.Length > 0)
+                {
+                    sb.Append('\n');
+                }
+
+                sb.Append(fitted);
+                count++;
+                truncated = true;
+                index++;
+            }
+
+            break;
+        }
+
+        nextIndex = index;
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var window = new SummaryWindow(ConversationOpen + "\n" + sb + "\n" + ConversationClose, count, truncated);
+        if (appendElision && index < messages.Count)
+        {
+            var remaining = messages.Count - index;
+            var note = "\n[… " + remaining.ToString(CultureInfo.InvariantCulture) + " messages truncated …]";
+            var text = window.Text.EndsWith(ConversationClose, StringComparison.Ordinal)
+                ? window.Text[..^ConversationClose.Length] + note + "\n" + ConversationClose
+                : window.Text + note;
+            window = window with
+            {
+                Text = text,
+                Truncated = true,
+                ElidedMessages = remaining,
+            };
+        }
+
+        return window;
     }
 
     /// <summary>Truncates to at most <paramref name="maxChars"/> keeping head (ratio) + marker + tail.</summary>
@@ -573,24 +641,31 @@ public static class SummaryBuilder
             return TruncatedMarker;
         }
 
-        var lo = 0;
-        var hi = block.Length;
-        while (lo < hi)
+        // Single linear scan: largest prefix whose token estimate fits the budget.
+        long ascii = 0;
+        long nonAscii = 0;
+        var prefixLength = 0;
+        for (var i = 0; i < block.Length; i++)
         {
-            var mid = lo + ((hi - lo + 1) / 2);
-            var safeMid = SessionFormat.SafeCutEnd(block, mid);
-            if (TokenEstimator.Estimate(block[..safeMid]) <= budget)
+            if (block[i] < 0x80)
             {
-                lo = mid;
+                ascii++;
             }
             else
             {
-                hi = mid - 1;
+                nonAscii++;
             }
+
+            if ((ascii + 3) / 4 + nonAscii > budget)
+            {
+                break;
+            }
+
+            prefixLength = i + 1;
         }
 
-        lo = SessionFormat.SafeCutEnd(block, lo);
-        return lo <= 0 ? TruncatedMarker : block[..lo] + marker;
+        prefixLength = SessionFormat.SafeCutEnd(block, prefixLength);
+        return prefixLength <= 0 ? TruncatedMarker : block[..prefixLength] + marker;
     }
 
     private static string RoleLabel(ChatRole role) => role switch
@@ -613,13 +688,13 @@ public static class SummaryBuilder
         try
         {
             using var doc = JsonDocument.Parse(argumentsJson);
-            using var stream = new MemoryStream();
-            using (var writer = new Utf8JsonWriter(stream))
+            var buffer = new ArrayBufferWriter<byte>(256);
+            using (var writer = new Utf8JsonWriter(buffer))
             {
                 WriteTruncatedValue(writer, doc.RootElement, limit, 0);
             }
 
-            return Encoding.UTF8.GetString(stream.ToArray());
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
         catch (JsonException)
         {

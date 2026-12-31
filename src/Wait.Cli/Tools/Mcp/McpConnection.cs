@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using Wait.Cli.Providers;
 using Wait.Cli.Tools;
@@ -63,8 +64,11 @@ internal static class McpJson
         return doc.RootElement.Clone();
     }
 
-    /// <summary>Builds a JSON object from property-writing callbacks.</summary>
-    public static JsonElement WriteObject(Action<Utf8JsonWriter> writeProperties)
+    /// <summary>
+    /// Builds a JSON object from property-writing callbacks and returns the owning document (no
+    /// intermediate clone). Callers dispose the document once the request has consumed the element.
+    /// </summary>
+    public static JsonDocument WriteDocument(Action<Utf8JsonWriter> writeProperties)
     {
         var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer))
@@ -74,8 +78,56 @@ internal static class McpJson
             writer.WriteEndObject();
         }
 
-        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
-        return doc.RootElement.Clone();
+        return JsonDocument.Parse(buffer.WrittenMemory);
+    }
+
+    /// <summary>Whitespace-minified JSON schema used by compact MCP tool discovery output.</summary>
+    public static string CompactSchema(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return "{}";
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var buffer = new ArrayBufferWriter<byte>(256);
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                doc.RootElement.WriteTo(writer);
+            }
+
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        }
+        catch (JsonException)
+        {
+            return CollapseWhitespace(json);
+        }
+    }
+
+    private static string CollapseWhitespace(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        var inWhitespace = false;
+        foreach (var c in text)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                inWhitespace = true;
+                continue;
+            }
+
+            if (inWhitespace && sb.Length > 0)
+            {
+                sb.Append(' ');
+            }
+
+            inWhitespace = false;
+            sb.Append(c);
+        }
+
+        return sb.ToString();
     }
 }
 
@@ -85,7 +137,8 @@ internal static class McpJson
 /// </summary>
 public sealed class McpConnection : IAsyncDisposable
 {
-    private const string ProtocolVersion = "2025-03-26";
+    private static readonly JsonElement InitializeParameters = McpJson.Parse(
+        """{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"w8","version":"19.4.0"}}""");
 
     private readonly IMcpTransport _transport;
     private readonly int _timeoutMs;
@@ -104,20 +157,7 @@ public sealed class McpConnection : IAsyncDisposable
     /// <summary>Runs initialize + notifications/initialized (MCP 2025-03-26 handshake).</summary>
     public async Task InitializeAsync(CancellationToken ct)
     {
-        var parameters = McpJson.WriteObject(writer =>
-        {
-            writer.WriteString("protocolVersion", ProtocolVersion);
-            writer.WritePropertyName("capabilities");
-            writer.WriteStartObject();
-            writer.WriteEndObject();
-            writer.WritePropertyName("clientInfo");
-            writer.WriteStartObject();
-            writer.WriteString("name", "w8");
-            writer.WriteString("version", "19.4.0");
-            writer.WriteEndObject();
-        });
-
-        var result = await RequestCoreAsync("initialize", parameters, ct).ConfigureAwait(false);
+        var result = await RequestCoreAsync("initialize", InitializeParameters, ct).ConfigureAwait(false);
         _trace.Log("mcp", $"initialize ok: {Summarize(result)}");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -154,13 +194,23 @@ public sealed class McpConnection : IAsyncDisposable
         for (var page = 0; page < maxPages; page++)
         {
             JsonElement? parameters = null;
+            JsonDocument? cursorDocument = null;
             if (cursor is not null)
             {
                 var c = cursor;
-                parameters = McpJson.WriteObject(writer => writer.WriteString("cursor", c));
+                cursorDocument = McpJson.WriteDocument(writer => writer.WriteString("cursor", c));
+                parameters = cursorDocument.RootElement;
             }
 
-            var result = await RequestCoreAsync("tools/list", parameters, ct).ConfigureAwait(false);
+            JsonElement result;
+            try
+            {
+                result = await RequestCoreAsync("tools/list", parameters, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                cursorDocument?.Dispose();
+            }
 
             if (result.ValueKind == JsonValueKind.Object &&
                 result.TryGetProperty("tools", out var toolArray) &&
@@ -208,7 +258,7 @@ public sealed class McpConnection : IAsyncDisposable
     /// <summary>Calls a tool and maps MCP content items into a <see cref="ToolResult"/>.</summary>
     public async Task<ToolResult> CallToolAsync(string toolName, JsonElement arguments, CancellationToken ct)
     {
-        var parameters = McpJson.WriteObject(writer =>
+        using var parameters = McpJson.WriteDocument(writer =>
         {
             writer.WriteString("name", toolName);
             writer.WritePropertyName("arguments");
@@ -223,7 +273,7 @@ public sealed class McpConnection : IAsyncDisposable
             }
         });
 
-        var result = await RequestCoreAsync("tools/call", parameters, ct).ConfigureAwait(false);
+        var result = await RequestCoreAsync("tools/call", parameters.RootElement, ct).ConfigureAwait(false);
         return MapToolResult(result);
     }
 

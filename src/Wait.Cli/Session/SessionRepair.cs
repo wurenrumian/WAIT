@@ -82,6 +82,7 @@ public static class SessionRepair
         var issues = new List<SessionRepairIssue>();
         var missing = new List<SessionMissingToolResult>();
         var missingIds = new HashSet<string>(StringComparer.Ordinal);
+        var missingCallIds = new HashSet<string>(StringComparer.Ordinal);
         var processedAssistants = new HashSet<int>();
         var needsAssistant = false;
         var lastMessage = entries[lastMessageIndex];
@@ -95,6 +96,7 @@ public static class SessionRepair
             }
 
             missing.Add(call);
+            missingCallIds.Add(call.ToolCallId);
             issues.Add(new SessionRepairIssue(
                 "missing_tool_result",
                 $"unfinished turn: missing tool_result for call '{call.ToolCallId}' ({call.ToolName})",
@@ -192,6 +194,40 @@ public static class SessionRepair
             break;
         }
 
+        // Precompute tool_result positions once so history scans are O(N) instead of O(N^2).
+        var resultIndexes = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var i = activeStart; i < entries.Count; i++)
+        {
+            var candidate = entries[i];
+            if (candidate.Type != SessionEventTypes.Message
+                || !IsToolResultRole(candidate.Role)
+                || string.IsNullOrEmpty(candidate.ToolCallId))
+            {
+                continue;
+            }
+
+            if (!resultIndexes.TryGetValue(candidate.ToolCallId, out var positions))
+            {
+                positions = [];
+                resultIndexes[candidate.ToolCallId] = positions;
+            }
+
+            positions.Add(i);
+        }
+
+        // For each index, the first later message entry that is not a tool result (block boundary).
+        var blockEnds = new int[entries.Count];
+        var nextNonToolResult = entries.Count;
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            blockEnds[i] = nextNonToolResult;
+            var candidate = entries[i];
+            if (candidate.Type == SessionEventTypes.Message && !IsToolResultRole(candidate.Role))
+            {
+                nextNonToolResult = i;
+            }
+        }
+
         // Scan the whole active history: an assistant tool_call missing its tool_result in the
         // middle of the log must be reported, not just the tail.
         for (var i = activeStart; i < entries.Count; i++)
@@ -214,31 +250,11 @@ public static class SessionRepair
                 continue;
             }
 
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (var j = i + 1; j < entries.Count; j++)
-            {
-                var candidate = entries[j];
-                if (candidate.Type != SessionEventTypes.Message)
-                {
-                    continue;
-                }
-
-                if (IsToolResultRole(candidate.Role))
-                {
-                    if (!string.IsNullOrEmpty(candidate.ToolCallId))
-                    {
-                        seen.Add(candidate.ToolCallId);
-                    }
-
-                    continue;
-                }
-
-                break;
-            }
-
+            var blockEnd = blockEnds[i];
             foreach (var call in calls)
             {
-                if (seen.Contains(call.ToolCallId) || string.IsNullOrEmpty(call.ToolCallId))
+                if (string.IsNullOrEmpty(call.ToolCallId)
+                    || HasResultInRange(resultIndexes, call.ToolCallId, i, blockEnd))
                 {
                     continue;
                 }
@@ -269,21 +285,11 @@ public static class SessionRepair
                 continue;
             }
 
-            var hasResult = false;
-            for (var j = i + 1; j < entries.Count; j++)
-            {
-                var candidate = entries[j];
-                if (candidate.Type == SessionEventTypes.Message
-                    && IsToolResultRole(candidate.Role)
-                    && string.Equals(candidate.ToolCallId, entry.ToolCallId, StringComparison.Ordinal))
-                {
-                    hasResult = true;
-                    break;
-                }
-            }
+            var hasResult = resultIndexes.TryGetValue(entry.ToolCallId, out var positions)
+                && positions[^1] > i;
 
             if (hasResult
-                || missing.Any(m => string.Equals(m.ToolCallId, entry.ToolCallId, StringComparison.Ordinal))
+                || missingCallIds.Contains(entry.ToolCallId)
                 || !danglingSeen.Add(entry.ToolCallId))
             {
                 continue;
@@ -382,6 +388,28 @@ public static class SessionRepair
 
         store.Flush();
         return new SessionRepairResult(true, true, added, actions, plan.Issues);
+    }
+
+    private static bool HasResultInRange(
+        Dictionary<string, List<int>> resultIndexes,
+        string callId,
+        int afterExclusive,
+        int beforeExclusive)
+    {
+        if (!resultIndexes.TryGetValue(callId, out var positions))
+        {
+            return false;
+        }
+
+        foreach (var position in positions)
+        {
+            if (position > afterExclusive && position < beforeExclusive)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsRole(string? role, string expected) =>

@@ -677,4 +677,40 @@ public sealed class ReductionPlannerTests
 
         Assert.Empty(planner.PlanImageEviction(messages, [], maxImages: 4));
     }
+
+    [Fact]
+    public void ComputeAutoPlan_200Messages_LinearAndDeterministic()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var payload = new string('t', 4000);
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u0", "help with database migration"),
+        };
+        for (var i = 0; i < 100; i++)
+        {
+            messages.Add(AssistantToolUse($"a{i}", $"c{i}", i % 2 == 0 ? "shell" : "read", """{"path":"src/a.cs"}"""));
+            if (i < 99)
+            {
+                messages.Add(ToolMessage($"t{i}", $"c{i}", (i % 2 == 0 ? "database migration " : "unrelated output ") + payload));
+            }
+        }
+
+        Assert.Equal(200, messages.Count);
+
+        // Warm up static/JIT paths; then measure and verify repeatable results.
+        _ = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var first = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
+        stopwatch.Stop();
+        var second = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
+
+        Assert.NotEmpty(first.Entries);
+        Assert.True(stopwatch.ElapsedMilliseconds < 2000, $"ComputeAutoPlan 200 messages took {stopwatch.ElapsedMilliseconds} ms");
+        Assert.Equal(
+            first.Entries.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray(),
+            second.Entries.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray());
+        Assert.All(first.Entries, static e => Assert.Single(e.TargetEventIds));
+    }
 }

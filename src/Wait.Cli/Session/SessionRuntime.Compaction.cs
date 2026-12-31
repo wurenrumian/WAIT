@@ -16,7 +16,12 @@ namespace Wait.Cli.Session;
 
 public sealed partial class SessionRuntime
 {
-    private async Task MaybeAutoReduceAsync(ResolvedModel model, CancellationToken ct)
+    /// <summary>
+    /// Runs the automatic reduction pass for the current step. Returns the fingerprints of the
+    /// inspected view when the view is unchanged (so the caller can reuse them for the request),
+    /// or null once a rewrite changed the view.
+    /// </summary>
+    private async Task<List<MessageFingerprint>?> MaybeAutoReduceAsync(ResolvedModel model, CancellationToken ct)
     {
         var cfg = _svc.Config.Compaction!;
         var window = model.ContextWindow;
@@ -30,7 +35,7 @@ public sealed partial class SessionRuntime
         var contextChanged = _modelOrSystemChanged || _lastRequestEpoch != _contextEpoch;
         if (!CacheSuffixGuard.AllowsAutoReduction(_lastRequestFingerprints, currentFingerprints, contextChanged))
         {
-            return;
+            return currentFingerprints;
         }
 
         var currentTokens = ContextTokenEstimator.Estimate(
@@ -45,7 +50,7 @@ public sealed partial class SessionRuntime
         var plan = _planner.ComputeAutoPlan(view, _reductions, window, nearLimit);
         if (plan.Entries.Count == 0)
         {
-            return;
+            return currentFingerprints;
         }
 
         var plannedSavings = plan.TotalSavingsTokens;
@@ -60,7 +65,7 @@ public sealed partial class SessionRuntime
             plannedSavings);
         if (!_gate.ShouldRunAuto(gateInput))
         {
-            return;
+            return currentFingerprints;
         }
 
         var planned = _planner.MaterializeOverflow(plan);
@@ -78,7 +83,10 @@ public sealed partial class SessionRuntime
             MarkActivity();
             _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
             await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+            return null;
         }
+
+        return currentFingerprints;
     }
 
     private async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
@@ -228,7 +236,7 @@ public sealed partial class SessionRuntime
             tail.Add(view[summaryCount + i]);
         }
 
-        var beforeTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
+        var beforeTokens = TokenEstimator.EstimateMessages(view) + _systemEstimateTokens;
         return new CompactionPlan(
             summarized,
             main,
@@ -364,12 +372,12 @@ public sealed partial class SessionRuntime
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                var windows = SummaryBuilder.BuildWindows(
+                window = SummaryBuilder.BuildNextWindow(
                     pending,
                     windowBudget,
                     options,
-                    lastAllowed ? 1 : int.MaxValue);
-                window = windows[0];
+                    lastAllowed ? 1 : int.MaxValue)
+                    ?? throw new InvalidOperationException("empty summary window");
                 var request = BuildSummaryRequest(
                     model,
                     provider,
@@ -414,7 +422,7 @@ public sealed partial class SessionRuntime
             totalMs += windowMs;
             result = windowSummary;
             carried = windowSummary;
-            pending = pending.GetRange(window!.MessageCount, pending.Count - window.MessageCount);
+            pending = pending.GetRange(window.MessageCount, pending.Count - window.MessageCount);
             windowIndex++;
             if (window.ElidedMessages > 0)
             {
@@ -607,7 +615,7 @@ public sealed partial class SessionRuntime
         }
 
         var beforeTokens = plan.TokensBefore;
-        var afterTokens = TokenEstimator.EstimateMessages(preview, _systemPrompt);
+        var afterTokens = TokenEstimator.EstimateMessages(preview) + _systemEstimateTokens;
         _store.AppendCompaction(
             cache.SummaryText,
             beforeTokens,
@@ -746,7 +754,7 @@ public sealed partial class SessionRuntime
         }
 
         var beforeTokens = plan.TokensBefore;
-        var afterTokens = TokenEstimator.EstimateMessages(preview, _systemPrompt);
+        var afterTokens = TokenEstimator.EstimateMessages(preview) + _systemEstimateTokens;
         _store.AppendCompaction(
             finalSummary,
             beforeTokens,
