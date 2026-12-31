@@ -35,13 +35,21 @@
 |---|---|---|
 | `supersedeReads` | 同一文件被重读（且旧读取已过期，通过缓存门禁） | 清掉旧副本，只留最新 |
 | `dropUseless` | 空搜索结果、超时 wait 等（通过缓存门禁，或入账前直接精简） | 替换为 `[Uneventful result elided]`（占位，不删记录） |
-| `pruneToolOutputs` | 工具输出过时且可省（通过缓存门禁） | 保护最近 40k tokens、至少省 20k 才动手、<50 token 不动；占位 `[Output truncated - N tokens]` |
+| `pruneToolOutputs` | 工具输出过时且可省（通过缓存门禁） | 保护最近 40k tokens、至少省 8k 才动手、<50 token 不动；占位 `[Output stored at local://N.log - use read to retrieve]` |
+
+逐轮后缀守卫与 usage 锚定（T-0025）：
+
+- **usage 锚定估算**：每个模型请求记录 provider usage 的输入侧（`input + cacheRead + cacheWrite`，不含 output）和该请求视图最后一条消息的锚点。纯追加时 `estimate = anchor + estimate(锚点之后新增消息) + (system/tools 变化)`；compaction/reduction/图片逐出/模型切换使锚点失效，回退 `TokenEstimator.EstimateMessages(view, system) + tools`。`usage_update`、自动压缩阈值、预摘要与 idle compaction 共用同一估算。
+- **缓存后缀守卫**：比较当前视图与上次请求视图的消息指纹公共前缀；纯追加且上下文未变时跳过自动 reduction（保护 prompt cache）；仅在前缀被改写、compaction/reduction/图片逐出/模型切换后允许。自动 reduction 需预计节省 ≥ 8000 tokens（`CacheAwareGate.MinReductionSavingTokens`），且上一次自动 reduction 节省不足 8000 时不连续空转；用户显式 `/shake` 不受限。
+- **空闲 30min flush**：`TimeProvider` 可注入；空闲且无活跃 turn 满 30 分钟清理 pre-summary 缓存、丢弃 usage 锚点与上次请求指纹，下一次 turn 重新计算估算（后台 ticker 与下一轮入口惰性触发，重复 tick 只触发一次）。
 
 ## 第 4 层：shake（零模型调用，渐进）
 
 - 顺序：先删 dead-weight（无用内容）→ 大工具输出 → 大代码/XML 块 → 旧 reasoning（thinking）块，替换为可恢复的 `local://N.log` 溢出引用（必要处带“可用 read 取回”提示）。
 - 保护：最近 20k tokens、ask/技能结果；自动 shake 同样走缓存门禁，节省不足时跳过（不制造碎片）。
-- 手动：`/shake [elide|images|thinking]` 强制执行（忽略缓存门禁）；`/shake` 在自动方法列表里排第 4。
+- 手动：`/shake [elide|images|thinking|16k|4k]` 强制执行（忽略缓存门禁）；`16k` / `4k` 预设把最近保护设为 16000 / 4000 tokens；`/shake` 在自动方法列表里排第 4。
+- 增强（T-0027）：大工具入参（序列化 > 2000 字节）折叠为 `[tool args omitted: N bytes]`；长 fenced code block（> 4000 字节）折叠保留首尾 1000 字节 + `[… N bytes elided …]`（均限 elide / 默认模式）；自动模式按消息与最新用户消息的词项重叠 + recency 评分排序，优先改写相关性最低的旧消息。
+- 保护：`skill://` 资源读取结果带 `<!-- skill:<name> -->` 标记，L1 截断与 reduction 计划（含大入参/大输出折叠）一律跳过。
 - 记录：以 reduction 条目追加到当前分支，会话原文不动。
 
 ### 跨 Provider 回放不变量（防止上游 400）
@@ -61,6 +69,7 @@
 | 时机 | 工具循环内部阶段也检查；可后台预启动摘要，到阈值接入 | |
 | 配置指令 | `compactionInstructions`（omp 有） | 摘要提示 |
 | 预摘要 | `compaction.preSummary: true`, `preSummaryAtPercent: 0.8` | turn 结束空闲时达到阈值 80% 即后台摘要缓存；下一轮到阈值直接落 `compaction` 条目（不再调模型），上下文变化则丢弃缓存 |
+| idle compaction | `compaction.auto: true` | 无活跃 turn、距上次模型请求 ≥ 300s 且估算上下文 ≥ `min(window, 200_000)` 时触发一次 `method: "idle"` 压缩（受冷却约束，失败只记 trace；下一轮入口或空闲 ticker 触发） |
 
 - Orca 侧事件：`compaction_update`（开始/结束）与 `compaction_summary_chunk`（摘要流）；回执文本格式见 orca-compat（`compaction failed:`、`tokensBefore/tokensAfter`）。
 

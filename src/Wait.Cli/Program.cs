@@ -21,7 +21,7 @@ if (args.Length > 0 && args[0] == "bench")
 }
 
 var parsed = ArgParser.Parse(args);
-var dialect = new OrcaOmpDialect();
+var dialect = new OrcaAcpDialect();
 
 switch (parsed.Kind)
 {
@@ -64,7 +64,7 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
 
     if (probeMode)
     {
-        sessions = new SessionManager(dialect, compat, parsed.Launch, trace);
+        sessions = new SessionManager(dialect, compat, trace);
         peer = new JsonRpcPeer(transport, trace, sessions.HandleRequestAsync, sessions.HandleNotification);
         sessions.AttachPeer(peer);
     }
@@ -86,9 +86,7 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
         var registry = new ToolRegistry();
         BuiltinTools.RegisterAll(registry, config, processRunner, fileStore, imageCodec, searchEngine);
 
-        var skillRoots = new List<string>(config.Skills ?? []);
-        skillRoots.AddRange(parsed.Launch.PluginDirs);
-        var skills = SkillLoader.Discover(skillRoots);
+        var skills = SkillLoader.Discover(config.Skills ?? []);
         var commands = CommandLoader.Discover(config.Commands ?? []);
 
         router = new ModelRouter();
@@ -98,7 +96,6 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
             Config = config,
             Catalog = configResult.Catalog,
             Compat = compat,
-            Launch = parsed.Launch,
             Trace = trace,
             Router = router,
             BuiltinTools = registry,
@@ -109,7 +106,6 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
             Shell = shell,
             Skills = skills,
             Commands = commands,
-            SessionRootOverride = parsed.Launch.SessionDir,
         };
 
         trace.Log(
@@ -145,7 +141,7 @@ static void PrintHelp(IAcpDialect dialect)
 {
     Console.WriteLine($"WAIT (w8) — headless ACP runtime (dialect version {dialect.AdvertisedVersion})");
     Console.WriteLine("Usage:");
-    Console.WriteLine("  w8 acp [--trace-file <path>] [--trace-stderr] [omp-compatible flags...]");
+    Console.WriteLine("  w8 acp [--trace-file <path>] [--trace-stderr]");
     Console.WriteLine("  w8 config dump [--json] | config schema");
     Console.WriteLine("  w8 doctor");
     Console.WriteLine("  w8 memory [--json]");

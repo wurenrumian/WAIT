@@ -1,0 +1,399 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Wait.Cli.Context;
+using Wait.Cli.Providers;
+using Wait.Tests.Support;
+using Xunit;
+
+namespace Wait.Tests.Session;
+
+public sealed class ContextGuardsTests
+{
+    private const string TwoModelConfig = """
+    {
+      "model": "fake/a",
+      "default_agent": "build",
+      "agents": { "build": { "model": "fake/a" } },
+      "providers": { "fake": { "api": "openai-completions", "baseUrl": "{{BASE_URL}}", "auth": "none" } },
+      "models": {
+        "fake/a": { "provider": "fake", "api": "openai-completions", "name": "Fake A", "contextWindow": 200000, "maxOutput": 4096 },
+        "fake/b": { "provider": "fake", "api": "openai-completions", "name": "Fake B", "contextWindow": 200000, "maxOutput": 4096 }
+      },
+      "permissions": [
+        { "action": "read", "resource": "**", "effect": "allow" },
+        { "action": "edit", "resource": "**", "effect": "allow" },
+        { "action": "shell", "resource": "**", "effect": "ask" }
+      ],
+      "mcp": { "servers": {} }
+    }
+    """;
+
+    private static string PromptJson(int id, string sessionId, string text) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id,
+            method = "session/prompt",
+            @params = new
+            {
+                sessionId,
+                prompt = new[] { new { type = "text", text } },
+            },
+        });
+
+    private static string CancelJson(string sessionId) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            method = "session/cancel",
+            @params = new { sessionId },
+        });
+
+    private static string LargeText(string marker, int totalChars, char fill)
+    {
+        var bodyLength = Math.Max(0, totalChars - marker.Length);
+        return string.Concat(marker, new string(fill, bodyLength));
+    }
+
+    private static string SessionLogPath(RealAcpHarness h, string sessionId) =>
+        Directory.EnumerateFiles(h.SessionRoot, sessionId + ".jsonl", SearchOption.AllDirectories).Single();
+
+    private static List<(string Type, JsonElement Root)> ReadLogEntries(string path)
+    {
+        var result = new List<(string, JsonElement)>();
+        foreach (var line in File.ReadAllLines(path))
+        {
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement.Clone();
+            var type = root.TryGetProperty("type", out var t) ? t.GetString() ?? string.Empty : string.Empty;
+            result.Add((type, root));
+        }
+
+        return result;
+    }
+
+    private static string LargeConfig(int contextWindow, string compactionJson)
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"contextWindow\": 200000",
+            $"\"contextWindow\": {contextWindow}",
+            StringComparison.Ordinal);
+        return config.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            $"\"mcp\": {{ \"servers\": {{}} }}, \"compaction\": {compactionJson}",
+            StringComparison.Ordinal);
+    }
+
+    private static string WriteBigFile(RealAcpHarness h, string name, int bytes)
+    {
+        var path = Path.Combine(h.WorkDirectory, name);
+        var line = new string('r', 200);
+        var builder = new System.Text.StringBuilder(bytes + 256);
+        while (builder.Length < bytes)
+        {
+            builder.Append(line).Append('\n');
+        }
+
+        File.WriteAllText(path, builder.ToString(0, bytes));
+        return name;
+    }
+
+    [Fact]
+    public async Task UsageAnchor_PureAppend_UsesProviderUsageAnchor()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("reply", promptTokens: 1000));
+        await h.SendAsync(PromptJson(3, sid, "hello"));
+        var first = await h.ReadPromptResultAsync(3);
+        Assert.Equal("reply", first.Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("second", promptTokens: 2000));
+        await h.SendAsync(PromptJson(4, sid, "again"));
+        var second = await h.ReadPromptResultAsync(4);
+
+        // Anchor 1000 + appended assistant("reply") + new user("again"); no system/tools delta.
+        var assistant = new ChatMessage("a", ChatRole.Assistant, [new TextPart("reply")]);
+        var user = new ChatMessage("u", ChatRole.User, [new TextPart("again")]);
+        var expected = 1000 + TokenEstimator.EstimateMessage(assistant) + TokenEstimator.EstimateMessage(user);
+
+        var usage = second.Updates
+            .Where(u => u.GetProperty("sessionUpdate").GetString() == "usage_update")
+            .Select(u => u.GetProperty("used").GetInt64())
+            .ToList();
+        Assert.NotEmpty(usage);
+        Assert.Equal(expected, usage[0]);
+    }
+
+    [Fact]
+    public async Task CacheSuffixGuard_PureAppendSkipsAutoReduction_ButManualShakeRuns()
+    {
+        await using var h = await RealAcpHarness.StartAsync(TwoModelConfig);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var fileName = WriteBigFile(h, "big.txt", 60_000);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_read", "read", JsonSerializer.Serialize(new { path = fileName })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done1"));
+        await h.SendAsync(PromptJson(3, sid, "read big"));
+        var first = await h.ReadPromptResultAsync(3);
+        Assert.Equal("done1", first.Text);
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+
+        var filler = LargeText("RECENT-MARKER ", 160_000, 'f');
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done2"));
+        await h.SendAsync(PromptJson(4, sid, filler));
+        var second = await h.ReadPromptResultAsync(4);
+        Assert.Equal("done2", second.Text);
+
+        var log = SessionLogPath(h, sid);
+        Assert.DoesNotContain(ReadLogEntries(log), e => e.Type == "reduction");
+
+        await h.SendAsync(PromptJson(5, sid, "/shake"));
+        var shake = await h.ReadPromptResultAsync(5);
+        Assert.StartsWith("Shaken:", shake.Text);
+        Assert.Contains(ReadLogEntries(log), e => e.Type == "reduction");
+    }
+
+    [Fact]
+    public async Task AutoReduction_RunsAfterModelSwitchWhenPrefixContextChanged()
+    {
+        await using var h = await RealAcpHarness.StartAsync(TwoModelConfig);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var fileName = WriteBigFile(h, "big.txt", 60_000);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_read", "read", JsonSerializer.Serialize(new { path = fileName })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done1"));
+        await h.SendAsync(PromptJson(3, sid, "read big"));
+        Assert.Equal("done1", (await h.ReadPromptResultAsync(3)).Text);
+
+        var filler = LargeText("RECENT-MARKER ", 160_000, 'f');
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done2"));
+        await h.SendAsync(PromptJson(4, sid, filler));
+        Assert.Equal("done2", (await h.ReadPromptResultAsync(4)).Text);
+
+        var log = SessionLogPath(h, sid);
+        Assert.DoesNotContain(ReadLogEntries(log), e => e.Type == "reduction");
+
+        await h.SendAsync(PromptJson(5, sid, "/model fake/b"));
+        var switched = await h.ReadPromptResultAsync(5);
+        Assert.Equal("Model set to fake/b.", switched.Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done3"));
+        await h.SendAsync(PromptJson(6, sid, "final question"));
+        var third = await h.ReadPromptResultAsync(6);
+        Assert.Equal("done3", third.Text);
+
+        var reductions = ReadLogEntries(log).Where(e => e.Type == "reduction").ToList();
+        Assert.Contains(reductions, e => e.Root.GetProperty("kind").GetString() == "prune");
+        Assert.Contains("Output stored at", h.ModelServer.Requests[^1].Body);
+    }
+
+    [Fact]
+    public async Task ShakePresets_16kProtectsMoreThan4k_AndInvalidModeErrors()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        var fileName = WriteBigFile(h, "medium.txt", 32_000);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_read", "read", JsonSerializer.Serialize(new { path = fileName })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done1"));
+        await h.SendAsync(PromptJson(3, sid, "read medium"));
+        Assert.Equal("done1", (await h.ReadPromptResultAsync(3)).Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done2"));
+        await h.SendAsync(PromptJson(4, sid, LargeText("FILLER ", 60_000, 'f')));
+        Assert.Equal("done2", (await h.ReadPromptResultAsync(4)).Text);
+
+        await h.SendAsync(PromptJson(5, sid, "/shake 16k"));
+        var protect16k = await h.ReadPromptResultAsync(5);
+        Assert.StartsWith("Nothing to shake.", protect16k.Text);
+
+        var log = SessionLogPath(h, sid);
+        Assert.DoesNotContain(ReadLogEntries(log), e => e.Type == "reduction");
+
+        await h.SendAsync(PromptJson(6, sid, "/shake 4k"));
+        var protect4k = await h.ReadPromptResultAsync(6);
+        Assert.StartsWith("Shaken:", protect4k.Text);
+        Assert.Contains(ReadLogEntries(log), e => e.Type == "reduction");
+
+        await h.SendAsync(PromptJson(7, sid, "/shake bogus"));
+        var invalid = await h.ReadPromptResultAsync(7);
+        Assert.Contains("Unknown shake mode", invalid.Text);
+        Assert.Contains("[elide|images|thinking|16k|4k]", invalid.Text);
+    }
+
+    [Fact]
+    public async Task IdleFlush_TriggersOnceAfter30Minutes_AndRecomputesFallback()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        await using var h = await RealAcpHarness.StartAsync(timeProvider: time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok", promptTokens: 1000));
+        await h.SendAsync(PromptJson(3, sid, "hello"));
+        var turn = await h.ReadPromptResultAsync(3);
+        Assert.Equal("ok", turn.Text);
+
+        var anchored = runtime.EstimateCurrentContextTokens();
+        Assert.Equal(1000 + TokenEstimator.EstimateMessage(new ChatMessage("a", ChatRole.Assistant, [new TextPart("ok")])), anchored);
+
+        time.Advance(TimeSpan.FromMinutes(29));
+        Assert.False(runtime.MaybeFlushIdle());
+        Assert.Equal(anchored, runtime.EstimateCurrentContextTokens());
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        Assert.True(runtime.MaybeFlushIdle());
+        var flushed = runtime.EstimateCurrentContextTokens();
+        Assert.NotEqual(anchored, flushed);
+        Assert.True(flushed > 0);
+        Assert.False(runtime.MaybeFlushIdle());
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("again", promptTokens: 5000));
+        await h.SendAsync(PromptJson(4, sid, "next"));
+        var next = await h.ReadPromptResultAsync(4);
+        var usage = next.Updates
+            .Where(u => u.GetProperty("sessionUpdate").GetString() == "usage_update")
+            .Select(u => u.GetProperty("used").GetInt64())
+            .ToList();
+        Assert.NotEmpty(usage);
+        var anchoredNext = 1000
+            + TokenEstimator.EstimateMessage(new ChatMessage("a", ChatRole.Assistant, [new TextPart("ok")]))
+            + TokenEstimator.EstimateMessage(new ChatMessage("u", ChatRole.User, [new TextPart("next")]));
+        Assert.NotEqual(anchoredNext, usage[0]);
+    }
+
+    [Fact]
+    public async Task IdleCompaction_TriggersAfter300sAbove200kThreshold_Once()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "reservePercent": 15, "reserveMinTokens": 16384, "maxTokens": 690000, "preSummary": false }""");
+        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, LargeText("HUGE ", 900_000, 'h')));
+        var turn = await h.ReadPromptResultAsync(3);
+        Assert.Equal("ok", turn.Text);
+        Assert.True(runtime.EstimateCurrentContextTokens() >= 200_000, $"estimate={runtime.EstimateCurrentContextTokens()}");
+        Assert.Equal(1, h.ModelServer.Requests.Count);
+
+        time.Advance(TimeSpan.FromSeconds(299));
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(1, h.ModelServer.Requests.Count);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("IDLE-SUMMARY"));
+        Assert.True(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+
+        var compactions = ReadLogEntries(SessionLogPath(h, sid)).Where(e => e.Type == "compaction").ToList();
+        var comp = Assert.Single(compactions);
+        Assert.Equal("idle", comp.Root.GetProperty("method").GetString());
+        Assert.Equal("IDLE-SUMMARY", comp.Root.GetProperty("summary").GetString());
+
+        // Same idle window does not compact twice.
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+    }
+
+    [Fact]
+    public async Task IdleCompaction_BelowThreshold_DoesNotTrigger()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
+        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, "small prompt"));
+        Assert.Equal("ok", (await h.ReadPromptResultAsync(3)).Text);
+
+        time.Advance(TimeSpan.FromSeconds(301));
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(1, h.ModelServer.Requests.Count);
+    }
+
+    [Fact]
+    public async Task IdleCompaction_DoesNotRunWhileTurnActive()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
+        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, LargeText("HUGE ", 900_000, 'h')));
+        Assert.Equal("ok", (await h.ReadPromptResultAsync(3)).Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_wait", "shell", JsonSerializer.Serialize(new { command = "echo wait" })));
+        await h.SendAsync(PromptJson(4, sid, "run wait"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+
+        time.Advance(TimeSpan.FromSeconds(301));
+        Assert.True(runtime.IsTurnActive);
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+
+        await h.SendAsync(CancelJson(sid));
+        using var cancelled = await h.ReadUntilIdAsync(4);
+        Assert.Equal("cancelled", cancelled.RootElement.GetProperty("result").GetProperty("stopReason").GetString());
+        Assert.DoesNotContain(ReadLogEntries(SessionLogPath(h, sid)), e => e.Type == "compaction");
+    }
+
+    [Fact]
+    public async Task IdleCompaction_RespectsAutoCompactCooldown()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var config = LargeConfig(40_000, """{ "keepRecentTokens": 10000, "reservePercent": 10, "reserveMinTokens": 1000, "maxTokens": 100000, "preSummary": false }""");
+        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("first"));
+        await h.SendAsync(PromptJson(3, sid, "hello"));
+        Assert.Equal("first", (await h.ReadPromptResultAsync(3)).Text);
+
+        // Turn 2 exceeds the auto-compact trigger; the summary call fails (empty) and enters cooldown.
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse(""));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("second"));
+        await h.SendAsync(PromptJson(4, sid, LargeText("HUGE ", 160_000, 'h')));
+        Assert.Equal("second", (await h.ReadPromptResultAsync(4)).Text);
+
+        var requestsAfterTurn = h.ModelServer.Requests.Count;
+        Assert.Equal(3, requestsAfterTurn);
+        Assert.DoesNotContain(ReadLogEntries(SessionLogPath(h, sid)), e => e.Type == "compaction");
+
+        time.Advance(TimeSpan.FromSeconds(301));
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(requestsAfterTurn, h.ModelServer.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Dispose_CompletesPromptly_CancellingIdleBackgroundLoop()
+    {
+        var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, "hello"));
+        Assert.Equal("ok", (await h.ReadPromptResultAsync(3)).Text);
+
+        var sw = Stopwatch.StartNew();
+        await h.DisposeAsync();
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"dispose took {sw.Elapsed}");
+    }
+}

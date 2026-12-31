@@ -4,8 +4,8 @@
 
 单进程 `w8.exe`（.NET 10 NativeAOT，win-x64 起）：
 
-- `w8 acp`：作为 ACP server 在 stdio 上跑 JSON-RPC 2.0（NDJSON：一行一条 UTF-8）。被 Orca 以 omp 身份拉起。
-- 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`--version`（伪装成 omp 19.x）。
+- `w8 acp`：作为 ACP server 在 stdio 上跑 JSON-RPC 2.0（NDJSON：一行一条 UTF-8）。由 Orca 通过「自定义 ACP agent」注册拉起（通用 ACP 方言）。
+- 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`--version`（打印方言版本）。
 - 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。协议层采用**全双工异步消息环**（独立 reader loop + pending request map + cancellation），避免 `session/request_permission` 等待审批期间阻塞 `session/cancel` 导致死锁。
 - 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。
 
@@ -81,8 +81,8 @@
 
 - **主入口：ACP over stdio（`w8 acp`）**——NDJSON JSON-RPC 2.0，Orca 与任意 ACP 客户端均可直接拉起；核心逻辑与协议无关，全部在 `SessionManager`/`SessionRuntime` 里。
 - **Orca 接入**：
-  - 首选：Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
-  - omp 借壳（`agentCmdOverrides.omp`）已决定退役：Orca 自定义 ACP 走通用方言，不再需要 omp 专用 argv/方言特判；相关兼容代码列入清理项 T-0028。
+  - Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
+  - 方言实现：`Dialect/OrcaAcpDialect.cs`。不再提供 omp 借壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、`_meta.steering` / `_session/steering` 或 `planEndsReply` 等分支；`~/.omp/agent` 仅作为 Magpie 模型/MCP 配置的只读兼容输入保留。
 - **可选入口（不提供 TUI/GUI；MCP 套壳明确不做）**：
   - 本机 HTTP/SSE 入口（`w8 serve`，后续实现）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
   - 不把自身包装成 MCP server（不做的原因：agent 宿主本身已具备 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，无需再反向套一层）。
@@ -93,7 +93,7 @@
 ## 启动 / 宿主接口（Orca 侧，供参考）
 
 - 自定义 ACP：`command` + `args` 固定；不传 `--session-dir`，会话落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖）；模型切换走 `session/set_model`。
-- （历史）omp 壳：`omp acp [--plugin-dir ...] [--model ...]` 等，已不再维护；`~/.omp/agent` 只作为 Magpie 模型/MCP 配置的只读兼容输入，与 Orca 接入无关。
+- `~/.omp/agent` 只作为 Magpie 模型/MCP 配置的只读兼容输入，与 Orca 接入无关（`OmpCompatReader`）；不再有 omp 壳 argv 兼容。
 - 方言差异见 [Orca 兼容](./orca-compat.md)。
 
 ## 内存测量口径与预算

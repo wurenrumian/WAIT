@@ -5,6 +5,7 @@ using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Cli.Platform;
 using Wait.Cli.Providers;
+using Wait.Cli.Tools.Skills;
 
 namespace Wait.Cli.Tools.Builtin;
 
@@ -18,6 +19,7 @@ public sealed class ReadTool : ITool
 
     private readonly WaitConfig _config;
     private readonly IImageCodec _imageCodec;
+    private IReadOnlyList<SkillInfo>? _skills;
 
     public ReadTool(WaitConfig config, IImageCodec imageCodec)
     {
@@ -97,6 +99,11 @@ public sealed class ReadTool : ITool
             return ToolArguments.Error("Argument 'limit' must be >= 1.");
         }
 
+        if (rawPath.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
+        {
+            return ReadSkill(rawPath, offset, limit, maxPageBytes, maxLineChars);
+        }
+
         if (rawPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
             return ReadLocalLog(invocation, rawPath, offset, limit, maxPageBytes, maxLineChars);
@@ -110,6 +117,55 @@ public sealed class ReadTool : ITool
             maxPageBytes,
             maxLineChars,
             ct).ConfigureAwait(false);
+    }
+
+    private ToolResult ReadSkill(
+        string rawPath,
+        int offset,
+        int limit,
+        int maxPageBytes,
+        int maxLineChars)
+    {
+        if (!PermissionEngine.TryParseSafeSkillUri(rawPath, out var name))
+        {
+            return ToolArguments.Error($"Invalid skill URI: {rawPath}");
+        }
+
+        var skills = _skills ??= SkillLoader.Discover(_config.Skills ?? []);
+        SkillInfo? match = null;
+        foreach (var skill in skills)
+        {
+            if (skill.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                match = skill;
+                break;
+            }
+        }
+
+        if (match is null)
+        {
+            return ToolArguments.Error($"Skill not found: {name}");
+        }
+
+        var body = SkillLoader.ReadSkillBody(match);
+        if (body is null)
+        {
+            return ToolArguments.Error($"Failed to read skill: {name}");
+        }
+
+        using var reader = new StringReader(body);
+        var (textResult, error) = FormatLines(reader, offset, limit, maxPageBytes, maxLineChars);
+        if (error is not null)
+        {
+            return ToolArguments.Error(error);
+        }
+
+        // Marker lets the output gate / reduction planner recognize protected skill content.
+        return new ToolResult(
+            $"<!-- skill:{match.Name} -->\n{textResult}",
+            IsError: false,
+            Kind: "read",
+            Locations: [new ToolLocation(match.SkillFilePath)]);
     }
 
     private static ToolResult ReadLocalLog(

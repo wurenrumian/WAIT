@@ -155,4 +155,23 @@ public sealed class ToolOutputTruncatorTests
         Assert.True(temp.Store.TryRead(result.Ref!, out var stored));
         Assert.Equal(raw, stored);
     }
+
+    [Fact]
+    public void Truncate_SkillResourceMarker_NeverTruncatesOrSpills()
+    {
+        using var temp = new TempOverflow();
+        var options = Defaults();
+        options.InlineMaxBytes = 100;
+        var truncator = new ToolOutputTruncator(options, temp.Store);
+        var raw = "<!-- skill:alpha -->\n" + string.Join('\n', Enumerable.Repeat(new string('s', 200), 100));
+
+        var result = truncator.Truncate(raw);
+
+        Assert.Equal(raw, result.Text);
+        Assert.Null(result.Ref);
+        Assert.False(result.Truncated);
+        Assert.Equal(Encoding.UTF8.GetByteCount(raw), result.OriginalBytes);
+        Assert.Equal(TokenEstimator.Estimate(raw), result.TokensAfter);
+        Assert.Equal(0, temp.Store.Count);
+    }
 }

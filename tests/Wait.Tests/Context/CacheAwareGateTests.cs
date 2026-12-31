@@ -130,4 +130,44 @@ public sealed class CacheAwareGateTests
         Assert.False(gate.ShouldRunAuto(within));
         Assert.True(gate.ShouldRunAuto(beyond));
     }
+
+    [Fact]
+    public void MinReductionSavingTokens_Is8000()
+    {
+        Assert.Equal(8000, CacheAwareGate.MinReductionSavingTokens);
+    }
+
+    [Fact]
+    public void ShouldRunAuto_PlannedSavingsBelowMinimum_SkipsEvenWhenCold()
+    {
+        var gate = new CacheAwareGate();
+        var input = new CacheGateInput(
+            Now,
+            LastModelRequestAt: null,
+            ModelOrSystemChanged: true,
+            CurrentTokens: 180_000,
+            ContextWindow: 200_000,
+            LastReductionAt: null,
+            PlannedSavingsTokens: CacheAwareGate.MinReductionSavingTokens - 1);
+
+        Assert.False(gate.ShouldRunAuto(input));
+        Assert.True(gate.ShouldRunAuto(input with { PlannedSavingsTokens = CacheAwareGate.MinReductionSavingTokens }));
+    }
+
+    [Fact]
+    public void ShouldRunAuto_PreviousReductionSavedBelowMinimum_Skips()
+    {
+        var gate = new CacheAwareGate();
+        var input = new CacheGateInput(
+            Now,
+            LastModelRequestAt: Now.AddMinutes(-10),
+            ModelOrSystemChanged: false,
+            CurrentTokens: 10_000,
+            ContextWindow: 200_000,
+            LastReductionAt: Now.AddMinutes(-10),
+            LastReductionSavedTokens: CacheAwareGate.MinReductionSavingTokens - 1);
+
+        Assert.False(gate.ShouldRunAuto(input));
+        Assert.True(gate.ShouldRunAuto(input with { LastReductionSavedTokens = CacheAwareGate.MinReductionSavingTokens }));
+    }
 }

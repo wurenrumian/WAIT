@@ -15,10 +15,10 @@ tags: [feature-matrix, roadmap]
 | `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` | ✅ | Orca 方言已适配 | T-0001 |
 | `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always` | T-0010 |
 | Orca 自定义 ACP agent 注册（`customAcpAgents`，不再借壳 omp） | 🟡 | 服务端 schema 已确认；实机注册/黄金帧待验证 | T-0001 |
-| omp 借壳模式（argv `--plugin-dir` 等、`_session/steering`、`planEndsReply`） | ❌ | 退役，待清理残留代码/文档 | T-0028 |
+| omp 借壳模式（argv `--plugin-dir` 等、`_session/steering`、`planEndsReply`） | ❌ | 已退役并清理（T-0028） | T-0028 |
 | 流式 `compaction_update` / `compaction_summary_chunk` | ✅ | 对应 omp `qwC` 回执 | T-0014 |
 | 实时 `usage_update`（回合中按模型 step/工具结果/compaction 推送，Orca 即时刷新 `context.usage`） | ✅ | 值不变去重；`used` 含 cache；窗口取 `ContextWindow` | T-0037 |
-| `_session/steering` live steering | ❌ | 仅 omp 方言需要；通用 ACP 用 `session/cancel` + 新 prompt | T-0028 |
+| `_session/steering` live steering | ❌ | omp 专用；已删除，未知方法返回 -32601；通用 ACP 用 `session/cancel` + 新 prompt | T-0028 |
 | `w8 serve`（HTTP/SSE 入口：`POST /rpc` + `GET /events`，loopback + bearer） | ⬜ | 已记入后续计划 | T-0020 |
 | `w8 mcp`（把 WAIT 套成 MCP server） | ❌ | 用户否决：agent 宿主已有 MCP | — |
 | ACP Registry 打包 / 跨平台入口 | ⬜ | v1 | T-0016 |
@@ -67,8 +67,8 @@ tags: [feature-matrix, roadmap]
 | 后台预摘要（80% 预警、下轮零模型接入） | ✅ | | T-0014 |
 | 压缩切点不拆 `tool_use`/`tool_result` + split-turn 双摘要 + 落盘前配对校验 | ✅ | `Context/CompactionPlanner.cs`；切点/配对/回退测试 | T-0022 |
 | 溢出/length 恢复、压缩进度门与冷却、摘要分窗折叠/`<previous-summary>`/输出上限、`<files>` 段 | ✅ | `Context/SummaryBuilder.cs` + `SessionRuntime` 恢复路径 | T-0026 |
-| provider usage 锚定估算 + 逐轮 supersede/useless 缓存后缀守卫（≤8k）+ 空闲 30min flush | ⬜ | | T-0025 |
-| shake 增强（fence/大入参折叠、相关性评分、16k/4k 预设）、`skill://` 读保护、idle compaction（200k/300s） | ⬜ | | T-0027 |
+| provider usage 锚定估算 + 逐轮 supersede/useless 缓存后缀守卫（≤8k）+ 空闲 30min flush | ✅ | `Context/ContextTokenEstimator.cs`、`CacheSuffixGuard`、`CacheAwareGate.MinReductionSavingTokens`、`TimeProvider` 注入 | T-0025 |
+| shake 增强（fence/大入参折叠、相关性评分、16k/4k 预设）、`skill://` 读保护、idle compaction（200k/300s） | ✅ | `ReductionPlanner`、`ReductionReplayer`、`ToolOutputTruncator`、`ReadTool` skill://、`SessionRuntime` idle compaction | T-0027 |
 | omp 专有上下文机制（`context_notes`/`new_context`/`history://full`/snapcompact/spotlight/remote/tree） | ❌ | 只搬机制不搬工具/路由 | — |
 
 ## 5. 会话

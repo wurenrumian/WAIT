@@ -28,9 +28,6 @@ public sealed class SystemPromptBuilderTests : IDisposable
         }
     }
 
-    private static SessionLaunchContext Launch(string? appendFile = null) =>
-        new([], [], null, appendFile, null);
-
     private static ShellPlan Shell(string kind) => new(kind, kind, [], 120000);
 
     [Fact]
@@ -38,9 +35,6 @@ public sealed class SystemPromptBuilderTests : IDisposable
     {
         var cwd = Path.Combine(_tempRoot, "project");
         Directory.CreateDirectory(cwd);
-        var appendFile = Path.Combine(_tempRoot, "append.md");
-        File.WriteAllText(appendFile, "Appended rules body");
-
         var config = new WaitConfig
         {
             DefaultAgent = "build",
@@ -60,7 +54,6 @@ public sealed class SystemPromptBuilderTests : IDisposable
 
         var prompt = SystemPromptBuilder.Build(
             config,
-            Launch(appendFile),
             cwd,
             Shell("git-bash"),
             skills,
@@ -80,7 +73,6 @@ public sealed class SystemPromptBuilderTests : IDisposable
         Assert.Contains("write", prompt);
 
         Assert.Contains("# Agent instructions\n\nAgent rules body", prompt);
-        Assert.Contains("# Appended system prompt\n\nAppended rules body", prompt);
         Assert.Contains("SKILL.md", prompt);
         Assert.Contains("- alpha: Alpha skill（skill: alpha）", prompt);
         Assert.Contains("# MCP servers", prompt);
@@ -90,21 +82,19 @@ public sealed class SystemPromptBuilderTests : IDisposable
 
         var baseIndex = prompt.IndexOf("You are WAIT", StringComparison.Ordinal);
         var agentIndex = prompt.IndexOf("# Agent instructions", StringComparison.Ordinal);
-        var appendIndex = prompt.IndexOf("# Appended system prompt", StringComparison.Ordinal);
         var skillsIndex = prompt.IndexOf("# Skills", StringComparison.Ordinal);
         var mcpIndex = prompt.IndexOf("# MCP servers", StringComparison.Ordinal);
         var commandsIndex = prompt.IndexOf("# Commands", StringComparison.Ordinal);
 
         Assert.True(baseIndex >= 0);
         Assert.True(baseIndex < agentIndex);
-        Assert.True(agentIndex < appendIndex);
-        Assert.True(appendIndex < skillsIndex);
+        Assert.True(agentIndex < skillsIndex);
         Assert.True(skillsIndex < mcpIndex);
         Assert.True(mcpIndex < commandsIndex);
 
         Assert.Equal(prompt.Trim(), prompt);
         Assert.DoesNotContain("\n\n\n", prompt);
-        Assert.Equal(prompt, SystemPromptBuilder.Build(config, Launch(appendFile), cwd, Shell("git-bash"), skills, new List<string> { "magpie", "github" }, commands));
+        Assert.Equal(prompt, SystemPromptBuilder.Build(config, cwd, Shell("git-bash"), skills, new List<string> { "magpie", "github" }, commands));
     }
 
     [Theory]
@@ -116,7 +106,6 @@ public sealed class SystemPromptBuilderTests : IDisposable
     {
         var prompt = SystemPromptBuilder.Build(
             new WaitConfig(),
-            Launch(),
             _tempRoot,
             Shell(kind),
             [],
@@ -137,7 +126,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
         File.WriteAllText(Path.Combine(parent, "WAIT.md"), "Parent wait text");
         File.WriteAllText(Path.Combine(cwd, "AGENTS.md"), "Cwd agents text");
 
-        var withCwd = SystemPromptBuilder.Build(new WaitConfig(), Launch(), cwd, Shell("pwsh"), [], []);
+        var withCwd = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], []);
 
         Assert.Contains("# AGENTS.md (AGENTS.md)", withCwd);
         Assert.Contains("Cwd agents text", withCwd);
@@ -145,7 +134,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
         Assert.DoesNotContain("Parent wait text", withCwd);
 
         File.Delete(Path.Combine(cwd, "AGENTS.md"));
-        var fromParent = SystemPromptBuilder.Build(new WaitConfig(), Launch(), cwd, Shell("pwsh"), [], []);
+        var fromParent = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], []);
 
         Assert.Contains("# AGENTS.md (../AGENTS.md)", fromParent);
         Assert.Contains("Parent agents text", fromParent);
@@ -178,7 +167,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
             },
         };
 
-        var prompt = SystemPromptBuilder.Build(config, Launch(), cwd, Shell("cmd"), [], []);
+        var prompt = SystemPromptBuilder.Build(config, cwd, Shell("cmd"), [], []);
 
         Assert.Contains("Agents block", prompt);
         Assert.Contains("Guide block", prompt);
@@ -218,36 +207,18 @@ public sealed class SystemPromptBuilderTests : IDisposable
             },
         };
 
-        var planned = SystemPromptBuilder.Build(config, Launch(), _tempRoot, Shell("pwsh"), [], []);
+        var planned = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
         Assert.Contains("# Agent instructions\n\nPlan system", planned);
         Assert.DoesNotContain("Build system", planned);
 
         config.DefaultAgent = null;
-        var defaulted = SystemPromptBuilder.Build(config, Launch(), _tempRoot, Shell("pwsh"), [], []);
+        var defaulted = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
         Assert.Contains("# Agent instructions\n\nBuild system", defaulted);
         Assert.DoesNotContain("Plan system", defaulted);
 
         config.DefaultAgent = "empty";
-        var empty = SystemPromptBuilder.Build(config, Launch(), _tempRoot, Shell("pwsh"), [], []);
+        var empty = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
         Assert.DoesNotContain("# Agent instructions", empty);
-    }
-
-    [Fact]
-    public void Build_AppendSystemPromptMissingOrEmptyIsIgnored()
-    {
-        var missing = Path.Combine(_tempRoot, "does-not-exist.md");
-        var prompt = SystemPromptBuilder.Build(new WaitConfig(), Launch(missing), _tempRoot, Shell("pwsh"), [], []);
-        Assert.DoesNotContain("# Appended system prompt", prompt);
-
-        var emptyFile = Path.Combine(_tempRoot, "empty.md");
-        File.WriteAllText(emptyFile, "   \n");
-        var emptyPrompt = SystemPromptBuilder.Build(new WaitConfig(), Launch(emptyFile), _tempRoot, Shell("pwsh"), [], []);
-        Assert.DoesNotContain("# Appended system prompt", emptyPrompt);
-
-        var realFile = Path.Combine(_tempRoot, "append.txt");
-        File.WriteAllText(realFile, "Extra append instructions");
-        var appended = SystemPromptBuilder.Build(new WaitConfig(), Launch(realFile), _tempRoot, Shell("pwsh"), [], []);
-        Assert.Contains("# Appended system prompt\n\nExtra append instructions", appended);
     }
 
     [Fact]
@@ -264,7 +235,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
             new("huge", "Huge skill summary", skillDir, skillFile),
         };
 
-        var prompt = SystemPromptBuilder.Build(new WaitConfig(), Launch(), _tempRoot, Shell("pwsh"), skills, []);
+        var prompt = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), skills, []);
 
         Assert.Contains("- huge: Huge skill summary（skill: huge）", prompt);
         Assert.DoesNotContain(bodyMarker, prompt);
@@ -272,7 +243,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
         Assert.DoesNotContain("# MCP servers", prompt);
         Assert.DoesNotContain("# Commands", prompt);
 
-        var minimal = SystemPromptBuilder.Build(new WaitConfig(), Launch(), _tempRoot, Shell("pwsh"), [], [], []);
+        var minimal = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), [], [], []);
         Assert.DoesNotContain("# Skills", minimal);
         Assert.DoesNotContain("# MCP servers", minimal);
         Assert.DoesNotContain("# Commands", minimal);

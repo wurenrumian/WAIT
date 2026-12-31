@@ -16,7 +16,6 @@ public static class SystemPromptBuilder
 
     public static string Build(
         WaitConfig config,
-        SessionLaunchContext launch,
         string cwd,
         ShellPlan shell,
         IReadOnlyList<SkillInfo> skills,
@@ -40,12 +39,6 @@ public static class SystemPromptBuilder
         if (agentSection is not null)
         {
             sections.Add(agentSection);
-        }
-
-        var appendSection = BuildAppendedSection(launch);
-        if (appendSection is not null)
-        {
-            sections.Add(appendSection);
         }
 
         if (skills is { Count: > 0 })
@@ -235,30 +228,6 @@ public static class SystemPromptBuilder
         }
 
         return null;
-    }
-
-    private static string? BuildAppendedSection(SessionLaunchContext? launch)
-    {
-        var path = launch?.AppendSystemPromptFile;
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            var text = File.ReadAllText(path).Trim();
-            return text.Length == 0 ? null : $"# Appended system prompt\n\n{text}";
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return null;
-        }
     }
 
     private static string BuildSkillsSection(IReadOnlyList<SkillInfo> skills)

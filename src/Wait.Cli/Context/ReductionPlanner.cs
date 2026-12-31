@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Providers;
@@ -20,10 +21,19 @@ public enum ShakeMode
 public sealed class ReductionPlanner
 {
     private const long AutoProtectRecentTokens = 40000;
-    private const long AutoMinSavingsTokens = 20000;
+    private const long AutoMinSavingsTokens = CacheAwareGate.MinReductionSavingTokens;
     private const long PruneThresholdTokens = 2000;
     private const long AutoMinToolResultTokens = 50;
     private const string ElideReplacement = "[Uneventful result elided]";
+
+    /// <summary>Tool-call arguments larger than this many UTF-8 bytes are folded in elide mode.</summary>
+    public const int ToolArgsElideThresholdBytes = 2000;
+
+    /// <summary>Fenced code blocks larger than this many UTF-8 bytes are folded in elide mode.</summary>
+    public const int FenceElideThresholdBytes = 4000;
+
+    /// <summary>Bytes kept at the head and tail of a folded fenced code block.</summary>
+    public const int FenceKeepBytes = 1000;
 
     private static readonly string[] PathKeys = ["path", "filePath", "file_path", "file"];
 
@@ -272,6 +282,62 @@ public sealed class ReductionPlanner
             }
         }
 
+        // Phase 2b: oversized fenced code blocks inside tool results (elide / all modes).
+        if (mode is ShakeMode.All or ShakeMode.Elide)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var message = messages[i];
+                if (message.Role != ChatRole.Tool || !CanPlan(i))
+                {
+                    continue;
+                }
+
+                if (auto && IsAutoSkippedTool(message, usesByCallId))
+                {
+                    continue;
+                }
+
+                var content = CollectToolContents(message);
+                var folded = FoldLargeFences(content);
+                if (folded is null)
+                {
+                    continue;
+                }
+
+                AddToolReplacement(i, "fence", folded);
+            }
+        }
+
+        // Phase 2c: oversized tool-call arguments on assistant messages (elide / all modes).
+        if (mode is ShakeMode.All or ShakeMode.Elide)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var message = messages[i];
+                if (message.Role != ChatRole.Assistant || !CanPlan(i))
+                {
+                    continue;
+                }
+
+                if (!HasOversizedToolArgs(message))
+                {
+                    continue;
+                }
+
+                planned.Add(new PlannedReduction
+                {
+                    MessageIndex = i,
+                    Kind = "toolArgs",
+                    TargetId = message.Id,
+                    DropPartKinds = ["toolArguments"],
+                    TokensBefore = TokenEstimator.EstimateMessage(message),
+                    TokensAfter = EstimateAfterToolArgsFold(message),
+                });
+                plannedIds.Add(message.Id);
+            }
+        }
+
         // Phase 3: old thinking on completed assistant turns (no tool_use in the message).
         if (mode is ShakeMode.All or ShakeMode.Thinking)
         {
@@ -347,6 +413,17 @@ public sealed class ReductionPlanner
             {
                 return [];
             }
+
+            // Rank old messages by lexical overlap with the latest user message + recency; least
+            // relevant / oldest candidates are rewritten first. Manual shake keeps phase order.
+            var userTerms = CollectLatestUserTerms(messages);
+            planned.Sort((left, right) =>
+            {
+                var leftScore = RelevanceScore(messages[left.MessageIndex], userTerms, left.MessageIndex, count);
+                var rightScore = RelevanceScore(messages[right.MessageIndex], userTerms, right.MessageIndex, count);
+                var compare = leftScore.CompareTo(rightScore);
+                return compare != 0 ? compare : left.MessageIndex.CompareTo(right.MessageIndex);
+            });
         }
 
         var entries = new List<ReductionEntry>(planned.Count);
@@ -533,17 +610,39 @@ public sealed class ReductionPlanner
 
     private static bool IsProtectedToolMessage(ChatMessage message, Dictionary<string, ToolUsePart>? usesByCallId)
     {
-        if (message.Role != ChatRole.Tool || usesByCallId is null)
+        if (message.Role != ChatRole.Tool)
         {
             return false;
         }
 
         foreach (var part in message.Parts)
         {
-            if (part is ToolResultPart result
-                && !string.IsNullOrEmpty(result.CallId)
-                && usesByCallId.TryGetValue(result.CallId, out var use)
-                && IsProtectedToolName(use.Name))
+            if (part is not ToolResultPart result)
+            {
+                continue;
+            }
+
+            // skill:// resources (read tool output carrying the skill marker) are never folded.
+            if ((result.Content ?? string.Empty).TrimStart().StartsWith("<!-- skill:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (usesByCallId is null
+                || string.IsNullOrEmpty(result.CallId)
+                || !usesByCallId.TryGetValue(result.CallId, out var use))
+            {
+                continue;
+            }
+
+            if (IsProtectedToolName(use.Name))
+            {
+                return true;
+            }
+
+            if (string.Equals(use.Name, "read", StringComparison.OrdinalIgnoreCase)
+                && TryGetPathArgument(use.ArgumentsJson) is { } path
+                && path.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -750,6 +849,253 @@ public sealed class ReductionPlanner
         }
 
         return total;
+    }
+
+    private static bool HasOversizedToolArgs(ChatMessage message)
+    {
+        foreach (var part in message.Parts)
+        {
+            if (part is ToolUsePart use
+                && Encoding.UTF8.GetByteCount(use.ArgumentsJson ?? string.Empty) > ToolArgsElideThresholdBytes)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Builds the marker replacing oversized tool-call arguments.</summary>
+    public static string FormatOmittedToolArgs(int bytes) => $"[tool args omitted: {bytes} bytes]";
+
+    /// <summary>Folds fenced code blocks larger than <see cref="FenceElideThresholdBytes"/> to head+marker+tail.</summary>
+    public static string? FoldLargeFences(string content)
+    {
+        if (string.IsNullOrEmpty(content) || content.IndexOf("```", StringComparison.Ordinal) < 0)
+        {
+            return null;
+        }
+
+        StringBuilder? builder = null;
+        var copiedUntil = 0;
+        var position = 0;
+        while (position < content.Length)
+        {
+            var lineStart = position;
+            var lineEnd = content.IndexOf('\n', position);
+            var next = lineEnd < 0 ? content.Length : lineEnd + 1;
+            var line = lineEnd < 0 ? content[lineStart..] : content[lineStart..lineEnd];
+            var trimmed = line.TrimStart();
+            if (!trimmed.StartsWith("```", StringComparison.Ordinal))
+            {
+                position = next;
+                continue;
+            }
+
+            // Opening fence: find the closing fence line (a line starting with ``` after the opener).
+            var blockEnd = -1;
+            var scan = next;
+            while (scan < content.Length)
+            {
+                var closeEnd = content.IndexOf('\n', scan);
+                var closeNext = closeEnd < 0 ? content.Length : closeEnd + 1;
+                var closeLine = closeEnd < 0 ? content[scan..] : content[scan..closeEnd];
+                if (closeLine.TrimStart().StartsWith("```", StringComparison.Ordinal))
+                {
+                    blockEnd = closeNext;
+                    break;
+                }
+
+                scan = closeNext;
+            }
+
+            if (blockEnd < 0)
+            {
+                break;
+            }
+
+            var block = content[lineStart..blockEnd];
+            var blockBytes = Encoding.UTF8.GetByteCount(block);
+            if (blockBytes > FenceElideThresholdBytes)
+            {
+                var head = Utf8Prefix(block, FenceKeepBytes, out var headBytes);
+                var tail = Utf8Suffix(block, FenceKeepBytes, out var tailBytes);
+                var elided = blockBytes - headBytes - tailBytes;
+                builder ??= new StringBuilder(content.Length);
+                builder.Append(content, copiedUntil, lineStart - copiedUntil);
+                builder.Append(head);
+                builder.Append("[… ").Append(elided).Append(" bytes elided …]");
+                builder.Append(tail);
+                copiedUntil = blockEnd;
+            }
+
+            position = blockEnd;
+        }
+
+        if (builder is null)
+        {
+            return null;
+        }
+
+        builder.Append(content, copiedUntil, content.Length - copiedUntil);
+        return builder.ToString();
+    }
+
+    private static string Utf8Prefix(string text, int maxBytes, out int consumedBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(text) <= maxBytes)
+        {
+            consumedBytes = Encoding.UTF8.GetByteCount(text);
+            return text;
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var end = maxBytes;
+        while (end > 0 && end < bytes.Length && (bytes[end] & 0xC0) == 0x80)
+        {
+            end--;
+        }
+
+        consumedBytes = end;
+        return Encoding.UTF8.GetString(bytes, 0, end);
+    }
+
+    private static string Utf8Suffix(string text, int maxBytes, out int consumedBytes)
+    {
+        var all = Encoding.UTF8.GetBytes(text);
+        if (all.Length <= maxBytes)
+        {
+            consumedBytes = all.Length;
+            return text;
+        }
+
+        var start = all.Length - maxBytes;
+        while (start < all.Length && (all[start] & 0xC0) == 0x80)
+        {
+            start++;
+        }
+
+        consumedBytes = all.Length - start;
+        return Encoding.UTF8.GetString(all, start, all.Length - start);
+    }
+
+    private static long EstimateAfterToolArgsFold(ChatMessage message)
+    {
+        long total = 4;
+        foreach (var part in message.Parts)
+        {
+            if (part is ToolUsePart use)
+            {
+                var bytes = Encoding.UTF8.GetByteCount(use.ArgumentsJson ?? string.Empty);
+                var args = bytes > ToolArgsElideThresholdBytes ? FormatOmittedToolArgs(bytes) : use.ArgumentsJson;
+                total += TokenEstimator.Estimate(args) + TokenEstimator.Estimate(use.Name) + 8;
+            }
+            else
+            {
+                total += TokenEstimator.EstimatePart(part);
+            }
+        }
+
+        return total;
+    }
+
+    private static HashSet<string>? CollectLatestUserTerms(IReadOnlyList<ChatMessage> messages)
+    {
+        for (var i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i].Role == ChatRole.User)
+            {
+                var terms = ExtractTerms(messages[i]);
+                return terms.Count == 0 ? null : terms;
+            }
+        }
+
+        return null;
+    }
+
+    private static HashSet<string> ExtractTerms(ChatMessage message)
+    {
+        var terms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in message.Parts)
+        {
+            if (part is TextPart text)
+            {
+                AddTerms(terms, text.Text);
+            }
+        }
+
+        return terms;
+    }
+
+    private static void AddTerms(HashSet<string> terms, string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        var start = -1;
+        for (var i = 0; i <= text.Length; i++)
+        {
+            var isWord = i < text.Length && char.IsLetterOrDigit(text[i]);
+            if (isWord)
+            {
+                if (start < 0)
+                {
+                    start = i;
+                }
+            }
+            else if (start >= 0)
+            {
+                if (i - start >= 2)
+                {
+                    terms.Add(text[start..i].ToLowerInvariant());
+                }
+
+                start = -1;
+            }
+        }
+    }
+
+    private static double RelevanceScore(
+        ChatMessage message,
+        HashSet<string>? userTerms,
+        int index,
+        int count)
+    {
+        double recency = count <= 1 ? 1.0 : index / (double)(count - 1);
+        if (userTerms is null || userTerms.Count == 0)
+        {
+            return recency;
+        }
+
+        var messageTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in message.Parts)
+        {
+            switch (part)
+            {
+                case TextPart text:
+                    AddTerms(messageTerms, text.Text);
+                    break;
+                case ToolResultPart result:
+                    AddTerms(messageTerms, result.Content);
+                    break;
+                case ToolUsePart use:
+                    AddTerms(messageTerms, use.ArgumentsJson);
+                    break;
+            }
+        }
+
+        var overlap = 0;
+        foreach (var term in messageTerms)
+        {
+            if (userTerms.Contains(term))
+            {
+                overlap++;
+            }
+        }
+
+        return overlap * 2.0 + recency;
     }
 
     private static string NewId() => "red-" + Guid.NewGuid().ToString("N")[..8];

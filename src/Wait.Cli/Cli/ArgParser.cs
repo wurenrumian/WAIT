@@ -22,10 +22,6 @@ public static class ArgParser
 {
     public static ParsedCli Parse(string[] args)
     {
-        var pluginDirs = new List<string>();
-        string? sessionDir = null;
-        string? appendSystemPrompt = null;
-        string? model = null;
         string? traceFile = Environment.GetEnvironmentVariable("WAIT_TRACE_FILE");
         var traceStderr = false;
         var memoryJson = false;
@@ -34,7 +30,7 @@ public static class ArgParser
         {
             return new ParsedCli(
                 CliCommandKind.Help,
-                new SessionLaunchContext(args, pluginDirs, sessionDir, appendSystemPrompt, model),
+                new SessionLaunchContext(args),
                 traceFile,
                 traceStderr,
                 memoryJson);
@@ -80,30 +76,6 @@ public static class ArgParser
                 continue;
             }
 
-            if (TryConsumeOption(args, ref i, "--plugin-dir", out var pluginDir))
-            {
-                pluginDirs.Add(pluginDir);
-                continue;
-            }
-
-            if (TryConsumeOption(args, ref i, "--session-dir", out var sDir))
-            {
-                sessionDir = sDir;
-                continue;
-            }
-
-            if (TryConsumeOption(args, ref i, "--append-system-prompt", out var promptFile))
-            {
-                appendSystemPrompt = promptFile;
-                continue;
-            }
-
-            if (TryConsumeOption(args, ref i, "--model", out var m))
-            {
-                model = m;
-                continue;
-            }
-
             if (TryConsumeOption(args, ref i, "--trace-file", out var tf))
             {
                 traceFile = tf;
@@ -122,12 +94,12 @@ public static class ArgParser
                 continue;
             }
 
-            // Unknown flags (e.g. --no-update-check from Orca) are intentionally ignored.
+            // Unknown flags are ignored for forward compatibility with host launchers.
         }
 
         return new ParsedCli(
             kind,
-            new SessionLaunchContext(args, pluginDirs, sessionDir, appendSystemPrompt, model),
+            new SessionLaunchContext(args),
             traceFile,
             traceStderr,
             memoryJson);

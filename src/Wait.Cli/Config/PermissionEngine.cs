@@ -86,6 +86,34 @@ public sealed partial class PermissionEngine
         return int.TryParse(match.Groups[1].ValueSpan, out logNumber) && logNumber >= 0;
     }
 
+    /// <summary>Validates a skill://&lt;name&gt; resource URI (no path separators or traversal).</summary>
+    public static bool TryParseSafeSkillUri(string? resource, out string name)
+    {
+        name = string.Empty;
+        const string prefix = "skill://";
+        if (string.IsNullOrEmpty(resource) || !resource.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var raw = resource[prefix.Length..];
+        if (raw.Length == 0 || raw.Contains('/') || raw.Contains('\\') || raw.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var c in raw)
+        {
+            if (char.IsControl(c))
+            {
+                return false;
+            }
+        }
+
+        name = raw;
+        return true;
+    }
+
     public PermissionEffect Evaluate(string action, string resource)
     {
         action ??= string.Empty;
@@ -96,6 +124,15 @@ public sealed partial class PermissionEngine
             resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
             return TryParseSafeLocalLog(resource, out _)
+                ? PermissionEffect.Allow
+                : PermissionEffect.Deny;
+        }
+
+        // skill:// resource reads are resolved from discovered skills only.
+        if (action.Equals("read", StringComparison.OrdinalIgnoreCase) &&
+            resource.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
+        {
+            return TryParseSafeSkillUri(resource, out _)
                 ? PermissionEffect.Allow
                 : PermissionEffect.Deny;
         }
@@ -161,7 +198,8 @@ public sealed partial class PermissionEngine
             return PermissionEffect.Ask;
         }
 
-        if (path.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
+        if (path.StartsWith("local://", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
         {
             return PermissionEffect.Allow;
         }

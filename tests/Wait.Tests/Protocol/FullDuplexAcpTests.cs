@@ -167,8 +167,7 @@ public sealed class FullDuplexAcpTests
                 ],
                 McpServers: new Dictionary<string, OmpMcpEntry>());
 
-            var launch = new SessionLaunchContext(["acp"], [], null, null, null);
-            var sessions = new SessionManager(new OrcaOmpDialect(), compat, launch, _trace);
+            var sessions = new SessionManager(new OrcaAcpDialect(), compat, _trace);
             var peer = new JsonRpcPeer(_transport, _trace, sessions.HandleRequestAsync, sessions.HandleNotification);
             sessions.AttachPeer(peer);
             _peerTask = Task.Run(() => peer.RunAsync(_cts.Token));

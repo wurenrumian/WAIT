@@ -10,6 +10,53 @@ namespace Wait.Tests.Tools;
 public sealed class ReadToolTests
 {
     [Fact]
+    public async Task Read_SkillUri_ReturnsMarkerAndBody()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-read-skill-" + Guid.NewGuid().ToString("N"));
+        var skillDir = Path.Combine(root, "alpha");
+        Directory.CreateDirectory(skillDir);
+        File.WriteAllText(
+            Path.Combine(skillDir, "SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha skill\n---\nALPHA-BODY-LINE\nsecond line\n");
+        try
+        {
+            using var h = new ToolHarness(new WaitConfig
+            {
+                Skills = [root],
+                Shell = new ShellConfig { Kind = "auto", TimeoutMs = 15000 },
+                ToolOutput = new ToolOutputConfig(),
+                Images = new ImagesConfig(),
+            });
+
+            var result = await h.RunAsync("read", h.Args(("path", "skill://alpha")));
+
+            Assert.False(result.IsError);
+            Assert.StartsWith("<!-- skill:alpha -->\n", result.Output);
+            Assert.Contains("ALPHA-BODY-LINE", result.Output);
+            Assert.Contains("second line", result.Output);
+            Assert.Equal(Path.Combine(skillDir, "SKILL.md"), Assert.Single(result.Locations!).Path);
+
+            var missing = await h.RunAsync("read", h.Args(("path", "skill://nope")));
+            Assert.True(missing.IsError);
+            Assert.Contains("Skill not found", missing.Output);
+
+            var bad = await h.RunAsync("read", h.Args(("path", "skill://../escape")));
+            Assert.True(bad.IsError);
+            Assert.Contains("Invalid skill URI", bad.Output);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
     public async Task Read_RelativePath_ReturnsNumberedLinesAndLocation()
     {
         using var h = new ToolHarness();

@@ -48,6 +48,14 @@ public sealed class ToolOutputTruncator
         }
 
         var tokensBefore = TokenEstimator.Estimate(rawOutput);
+
+        // skill:// resource bodies are never truncated or spilled.
+        if (rawOutput.StartsWith("<!-- skill:", StringComparison.Ordinal))
+        {
+            var skillBytes = Encoding.UTF8.GetByteCount(rawOutput);
+            return new TruncatedOutput(rawOutput, null, false, skillBytes, tokensBefore, tokensBefore);
+        }
+
         var bytes = Encoding.UTF8.GetBytes(rawOutput);
         var originalBytes = bytes.LongLength;
         var clamped = ClampLines(rawOutput, _maxLineChars);

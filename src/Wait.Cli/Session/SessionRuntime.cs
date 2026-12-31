@@ -23,6 +23,10 @@ public sealed class SessionRuntime : IAsyncDisposable
     private const int MaxRequestImages = 8;
     private const int MaxIncompleteRecoveries = 3;
     private const int AutoCompactCooldownSteps = 3;
+    private static readonly TimeSpan IdleFlushTimeout = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan IdleCompactTimeout = TimeSpan.FromSeconds(300);
+    private static readonly TimeSpan IdleTickInterval = TimeSpan.FromSeconds(60);
+    private const long IdleCompactThresholdTokens = 200_000;
 
     private readonly SessionServices _svc;
     private readonly SessionManager _manager;
@@ -37,13 +41,21 @@ public sealed class SessionRuntime : IAsyncDisposable
     private readonly CacheAwareGate _gate;
     private readonly List<ReductionEntry> _reductions;
     private readonly string _systemPrompt;
+    private readonly long _systemEstimateTokens;
+    private readonly TimeProvider _time;
     private readonly Lock _turnLock = new();
-    private readonly Lock _steerLock = new();
-    private readonly Queue<string> _steerQueue = new();
+    private readonly CancellationTokenSource _idleCts = new();
 
     private CancellationTokenSource? _activeTurnCts;
-    private SteerPhase _steerPhase = SteerPhase.Idle;
-    private bool _steerCancelled;
+    private Task? _idleTask;
+    private UsageAnchor? _usageAnchor;
+    private int _contextEpoch;
+    private List<MessageFingerprint>? _lastRequestFingerprints;
+    private int _lastRequestEpoch = -1;
+    private long? _lastAutoReductionSavedTokens;
+    private DateTimeOffset _lastActivityAt;
+    private DateTimeOffset? _lastFlushActivityAt;
+    private DateTimeOffset? _lastIdleCompactRequestAt;
     private ResolvedModel? _model;
     private string _modelId = string.Empty;
     private string? _effort;
@@ -130,16 +142,19 @@ public sealed class SessionRuntime : IAsyncDisposable
         _images = new ImagePipeline(services.Config.Images!, services.ImageCodec, _overflow);
         _planner = new ReductionPlanner(services.Config, _overflow);
         _gate = new CacheAwareGate();
+        _time = services.TimeProvider ?? TimeProvider.System;
         _reductions = [.. store.Reductions];
         _systemPrompt = SystemPromptBuilder.Build(
             services.Config,
-            services.Launch,
             Cwd,
             services.Shell,
             services.Skills,
             mcp?.ServerNames ?? [],
             services.Commands);
-        _estimatedTokens = TokenEstimator.Estimate(_systemPrompt);
+        _systemEstimateTokens = TokenEstimator.Estimate(_systemPrompt);
+        _estimatedTokens = _systemEstimateTokens;
+        _lastActivityAt = _time.GetUtcNow();
+        _idleTask = Task.Run(RunIdleLoopAsync);
     }
 
     public bool TrySetModel(string selector)
@@ -154,6 +169,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         if (changed)
         {
             _modelOrSystemChanged = true;
+            InvalidateContextAnchor();
             CancelPreSummary(clearCache: true);
         }
 
@@ -162,6 +178,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         if (changed || !string.Equals(_store.Header.Model, match.Id, StringComparison.OrdinalIgnoreCase))
         {
             _store.AppendModelChange(match.Id, _effort);
+            MarkActivity();
         }
 
         return true;
@@ -248,7 +265,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     {
         yield return new AcpCommandInfo("model", "Show or switch the current model");
         yield return new AcpCommandInfo("context", "Show context window usage");
-        yield return new AcpCommandInfo("shake", "Elide stale context: /shake [elide|images|thinking]");
+        yield return new AcpCommandInfo("shake", "Elide stale context: /shake [elide|images|thinking|16k|4k]");
         yield return new AcpCommandInfo("compact", "Summarize older turns: /compact [focus]");
         foreach (var command in _svc.Commands)
         {
@@ -260,7 +277,10 @@ public sealed class SessionRuntime : IAsyncDisposable
         List<AcpContentBlock> promptBlocks,
         CancellationToken ct)
     {
-        BeginSteerWindow();
+        // Lazy idle maintenance for direct callers (the manager also checks before a turn starts).
+        MaybeFlushIdle();
+        await MaybeRunIdleCompactionAsync(ct).ConfigureAwait(false);
+
         var promptText = ExtractPromptText(promptBlocks).Trim();
         var promptImages = ExtractImages(promptBlocks);
         if (promptImages.Count > 0)
@@ -269,6 +289,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
 
         _store.AppendUserMessage(promptText, ToSessionImages(promptImages));
+        MarkActivity();
         _estimatedTokens += TokenEstimator.Estimate(promptText) + promptImages.Count * 1024;
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
@@ -316,7 +337,6 @@ public sealed class SessionRuntime : IAsyncDisposable
             }
         }
 
-        FinishSteering();
         cts.Dispose();
     }
 
@@ -327,114 +347,183 @@ public sealed class SessionRuntime : IAsyncDisposable
             _activeTurnCts?.Cancel();
         }
 
-        CancelSteering();
         CancelPreSummary(clearCache: true);
     }
 
-    // ---------------- live steering (Orca _session/steering) ----------------
+    public bool IsTurnActive
+    {
+        get
+        {
+            lock (_turnLock)
+            {
+                return _activeTurnCts is not null;
+            }
+        }
+    }
+
+    // ---------------- context estimation / idle maintenance ----------------
 
     /// <summary>
-    /// Accepts a steer message for the ongoing turn only when the turn is guaranteed to issue another
-    /// model request afterwards (tool call streamed / tools executing). Returns <c>injected</c> or
-    /// <c>promptRequired</c>; a rejected steer is neither queued nor persisted.
+    /// Current prompt token estimate: latest provider usage anchor plus estimated appended messages,
+    /// or the full heuristic estimate when no valid anchor exists.
     /// </summary>
-    public string TrySteer(string text)
+    public long EstimateCurrentContextTokens()
     {
-        if (string.IsNullOrWhiteSpace(text))
+        var view = BuildViewMessages();
+        return ContextTokenEstimator.Estimate(view, _systemPrompt, ToolsEstimateTokens(), _usageAnchor, _contextEpoch);
+    }
+
+    /// <summary>
+    /// Idle flush: after 30 minutes without activity on an idle session, drop the pre-summary cache
+    /// and the stale usage anchor so the next turn recomputes its estimate from scratch.
+    /// </summary>
+    public bool MaybeFlushIdle() => FlushIdleCore(ignoreActiveTurn: false);
+
+    /// <summary>Entry-point maintenance run by the manager after taking the turn lock but before the turn starts.</summary>
+    public async Task RunPreTurnMaintenanceAsync(CancellationToken ct)
+    {
+        FlushIdleCore(ignoreActiveTurn: true);
+        await RunIdleCompactionCoreAsync(ignoreActiveTurn: true, ct).ConfigureAwait(false);
+    }
+
+    private bool FlushIdleCore(bool ignoreActiveTurn)
+    {
+        if (_disposed || (!ignoreActiveTurn && IsTurnActive))
         {
-            return SteeringOutcomes.PromptRequired;
+            return false;
         }
 
-        var trimmed = text.Trim();
-        lock (_steerLock)
+        var now = _time.GetUtcNow();
+        if (now - _lastActivityAt < IdleFlushTimeout)
         {
-            if (_steerPhase != SteerPhase.Accepting || _steerCancelled)
+            return false;
+        }
+
+        if (_lastFlushActivityAt == _lastActivityAt)
+        {
+            return false;
+        }
+
+        _lastFlushActivityAt = _lastActivityAt;
+        CancelPreSummary(clearCache: true);
+        _usageAnchor = null;
+        _lastRequestFingerprints = null;
+        _svc.Trace.Log("session", "idle flush: cleared pre-summary cache and usage anchor");
+        return true;
+    }
+
+    /// <summary>
+    /// Idle compaction: after 300s without a model request, an idle session whose context is at least
+    /// min(window, 200k) tokens triggers one idle compaction (Auto + cooldown respected).
+    /// </summary>
+    public Task<bool> MaybeRunIdleCompactionAsync(CancellationToken ct = default) =>
+        RunIdleCompactionCoreAsync(ignoreActiveTurn: false, ct);
+
+    private async Task<bool> RunIdleCompactionCoreAsync(bool ignoreActiveTurn, CancellationToken ct)
+    {
+        if (_disposed || (!ignoreActiveTurn && IsTurnActive))
+        {
+            return false;
+        }
+
+        var cfg = _svc.Config.Compaction!;
+        if (!cfg.Auto)
+        {
+            return false;
+        }
+
+        var model = _model;
+        if (model is null || model.ContextWindow <= 0)
+        {
+            return false;
+        }
+
+        if (_autoCompactCooldown > 0)
+        {
+            return false;
+        }
+
+        if (_lastModelRequestAt is not { } last)
+        {
+            return false;
+        }
+
+        var now = _time.GetUtcNow();
+        if (now - last < IdleCompactTimeout || _lastIdleCompactRequestAt == last)
+        {
+            return false;
+        }
+
+        var threshold = Math.Min(model.ContextWindow, IdleCompactThresholdTokens);
+        if (EstimateCurrentContextTokens() < threshold)
+        {
+            return false;
+        }
+
+        _lastIdleCompactRequestAt = last;
+        try
+        {
+            var outcome = await CompactCoreAsync(
+                manual: false,
+                focus: null,
+                method: "idle",
+                allowPreSummaryCache: true,
+                ct).ConfigureAwait(false);
+            _svc.Trace.Log("context", $"idle compaction: applied={outcome.Applied}");
+            return outcome.Applied;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _svc.Trace.Log("context", $"idle compaction failed: {ex.Message}");
+            _autoCompactCooldown = AutoCompactCooldownSteps;
+            return false;
+        }
+    }
+
+    private async Task RunIdleLoopAsync()
+    {
+        while (!_idleCts.IsCancellationRequested)
+        {
+            try
             {
-                return SteeringOutcomes.PromptRequired;
+                await Task.Delay(IdleTickInterval, _time, _idleCts.Token).ConfigureAwait(false);
+                MaybeFlushIdle();
+                await MaybeRunIdleCompactionAsync(_idleCts.Token).ConfigureAwait(false);
             }
-
-            _steerQueue.Enqueue(trimmed);
-            return SteeringOutcomes.Injected;
-        }
-    }
-
-    private enum SteerPhase
-    {
-        Idle,
-        /// <summary>Turn is active but a model request/response is in flight or the turn is finalizing.</summary>
-        WaitingOnModel,
-        /// <summary>Model returned tool calls; a subsequent model request in this turn is guaranteed.</summary>
-        Accepting,
-    }
-
-    private void BeginSteerWindow()
-    {
-        lock (_steerLock)
-        {
-            _steerQueue.Clear();
-            _steerCancelled = false;
-            _steerPhase = SteerPhase.WaitingOnModel;
-        }
-    }
-
-    private void SetSteerAccepting()
-    {
-        lock (_steerLock)
-        {
-            if (!_steerCancelled && _steerPhase == SteerPhase.WaitingOnModel)
+            catch (OperationCanceledException)
             {
-                _steerPhase = SteerPhase.Accepting;
+                return;
             }
-        }
-    }
-
-    /// <summary>Atomically drains queued steers and switches back to waiting-on-model so nothing can be accepted without a follow-up request.</summary>
-    private List<string>? TakeSteersForRequest()
-    {
-        lock (_steerLock)
-        {
-            if (_steerCancelled)
+            catch (Exception ex)
             {
-                _steerQueue.Clear();
-                _steerPhase = SteerPhase.WaitingOnModel;
-                return null;
+                _svc.Trace.Log("warn", $"idle maintenance failed: {ex.Message}");
             }
-
-            _steerPhase = SteerPhase.WaitingOnModel;
-            if (_steerQueue.Count == 0)
-            {
-                return null;
-            }
-
-            var items = new List<string>(_steerQueue.Count);
-            while (_steerQueue.Count > 0)
-            {
-                items.Add(_steerQueue.Dequeue());
-            }
-
-            return items;
         }
     }
 
-    private void FinishSteering()
+    private void MarkActivity() => _lastActivityAt = _time.GetUtcNow();
+
+    private void InvalidateContextAnchor()
     {
-        lock (_steerLock)
-        {
-            _steerQueue.Clear();
-            _steerPhase = SteerPhase.Idle;
-            _steerCancelled = false;
-        }
+        _contextEpoch++;
+        _usageAnchor = null;
     }
 
-    private void CancelSteering()
+    private long ToolsEstimateTokens()
     {
-        lock (_steerLock)
+        if (_toolsEstimateTokens < 0)
         {
-            _steerCancelled = true;
-            _steerPhase = SteerPhase.WaitingOnModel;
-            _steerQueue.Clear();
+            _toolsEstimateTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
         }
+
+        return _toolsEstimateTokens;
     }
+
+    private long SystemAndToolsTokens() => _systemEstimateTokens + ToolsEstimateTokens();
 
     // ---------------- slash commands ----------------
 
@@ -462,16 +551,44 @@ public sealed class SessionRuntime : IAsyncDisposable
         if (commandLine == "/shake" || commandLine.StartsWith("/shake ", StringComparison.Ordinal))
         {
             var arg = commandLine.Length > 6 ? commandLine[6..].Trim().ToLowerInvariant() : string.Empty;
-            var mode = arg switch
+            var mode = ShakeMode.All;
+            var protectRecentTokens = 20000L;
+            var invalid = false;
+            switch (arg)
             {
-                "elide" => ShakeMode.Elide,
-                "images" => ShakeMode.Images,
-                "thinking" => ShakeMode.Thinking,
-                _ => ShakeMode.All,
-            };
+                case "" or "all":
+                    break;
+                case "elide":
+                    mode = ShakeMode.Elide;
+                    break;
+                case "images":
+                    mode = ShakeMode.Images;
+                    break;
+                case "thinking":
+                    mode = ShakeMode.Thinking;
+                    break;
+                case "16k":
+                    protectRecentTokens = 16000;
+                    break;
+                case "4k":
+                    protectRecentTokens = 4000;
+                    break;
+                default:
+                    invalid = true;
+                    break;
+            }
+
+            if (invalid)
+            {
+                await SendTextAsync(
+                    $"Unknown shake mode: {arg}. Usage: /shake [elide|images|thinking|16k|4k]",
+                    ct).ConfigureAwait(false);
+                return "end_turn";
+            }
+
             var view = BuildViewMessages();
             var before = TokenEstimator.EstimateMessages(view, _systemPrompt);
-            var planned = _planner.PlanShake(view, _reductions, mode);
+            var planned = _planner.PlanShake(view, _reductions, mode, protectRecentTokens);
             foreach (var entry in planned)
             {
                 _store.AppendReduction(entry);
@@ -480,7 +597,9 @@ public sealed class SessionRuntime : IAsyncDisposable
 
             if (planned.Count > 0)
             {
-                _lastReductionAt = DateTimeOffset.UtcNow;
+                _lastReductionAt = _time.GetUtcNow();
+                InvalidateContextAnchor();
+                MarkActivity();
             }
 
             var afterView = BuildViewMessages();
@@ -517,8 +636,8 @@ public sealed class SessionRuntime : IAsyncDisposable
     {
         var view = BuildViewMessages();
         var historyTokens = TokenEstimator.EstimateMessages(view);
-        var systemTokens = TokenEstimator.Estimate(_systemPrompt);
-        var toolsTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
+        var systemTokens = _systemEstimateTokens;
+        var toolsTokens = ToolsEstimateTokens();
         var window = _model?.ContextWindow ?? 200_000;
         var reserve = Math.Max(_svc.Config.Compaction!.ReserveMinTokens, (long)(window * _svc.Config.Compaction.ReservePercent / 100.0));
         var used = systemTokens + historyTokens + toolsTokens;
@@ -562,17 +681,6 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             _stepCounter++;
-
-            // Inject queued steers as standalone user messages right before the next model request.
-            // This keeps assistant tool_use / tool_result pairs adjacent.
-            if (TakeSteersForRequest() is { } steers)
-            {
-                foreach (var steer in steers)
-                {
-                    _store.AppendUserMessage(steer);
-                    _estimatedTokens += TokenEstimator.Estimate(steer);
-                }
-            }
 
             await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
             if (await TryAutoCompactAsync(model, ct).ConfigureAwait(false))
@@ -621,7 +729,15 @@ public sealed class SessionRuntime : IAsyncDisposable
                     _effort,
                     MaxOutputTokens: model.MaxOutput > 0 ? model.MaxOutput : null);
 
-                _lastModelRequestAt = DateTimeOffset.UtcNow;
+                var requestEpoch = _contextEpoch;
+                var requestViewCount = view.Count;
+                var requestLastMessageId = view.Count > 0 ? view[^1].Id : null;
+                var requestSystemAndTools = SystemAndToolsTokens();
+                UsageAnchor? requestAnchor = null;
+                _lastRequestFingerprints = CacheSuffixGuard.Fingerprint(view);
+                _lastRequestEpoch = requestEpoch;
+                _lastModelRequestAt = _time.GetUtcNow();
+                MarkActivity();
                 _modelOrSystemChanged = false;
 
                 try
@@ -648,7 +764,6 @@ public sealed class SessionRuntime : IAsyncDisposable
                                 encrypted = tc.EncryptedJson ?? encrypted;
                                 break;
                             case ToolCallStartEvent ts:
-                                SetSteerAccepting();
                                 EnsureCall(calls, ts.Index).CallId = ts.CallId;
                                 EnsureCall(calls, ts.Index).Name = ts.Name;
                                 break;
@@ -672,6 +787,14 @@ public sealed class SessionRuntime : IAsyncDisposable
                                     CacheWrite = cacheWrite,
                                     TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
                                 };
+                                requestAnchor = ContextTokenEstimator.TryCreateAnchor(
+                                    usage.InputTokens,
+                                    cacheRead,
+                                    cacheWrite,
+                                    requestLastMessageId,
+                                    requestViewCount,
+                                    requestEpoch,
+                                    requestSystemAndTools);
                                 break;
                             case CompletedEvent done:
                                 stopReason = done.StopReason;
@@ -708,15 +831,9 @@ public sealed class SessionRuntime : IAsyncDisposable
 
                     continue;
                 }
-                catch (ProviderRequestException pex)
-                {
-                    if (!string.IsNullOrEmpty(pex.Message) && pex.Retryable)
-                    {
-                        await _manager.SendRetryEndAsync(SessionId, $"Provider request failed: {pex.Message}", ct).ConfigureAwait(false);
-                    }
 
-                    throw;
-                }
+                // Latest request usage defines the anchor; zero/absent input usage falls back to heuristic.
+                _usageAnchor = requestAnchor;
 
                 var attemptText = text.ToString();
                 var attemptToolCalls = calls
@@ -734,7 +851,7 @@ public sealed class SessionRuntime : IAsyncDisposable
                     var cfg = _svc.Config.Compaction!;
                     var window = model.ContextWindow;
                     var trigger = ComputeAutoCompactTrigger(cfg, window);
-                    var estimated = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+                    var estimated = EstimateCurrentContextTokens();
                     if (cfg.Auto && (window <= 0 || estimated >= trigger))
                     {
                         incompleteRecoveries++;
@@ -778,13 +895,13 @@ public sealed class SessionRuntime : IAsyncDisposable
                 api: model.Api,
                 provider: model.Provider,
                 model: model.Id);
+            MarkActivity();
 
             _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
             await SendUsageUpdateAsync(ct, useEstimate: false).ConfigureAwait(false);
 
             if (toolCalls.Count == 0)
             {
-                FinishSteering();
                 await SendUsageUpdateAsync(ct).ConfigureAwait(false);
                 await SendTitleIfNeededAsync(userPrompt, ct).ConfigureAwait(false);
                 return NormalizeStopReason(stopReason, model);
@@ -800,7 +917,6 @@ public sealed class SessionRuntime : IAsyncDisposable
             _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
         }
 
-        FinishSteering();
         await SendTextAsync("\n[Stopped: maximum tool steps reached.]", ct).ConfigureAwait(false);
         return "max_turn_requests";
     }
@@ -879,7 +995,7 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         var rawInput = args;
         var hasTool = _registry.TryGet(call.Name, out var tool);
-        var displayName = _svc.Dialect.NormalizeToolName(call.Name, HasPath(args));
+        var displayName = call.Name;
         var title = tool?.Name == "shell"
             ? $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}"
             : $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}";
@@ -1167,6 +1283,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         CancellationToken ct)
     {
         _store.AppendToolResult(call.CallId, call.Name, output, isError, ToSessionImages(images));
+        MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
@@ -1207,7 +1324,9 @@ public sealed class SessionRuntime : IAsyncDisposable
 
             if (evictions.Count > 0)
             {
-                _lastReductionAt = DateTimeOffset.UtcNow;
+                _lastReductionAt = _time.GetUtcNow();
+                InvalidateContextAnchor();
+                MarkActivity();
                 view = ReductionReplayer.Apply(BuildRawMessages(), _reductions);
             }
         }
@@ -1256,21 +1375,50 @@ public sealed class SessionRuntime : IAsyncDisposable
         var window = model.ContextWindow;
         var trigger = ComputeAutoCompactTrigger(cfg, window);
         var view = BuildViewMessages();
-        var currentTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
+
+        // Prompt-cache suffix guard: pure appends keep the cached prefix hot; only a changed
+        // prefix / context epoch (compaction, reduction, image eviction, model/system switch) allows
+        // an automatic rewrite.
+        var currentFingerprints = CacheSuffixGuard.Fingerprint(view);
+        var contextChanged = _modelOrSystemChanged || _lastRequestEpoch != _contextEpoch;
+        if (!CacheSuffixGuard.AllowsAutoReduction(_lastRequestFingerprints, currentFingerprints, contextChanged))
+        {
+            return;
+        }
+
+        var currentTokens = ContextTokenEstimator.Estimate(
+            view,
+            _systemPrompt,
+            ToolsEstimateTokens(),
+            _usageAnchor,
+            _contextEpoch);
+        var nearLimit = currentTokens >= trigger * 0.9;
+        var planned = _planner.PlanAuto(view, _reductions, window, nearLimit);
+        if (planned.Count == 0)
+        {
+            return;
+        }
+
+        long plannedSavings = 0;
+        foreach (var entry in planned)
+        {
+            plannedSavings += Math.Max(0, entry.TokensBefore - entry.TokensAfter);
+        }
+
         var gateInput = new CacheGateInput(
-            DateTimeOffset.UtcNow,
+            _time.GetUtcNow(),
             _lastModelRequestAt,
             _modelOrSystemChanged,
             currentTokens,
             window,
-            _lastReductionAt);
+            _lastReductionAt,
+            _lastAutoReductionSavedTokens,
+            plannedSavings);
         if (!_gate.ShouldRunAuto(gateInput))
         {
             return;
         }
 
-        var nearLimit = currentTokens >= trigger * 0.9;
-        var planned = _planner.PlanAuto(view, _reductions, window, nearLimit);
         foreach (var entry in planned)
         {
             _store.AppendReduction(entry);
@@ -1279,12 +1427,13 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         if (planned.Count > 0)
         {
-            _lastReductionAt = DateTimeOffset.UtcNow;
+            _lastReductionAt = _time.GetUtcNow();
+            _lastAutoReductionSavedTokens = plannedSavings;
+            InvalidateContextAnchor();
+            MarkActivity();
             _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
             await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
         }
-
-        await Task.CompletedTask;
     }
 
     private async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
@@ -1303,7 +1452,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
 
         var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
-        var tokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        var tokens = EstimateCurrentContextTokens();
         if (tokens < trigger)
         {
             return false;
@@ -1816,7 +1965,9 @@ public sealed class SessionRuntime : IAsyncDisposable
             "pre-summary");
         _store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
         _estimatedTokens = afterTokens;
-        _lastReductionAt = DateTimeOffset.UtcNow;
+        _lastReductionAt = _time.GetUtcNow();
+        InvalidateContextAnchor();
+        MarkActivity();
         CheckProgressGate("pre-summary", model, beforeTokens, afterTokens);
         _svc.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
 
@@ -1958,7 +2109,9 @@ public sealed class SessionRuntime : IAsyncDisposable
             usage,
             durationMs);
         _estimatedTokens = afterTokens;
-        _lastReductionAt = DateTimeOffset.UtcNow;
+        _lastReductionAt = _time.GetUtcNow();
+        InvalidateContextAnchor();
+        MarkActivity();
         CheckProgressGate(method, model, beforeTokens, afterTokens);
 
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
@@ -2020,7 +2173,7 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
         var warm = (long)Math.Ceiling(trigger * EffectivePreSummaryPercent(cfg));
-        var tokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        var tokens = EstimateCurrentContextTokens();
         if (tokens < warm)
         {
             return;
@@ -2177,12 +2330,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
         else
         {
-            if (_toolsEstimateTokens < 0)
-            {
-                _toolsEstimateTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
-            }
-
-            used = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt) + _toolsEstimateTokens;
+            used = EstimateCurrentContextTokens();
         }
 
         used = Math.Max(0, used);
@@ -2218,7 +2366,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "session_info_update",
             Title: title,
-            UpdatedAt: DateTimeOffset.UtcNow.ToString("O")), ct).ConfigureAwait(false);
+            UpdatedAt: _time.GetUtcNow().ToString("O")), ct).ConfigureAwait(false);
     }
 
     private async Task SendTextAsync(string text, CancellationToken ct)
@@ -2266,6 +2414,28 @@ public sealed class SessionRuntime : IAsyncDisposable
             }
         }
 
+        try
+        {
+            _idleCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        if (_idleTask is not null)
+        {
+            try
+            {
+                await _idleTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Idle ticker never throws, but never let dispose fail on it.
+            }
+        }
+
+        _idleCts.Dispose();
+
         if (_mcp is not null)
         {
             await _mcp.DisposeAsync().ConfigureAwait(false);
@@ -2302,11 +2472,6 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         return result;
     }
-
-    private static bool HasPath(JsonElement args) =>
-        args.ValueKind == JsonValueKind.Object &&
-        args.TryGetProperty("path", out var path) &&
-        path.ValueKind == JsonValueKind.String;
 
     private static string? GetString(JsonElement args, string name)
     {

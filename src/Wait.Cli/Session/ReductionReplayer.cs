@@ -1,3 +1,5 @@
+using System.Text;
+using Wait.Cli.Context;
 using Wait.Cli.Providers;
 
 namespace Wait.Cli.Session;
@@ -192,6 +194,25 @@ public static class ReductionReplayer
             if (reduction.DropPartKinds is { Count: > 0 } dropKinds)
             {
                 parts ??= new List<ContentPart>(message.Parts);
+                if (ContainsKind(dropKinds, "toolArguments"))
+                {
+                    for (var i = 0; i < parts.Count; i++)
+                    {
+                        if (parts[i] is ToolUsePart use)
+                        {
+                            var bytes = Encoding.UTF8.GetByteCount(use.ArgumentsJson ?? string.Empty);
+                            if (bytes > ReductionPlanner.ToolArgsElideThresholdBytes)
+                            {
+                                parts[i] = new ToolUsePart(
+                                    use.CallId,
+                                    use.Name,
+                                    ReductionPlanner.FormatOmittedToolArgs(bytes));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
                 for (var i = parts.Count - 1; i >= 0; i--)
                 {
                     if (MatchesDrop(parts[i], dropKinds))

@@ -137,7 +137,7 @@ public sealed class CodeModeSessionTests
                 OmpAgentDir: agentDir,
                 Env: new Dictionary<string, string>()));
 
-            var dialect = new OrcaOmpDialect();
+            var dialect = new OrcaAcpDialect();
             var processRunner = new Win32JobProcessRunner();
             var fileStore = new Win32AtomicFileStore();
             var imageCodec = new Win32WicImageCodec();
@@ -154,7 +154,6 @@ public sealed class CodeModeSessionTests
                 Config = result.Config,
                 Catalog = result.Catalog,
                 Compat = OmpCompatReader.Load(agentDir),
-                Launch = new SessionLaunchContext(["acp"], [], null, null, null),
                 Trace = _trace,
                 Router = _router,
                 BuiltinTools = registry,

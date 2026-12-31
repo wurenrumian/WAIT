@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace Wait.Cli.Protocol;
 
@@ -71,8 +70,7 @@ public sealed record SessionNewParams(
 
 public sealed record SessionNewResponse(
     string SessionId,
-    AcpModelsState? Models = null,
-    [property: JsonPropertyName("_meta")] JsonElement? Meta = null);
+    AcpModelsState? Models = null);
 
 public sealed record AcpContentBlock(
     string Type,
@@ -180,10 +178,6 @@ public sealed record TraceRecord(
     string Timestamp,
     string Direction,
     string Message);
-
-public sealed record OmpRetryEndParams(
-    bool Success,
-    string? FinalError = null);
 
 public sealed record OmpMcpFile(
     Dictionary<string, OmpMcpEntry>? McpServers = null);

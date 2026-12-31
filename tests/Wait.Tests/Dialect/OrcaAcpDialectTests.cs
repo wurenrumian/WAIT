@@ -4,9 +4,9 @@ using Xunit;
 
 namespace Wait.Tests.Dialect;
 
-public sealed class OrcaOmpDialectTests
+public sealed class OrcaAcpDialectTests
 {
-    private readonly OrcaOmpDialect _dialect = new();
+    private readonly OrcaAcpDialect _dialect = new();
 
     [Fact]
     public void ProtocolVersion_MustBeIntegerOne()

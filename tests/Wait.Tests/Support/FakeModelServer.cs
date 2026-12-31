@@ -42,7 +42,7 @@ public sealed class FakeModelServer : IAsyncDisposable
     public static string Sse(params string[] dataLines) =>
         string.Concat(dataLines.Select(d => $"data: {d}\n\n")) + "data: [DONE]\n\n";
 
-    public static string TextResponse(string text, int promptTokens = 10, int completionTokens = 5)
+    public static string TextResponse(string text, int? promptTokens = null, int completionTokens = 5)
     {
         var delta = JsonSerializer.Serialize(new
         {
@@ -59,12 +59,12 @@ public sealed class FakeModelServer : IAsyncDisposable
         {
             id = "chatcmpl-test",
             choices = Array.Empty<object>(),
-            usage = new { prompt_tokens = promptTokens, completion_tokens = completionTokens },
+            usage = new { prompt_tokens = promptTokens ?? -1, completion_tokens = completionTokens },
         });
         return Sse(delta, finish, usage);
     }
 
-    public static string ToolCallResponse(string callId, string toolName, string argumentsJson)
+    public static string ToolCallResponse(string callId, string toolName, string argumentsJson, int? promptTokens = null)
     {
         var call = JsonSerializer.Serialize(new
         {
@@ -100,7 +100,7 @@ public sealed class FakeModelServer : IAsyncDisposable
         {
             id = "chatcmpl-test",
             choices = Array.Empty<object>(),
-            usage = new { prompt_tokens = 20, completion_tokens = 8 },
+            usage = new { prompt_tokens = promptTokens ?? -1, completion_tokens = 8 },
         });
         return Sse(call, finish, usage);
     }
@@ -182,6 +182,14 @@ public sealed class FakeModelServer : IAsyncDisposable
                     lock (_gate)
                     {
                         sse = _queuedSse.Count > 0 ? _queuedSse.Dequeue() : TextResponse("");
+                    }
+
+                    const string placeholder = "\"prompt_tokens\":-1";
+                    if (sse.Contains(placeholder, StringComparison.Ordinal))
+                    {
+                        // Approximate real provider usage from the request body (ascii ≈ 4 chars/token).
+                        var approx = Math.Max(1, body.Length / 4);
+                        sse = sse.Replace(placeholder, $"\"prompt_tokens\":{approx}", StringComparison.Ordinal);
                     }
 
                     var payload = Encoding.UTF8.GetBytes(sse);

@@ -182,7 +182,7 @@ public sealed class ToolLoopIntegrationTests
         Assert.Equal("Wrote it.", res.Text);
         Assert.Contains(res.Updates, u =>
             u.GetProperty("sessionUpdate").GetString() == "tool_call" &&
-            (u.GetProperty("title").GetString() ?? string.Empty).StartsWith("Write:", StringComparison.Ordinal));
+            (u.GetProperty("title").GetString() ?? string.Empty).StartsWith("write:", StringComparison.Ordinal));
         var written = Path.Combine(h.WorkDirectory, "note.txt");
         Assert.True(File.Exists(written));
         Assert.Equal("hello write", await File.ReadAllTextAsync(written));

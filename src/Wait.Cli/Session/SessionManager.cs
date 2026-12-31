@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Text.Json.Serialization.Metadata;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
@@ -9,12 +8,7 @@ using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
-public sealed record SessionLaunchContext(
-    IReadOnlyList<string> RawArgs,
-    IReadOnlyList<string> PluginDirs,
-    string? SessionDir,
-    string? AppendSystemPromptFile,
-    string? RequestedModel);
+public sealed record SessionLaunchContext(IReadOnlyList<string> RawArgs);
 
 /// <summary>
 /// ACP session lifecycle: initialize, session/new (MCP + store + model selection),
@@ -25,7 +19,6 @@ public sealed class SessionManager : IAsyncDisposable
     private readonly SessionServices? _svc;
     private readonly IAcpDialect _dialect;
     private readonly OmpCompatSnapshot? _compat;
-    private readonly SessionLaunchContext _launch;
     private readonly TraceLogger _trace;
     private readonly ConcurrentDictionary<string, SessionRuntime> _runtimes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ProbeSession> _probes = new(StringComparer.Ordinal);
@@ -38,7 +31,6 @@ public sealed class SessionManager : IAsyncDisposable
     {
         _svc = services;
         _dialect = services.Dialect;
-        _launch = services.Launch;
         _trace = services.Trace;
     }
 
@@ -46,12 +38,10 @@ public sealed class SessionManager : IAsyncDisposable
     public SessionManager(
         IAcpDialect dialect,
         OmpCompatSnapshot compat,
-        SessionLaunchContext launch,
         TraceLogger trace)
     {
         _dialect = dialect;
         _compat = compat;
-        _launch = launch;
         _trace = trace;
     }
 
@@ -71,88 +61,14 @@ public sealed class SessionManager : IAsyncDisposable
                 return HandleSetModel(parameters);
             case "session/load":
                 return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
-            case "_session/steering":
-                return HandleSteering(parameters);
             default:
                 throw new JsonRpcException(-32601, $"Method not found: {method}");
         }
     }
 
-    private JsonElement HandleSteering(JsonElement? parameters)
-    {
-        if (!_dialect.SupportsLiveSteering)
-        {
-            throw new JsonRpcException(-32601, "Method not found: _session/steering");
-        }
-
-        var outcome = SteeringOutcomes.Failed;
-        if (parameters is { ValueKind: JsonValueKind.Object } p)
-        {
-            var sessionId = GetStringProperty(p, "sessionId");
-            var prompt = ExtractSteeringPrompt(p)?.Trim();
-            if (_svc is not null &&
-                !string.IsNullOrEmpty(sessionId) &&
-                !string.IsNullOrEmpty(prompt) &&
-                _runtimes.TryGetValue(sessionId, out var runtime))
-            {
-                outcome = runtime.TrySteer(prompt);
-            }
-        }
-
-        _trace.Log("session", $"_session/steering outcome={outcome}");
-        return AcpJsonContext.ToElement(new SteeringResponse(outcome), AcpJsonContext.Default.SteeringResponse);
-    }
-
-    private static string? GetStringProperty(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
-
-    /// <summary>
-    /// Orca passes the user input through unchanged, so <c>prompt</c> is either a plain string or an ACP
-    /// content-block array (in practice <c>[{type:"text", text:...}]</c>). Text blocks join with newlines;
-    /// image blocks become a placeholder; other block types are ignored.
-    /// </summary>
-    private static string? ExtractSteeringPrompt(JsonElement parameters)
-    {
-        if (!parameters.TryGetProperty("prompt", out var prompt))
-        {
-            return null;
-        }
-
-        if (prompt.ValueKind == JsonValueKind.String)
-        {
-            return prompt.GetString();
-        }
-
-        if (prompt.ValueKind != JsonValueKind.Array)
-        {
-            return null;
-        }
-
-        var parts = new List<string>();
-        foreach (var block in prompt.EnumerateArray())
-        {
-            if (block.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
-
-            var type = GetStringProperty(block, "type");
-            if (type == "text")
-            {
-                var text = GetStringProperty(block, "text");
-                if (text is not null)
-                {
-                    parts.Add(text);
-                }
-            }
-            else if (type == "image")
-            {
-                parts.Add("[image]");
-            }
-        }
-
-        return parts.Count == 0 ? null : string.Join("\n", parts);
-    }
+    /// <summary>Returns the live runtime for a session id (null when unknown or in probe mode).</summary>
+    public SessionRuntime? GetRuntime(string sessionId) =>
+        _runtimes.TryGetValue(sessionId, out var runtime) ? runtime : null;
 
     public void HandleNotification(string method, JsonElement? parameters)
     {
@@ -229,8 +145,7 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
-            Meta: BuildSteeringMeta());
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
 
         try
         {
@@ -280,17 +195,9 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
-            Meta: BuildSteeringMeta());
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
-
-    private JsonElement? BuildSteeringMeta() =>
-        _dialect.SupportsLiveSteering
-            ? AcpJsonContext.ToElement(
-                new SessionSteeringMeta(new SteeringSupport(true)),
-                AcpJsonContext.Default.SessionSteeringMeta)
-            : null;
 
     private async Task<JsonElement> HandleSessionPromptAsync(JsonElement? parameters, CancellationToken peerCt)
     {
@@ -315,6 +222,8 @@ public sealed class SessionManager : IAsyncDisposable
         _pending[req.SessionId] = new PendingPrompt(turnCts);
         try
         {
+            // Idle flush / idle compaction run before the new turn's messages and model request.
+            await runtime.RunPreTurnMaintenanceAsync(turnCts.Token).ConfigureAwait(false);
             var stopReason = await runtime.ExecuteTurnAsync(req.Prompt ?? [], turnCts.Token).ConfigureAwait(false);
             return AcpJsonContext.ToElement(
                 new SessionPromptResponse(stopReason),
@@ -408,26 +317,6 @@ public sealed class SessionManager : IAsyncDisposable
             AcpJsonContext.Default.RequestPermissionParams,
             AcpJsonContext.Default.RequestPermissionResponse,
             ct);
-    }
-
-    internal async Task SendRetryEndAsync(string sessionId, string finalError, CancellationToken ct)
-    {
-        if (_peer is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _peer.SendNotificationAsync(
-                "_omp/retry/end",
-                new OmpRetryEndParams(false, finalError),
-                AcpJsonContext.Default.OmpRetryEndParams,
-                ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
     }
 
     public async ValueTask DisposeAsync()
@@ -555,7 +444,7 @@ public sealed class SessionManager : IAsyncDisposable
         {
             $"[w8 M0 probe | model={session.CurrentModelId}] ",
             $"Received: {promptText}\n",
-            $"Session={session.SessionId}, Cwd={session.Cwd}, PluginDirs={_launch.PluginDirs.Count}, IncomingMcp={session.IncomingMcpServers.Count}",
+            $"Session={session.SessionId}, Cwd={session.Cwd}, IncomingMcp={session.IncomingMcpServers.Count}",
         };
 
         foreach (var chunk in chunks)
@@ -661,7 +550,7 @@ public sealed class SessionManager : IAsyncDisposable
 
     private string ResolveProbeInitialModel(List<AcpModelInfo> available)
     {
-        var candidates = new[] { _launch.RequestedModel, _compat?.DefaultModelId };
+        var candidates = new[] { _compat?.DefaultModelId };
         foreach (var candidate in candidates)
         {
             if (string.IsNullOrWhiteSpace(candidate))

@@ -97,7 +97,7 @@ public sealed class CompactionCutAndRecoveryTests
         {
             id = "chatcmpl-test",
             choices = Array.Empty<object>(),
-            usage = new { prompt_tokens = 10, completion_tokens = 1 },
+            usage = new { prompt_tokens = -1, completion_tokens = 1 },
         });
         return FakeModelServer.Sse(finish, usage);
     }

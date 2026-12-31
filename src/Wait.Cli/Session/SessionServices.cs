@@ -18,7 +18,6 @@ public sealed class SessionServices
     public required WaitConfig Config { get; init; }
     public required ModelCatalog Catalog { get; init; }
     public required OmpCompatSnapshot Compat { get; init; }
-    public required SessionLaunchContext Launch { get; init; }
     public required TraceLogger Trace { get; init; }
     public required ModelRouter Router { get; init; }
     public required ToolRegistry BuiltinTools { get; init; }
@@ -30,6 +29,9 @@ public sealed class SessionServices
     public required IReadOnlyList<SkillInfo> Skills { get; init; }
     public required IReadOnlyList<CommandInfo> Commands { get; init; }
     public string? SessionRootOverride { get; init; }
+
+    /// <summary>Clock used for cache TTLs, idle flush/compaction and usage anchoring (tests inject a fake).</summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>Optional extra tools registered per session before MCP tools (tests / host extensions).</summary>
     public IReadOnlyList<ITool>? ExtraTools { get; init; }

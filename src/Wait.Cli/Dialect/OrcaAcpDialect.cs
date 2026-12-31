@@ -9,16 +9,12 @@ namespace Wait.Cli.Dialect;
 public sealed record ContextCategory(string Name, long Tokens);
 
 /// <summary>
-/// Isolates host-specific ACP dialect quirks (currently Orca's omp QBm adapter)
-/// from the core protocol and session runtime.
+/// Isolates host-specific ACP dialect text/error formatting from the core protocol and session runtime.
 /// </summary>
 public interface IAcpDialect
 {
     int ProtocolVersion { get; }
     string AdvertisedVersion { get; }
-
-    /// <summary>True when the host understands Orca's <c>_session/steering</c> live steering extension.</summary>
-    bool SupportsLiveSteering => false;
 
     JsonRpcException CreateSessionBusyError();
     JsonRpcException CreateUnknownAcpModelError(string modelId);
@@ -30,20 +26,19 @@ public interface IAcpDialect
     string FormatContextReport(long windowTokens, IReadOnlyList<ContextCategory> categories);
     string FormatCompactionComplete(long tokensBefore, long tokensAfter, string summaryHint = "Context compacted.");
     string FormatCompactionFailed(string reason);
-    string NormalizeToolName(string name, bool hasPathInput);
 
     JsonRpcException CreateProviderRequestFailedError(string message, int? retryAfterMs = null);
     JsonRpcException CreateNoApiKeyError(string providerOrEnv);
 }
 
 /// <summary>
-/// Dialect matching Orca 1.4.327's omp adapter (QBm / GBm / JwC / qwC / UwC in orcad-server.js).
+/// Generic ACP dialect used by Orca's custom ACP agent path (WIt), plus stable text/error formats
+/// that Orca recognizes for model switch, context report and compaction replies.
 /// </summary>
-public sealed class OrcaOmpDialect : IAcpDialect
+public sealed class OrcaAcpDialect : IAcpDialect
 {
-    public int ProtocolVersion => 1; // Tet = 1 in orcad-server.js
-    public string AdvertisedVersion => "19.4.0"; // Passes >= 17.0.5 / 18.1.9 / 18.12.6 / 19.3.0 gates
-    public bool SupportsLiveSteering => true; // omp dialect sessionSteering.live (vJm in orcad-server.js)
+    public int ProtocolVersion => 1;
+    public string AdvertisedVersion => "1.0.0";
 
     public JsonRpcException CreateSessionBusyError()
     {
@@ -157,12 +152,5 @@ public sealed class OrcaOmpDialect : IAcpDialect
     {
         var suffix = string.IsNullOrWhiteSpace(summaryHint) ? "done." : summaryHint.Trim();
         return $"Compaction complete. Tokens: {tokensBefore} -> {tokensAfter} {suffix}";
-    }
-
-    public string NormalizeToolName(string name, bool hasPathInput)
-    {
-        return string.Equals(name, "write", StringComparison.Ordinal) && hasPathInput
-            ? "Write"
-            : name;
     }
 }

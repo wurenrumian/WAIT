@@ -365,7 +365,7 @@ public sealed class ReductionPlannerTests
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
-        var medium = new string('x', 48_000); // ~12000 tokens; below the 20k savings minimum
+        var medium = new string('x', 28_000); // ~7000 tokens; below the 8k savings minimum
         var filler = new string('f', 160_000); // ~40000 tokens
         var messages = new List<ChatMessage>
         {
@@ -495,6 +495,145 @@ public sealed class ReductionPlannerTests
         var message = messages[1];
         Assert.Equal(TokenEstimator.EstimateMessage(message), entries[0].TokensBefore);
         Assert.NotEqual(entries[0].Id, entries[1].Id);
+    }
+
+    [Fact]
+    public void PlanShake_Elide_FoldsOversizedToolArguments()
+    {
+        using var temp = new TempOverflow();
+        var bigArgs = "{\"content\":\"" + new string('x', 2400) + "\"}";
+        var smallArgs = "{\"path\":\"a.txt\"}";
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go"),
+            AssistantToolUse("a1", "c1", "write", bigArgs),
+            ToolMessage("t1", "c1", "write completed successfully"),
+            AssistantToolUse("a2", "c2", "read", smallArgs),
+            ToolMessage("t2", "c2", "read completed successfully"),
+        };
+
+        var entries = CreatePlanner(temp).PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0);
+
+        var entry = Assert.Single(entries);
+        Assert.Equal("toolArgs", entry.Kind);
+        Assert.Equal(["a1"], entry.TargetEventIds);
+        Assert.Equal(["toolArguments"], entry.DropPartKinds);
+        Assert.Equal(TokenEstimator.EstimateMessage(messages[1]), entry.TokensBefore);
+        Assert.True(entry.TokensAfter < entry.TokensBefore);
+
+        var applied = ReductionReplayer.Apply(messages, entries);
+        var use = applied[1].Parts.OfType<ToolUsePart>().Single();
+        Assert.Equal($"[tool args omitted: {System.Text.Encoding.UTF8.GetByteCount(bigArgs)} bytes]", use.ArgumentsJson);
+        // Small arguments in the other message stay intact.
+        Assert.Equal(smallArgs, applied[3].Parts.OfType<ToolUsePart>().Single().ArgumentsJson);
+    }
+
+    [Fact]
+    public void PlanShake_Elide_FoldsLargeFencedCodeBlockKeepingHeadAndTail()
+    {
+        using var temp = new TempOverflow();
+        var block = "```csharp\n" + new string('x', 6000) + "\n```";
+        var content = "before\n" + block + "\nafter";
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go"),
+            AssistantToolUse("a1", "c1", "read"),
+            ToolMessage("t1", "c1", content),
+        };
+
+        var entries = CreatePlanner(temp).PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0);
+
+        var entry = Assert.Single(entries);
+        Assert.Equal("fence", entry.Kind);
+        Assert.Equal(["t1"], entry.TargetEventIds);
+        Assert.NotNull(entry.ReplacementText);
+        Assert.StartsWith("before\n```csharp\n", entry.ReplacementText);
+        Assert.EndsWith("\n```\nafter", entry.ReplacementText);
+        Assert.Contains("bytes elided …]", entry.ReplacementText);
+        Assert.Contains("[… 4015 bytes elided …]", entry.ReplacementText);
+        Assert.True(entry.TokensAfter < entry.TokensBefore);
+        Assert.DoesNotContain(new string('x', 3000), entry.ReplacementText);
+    }
+
+    [Fact]
+    public void PlanShake_Elide_LeavesSmallFenceUntouched()
+    {
+        using var temp = new TempOverflow();
+        var content = "```\n" + new string('x', 100) + "\n```";
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go"),
+            AssistantToolUse("a1", "c1", "read"),
+            ToolMessage("t1", "c1", content),
+        };
+
+        Assert.Empty(CreatePlanner(temp).PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0));
+    }
+
+    [Fact]
+    public void PlanAuto_OrdersLeastRelevantMessagesFirst()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var related = "database migration " + new string('r', 40_000); // ~10000 tokens
+        var unrelated = new string('u', 36_000); // ~9000 tokens
+        var filler = new string('f', 160_000); // ~40000 tokens recent, carries the user terms
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u0", "help with database migration"),
+            AssistantToolUse("a1", "c1", "read"),
+            ToolMessage("t1", "c1", related),
+            AssistantToolUse("a2", "c2", "shell"),
+            ToolMessage("t2", "c2", unrelated),
+            UserMessage("recent", "database migration " + filler),
+        };
+
+        var entries = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+
+        Assert.Equal(2, entries.Count);
+        // The newer unrelated result is less relevant than the older database one, so it is rewritten first.
+        Assert.Equal(["t2"], entries[0].TargetEventIds);
+        Assert.Equal(["t1"], entries[1].TargetEventIds);
+    }
+
+    [Fact]
+    public void PlanShake_ProtectPresets_16kProtectsMoreThan4k()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var bigTool = new string('x', 40_000); // ~10000 tokens
+        var recent = new string('f', 40_000); // ~10000 tokens
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go"),
+            AssistantToolUse("a1", "c1", "shell"),
+            ToolMessage("t1", "c1", bigTool),
+            UserMessage("recent", recent),
+        };
+
+        Assert.Empty(planner.PlanShake(messages, [], ShakeMode.All, protectRecentTokens: 16000));
+        var entries = planner.PlanShake(messages, [], ShakeMode.All, protectRecentTokens: 4000);
+        var entry = Assert.Single(entries);
+        Assert.Equal(["t1"], entry.TargetEventIds);
+    }
+
+    [Fact]
+    public void PlanShake_SkipsSkillResourceResults()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var big = new string('s', 90_000);
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "load skill"),
+            AssistantToolUse("a1", "c1", "read", """{"path":"skill://alpha"}"""),
+            ToolMessage("t1", "c1", "<!-- skill:alpha -->\n" + big),
+            AssistantToolUse("a2", "c2", "read", """{"path":"docs/big.txt"}"""),
+            ToolMessage("t2", "c2", "<!-- skill:beta -->\n" + big),
+        };
+
+        Assert.Empty(planner.PlanShake(messages, [], ShakeMode.All, protectRecentTokens: 0));
+        Assert.Empty(planner.PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0));
     }
 
     [Fact]

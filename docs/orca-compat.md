@@ -36,9 +36,9 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - 权限：未配置 `permissionModes` 时按标准 ACP 走 `session/request_permission`（`allow_once/allow_always/reject_once/reject_always`）；`initialize` 的 `clientCapabilities` 含 `elicitation.form`。
 - 会话默认存储：`w8` 不依赖 Orca 传 `--session-dir`，默认落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖），因此跨重启可 `session/load`。
 
-**结论**：`w8 acp` 现有实现（标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` + 反向 `session/request_permission`，`models` 字段）即可直接注册使用；不需要为自定义 ACP 改协议。omp 方言专用的文本回执（`/model <id>` 正则、`/context` 进度条行、`compaction` 回执）在通用方言下退化为普通回复文本，不再被 Orca 特判解析，但不影响功能。
+**当前实现（T-0028 清理后）**：`w8 acp` 标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` + 反向 `session/request_permission`、`models` 字段、扩展 `usage_update` / `compaction_update` / `session_info_update` 直接可用；方言类为 `Dialect/OrcaAcpDialect.cs`。已删除 omp 壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、live steering（`_meta.steering` 与 `_session/steering` 返回 `-32601`）、`_omp/retry/end`、`planEndsReply` 等分支；`/model` 文本回执、`/context` 进度条行、`compaction` 回执保留为稳定文本格式。`~/.omp/agent` 仅作只读配置兼容输入。
 
-## 历史参考：omp 适配器契约（已退役，2026-12-31）
+## 历史参考：omp 适配器契约（已退役，代码已于 T-0028 清理）
 
 - 版本门控、指令注入、技能注入、模型列表、会话历史全部已从源码摸清（见下）。
 - Orca 对 omp 的指令注入只靠一个参数 `--append-system-prompt=<tempfile>`（读文件即可），技能走 `--plugin-dir`；不像 opencode2 需要 `OPENCODE_CONFIG_CONTENT` JSON 环境变量合并 + 临时 `OPENCODE_CONFIG_DIR` overlay；不像 kimi/hermes/goose/gemini/qwen/cline/copilot 往仓库里写文件。

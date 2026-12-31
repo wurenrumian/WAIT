@@ -39,7 +39,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
     public string WorkDirectory { get; }
     public string SessionRoot { get; }
 
-    private RealAcpHarness(FakeModelServer server, string root, string work, string sessionRoot, string configJson)
+    private RealAcpHarness(FakeModelServer server, string root, string work, string sessionRoot, string configJson, TimeProvider? timeProvider = null)
     {
         ModelServer = server;
         RootDirectory = root;
@@ -57,7 +57,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
             OmpAgentDir: agentDir,
             Env: new Dictionary<string, string>()));
 
-        var dialect = new OrcaOmpDialect();
+        var dialect = new OrcaAcpDialect();
         var processRunner = new Win32JobProcessRunner();
         var fileStore = new Win32AtomicFileStore();
         var imageCodec = new Win32WicImageCodec();
@@ -74,7 +74,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
             Config = result.Config,
             Catalog = result.Catalog,
             Compat = OmpCompatReader.Load(agentDir),
-            Launch = new SessionLaunchContext(["acp"], [], null, null, null),
+            TimeProvider = timeProvider ?? TimeProvider.System,
             Trace = _trace,
             Router = _router,
             BuiltinTools = registry,
@@ -104,7 +104,9 @@ public sealed class RealAcpHarness : IAsyncDisposable
         _peerTask = Task.Run(() => peer.RunAsync(_cts.Token));
     }
 
-    public static Task<RealAcpHarness> StartAsync(string? configTemplate = null)
+    public SessionManager Sessions => _sessions;
+
+    public static Task<RealAcpHarness> StartAsync(string? configTemplate = null, TimeProvider? timeProvider = null)
     {
         var root = Path.Combine(Path.GetTempPath(), "w8-tests", Guid.NewGuid().ToString("N"));
         var work = Path.Combine(root, "work");
@@ -115,7 +117,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
         var server = new FakeModelServer();
         var template = configTemplate ?? DefaultConfig;
         var config = template.Replace("{{BASE_URL}}", server.BaseUrl, StringComparison.Ordinal);
-        return Task.FromResult(new RealAcpHarness(server, root, work, sessionRoot, config));
+        return Task.FromResult(new RealAcpHarness(server, root, work, sessionRoot, config, timeProvider));
     }
 
     public const string DefaultConfig = """
