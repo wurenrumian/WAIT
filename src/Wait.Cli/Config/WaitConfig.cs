@@ -455,7 +455,23 @@ public sealed class ThinkingConfig
 
 public sealed class WebSearchConfig
 {
+    /// <summary>When false, the websearch tool is not registered (webfetch stays available).</summary>
     public bool? Enabled { get; set; }
+
+    /// <summary>Search provider: duckduckgo (default, no key), exa, or tavily.</summary>
+    public string? Provider { get; set; }
+
+    /// <summary>API key for exa/tavily (supports {env:VAR} interpolation).</summary>
+    public string? ApiKey { get; set; }
+
+    /// <summary>Optional endpoint override for the active provider.</summary>
+    public string? Endpoint { get; set; }
+
+    /// <summary>Default number of results (1-10, default 5).</summary>
+    public int? MaxResults { get; set; }
+
+    /// <summary>Request timeout in milliseconds (default 20000).</summary>
+    public int? TimeoutMs { get; set; }
 }
 
 /// <summary>Session retention/prune policy (top-level <c>sessions</c>). Zero disables a limit.</summary>

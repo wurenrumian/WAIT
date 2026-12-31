@@ -60,6 +60,7 @@ public sealed class SessionRuntime : IAsyncDisposable
     private DateTimeOffset? _lastIdleCompactRequestAt;
     private ResolvedModel? _model;
     private string _modelId = string.Empty;
+    private string _modeId = SessionModes.Full;
     private string? _effort;
     private bool _titleSet;
     private bool _modelOrSystemChanged;
@@ -112,6 +113,25 @@ public sealed class SessionRuntime : IAsyncDisposable
         long DurationMs);
 
     public string SessionId => _store.SessionId;
+
+    /// <summary>Current interaction mode: <see cref="SessionModes.Full"/> or <see cref="SessionModes.Ask"/>.</summary>
+    public string ModeId => Volatile.Read(ref _modeId);
+
+    public bool TrySetMode(string modeId)
+    {
+        if (modeId != SessionModes.Full && modeId != SessionModes.Ask)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _modeId, modeId);
+        return true;
+    }
+
+    /// <summary>Ask mode forces approval for every mutating/executing tool while read/search/fetch stay auto-allowed.</summary>
+    private bool ForceAsk(string action) =>
+        ModeId == SessionModes.Ask &&
+        action is not ("read" or "glob" or "grep" or "mcp_search" or "webfetch" or "websearch");
     public string Cwd { get; }
     public string SessionDirectory => _store.SessionDirectory;
     public string? ModelId => _modelId;
@@ -1054,14 +1074,20 @@ public sealed class SessionRuntime : IAsyncDisposable
         var rawInput = args;
         var hasTool = _registry.TryGet(call.Name, out var tool);
         var displayName = call.Name;
-        var title = tool?.Name == "shell"
-            ? $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}"
-            : $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}";
+        var title = tool?.Name switch
+        {
+            "shell" => $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}",
+            "webfetch" => $"webfetch: {TruncateText(GetString(args, "url") ?? call.Name, 80)}",
+            "websearch" => $"websearch: {TruncateText(GetString(args, "query") ?? call.Name, 80)}",
+            _ => $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}",
+        };
         var kind = tool?.PermissionAction switch
         {
             "read" => "read",
             "edit" => "edit",
             "shell" or "execute" => "execute",
+            "webfetch" => "fetch",
+            "websearch" => "search",
             "mcp" => "other",
             _ => "other",
         };
@@ -1118,7 +1144,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                         call.Name,
                         permissionCall,
                         (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                        ct).ConfigureAwait(false);
+                        ct,
+                        forceAsk: ForceAsk(permAction)).ConfigureAwait(false);
                     if (outcome == PermissionOutcomeKind.Allow)
                     {
                         permAction = action;
@@ -1129,7 +1156,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                             call.Name,
                             permissionCall,
                             (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                            ct).ConfigureAwait(false);
+                            ct,
+                            forceAsk: ForceAsk(action)).ConfigureAwait(false);
                     }
                 }
                 else
@@ -1140,7 +1168,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                         call.Name,
                         permissionCall,
                         (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                        ct).ConfigureAwait(false);
+                        ct,
+                        forceAsk: ForceAsk(action)).ConfigureAwait(false);
                 }
             }
             else
@@ -1151,7 +1180,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                     call.Name,
                     permissionCall,
                     (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                    ct).ConfigureAwait(false);
+                    ct,
+                    forceAsk: ForceAsk(action)).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1262,7 +1292,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                 fullName,
                 permissionCall,
                 (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                ct).ConfigureAwait(false);
+                ct,
+                forceAsk: ForceAsk(subAction)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

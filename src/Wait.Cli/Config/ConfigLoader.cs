@@ -3078,7 +3078,12 @@ public static partial class ConfigLoader
             "websearch": {
               "type": "object",
               "properties": {
-                "enabled": { "type": "boolean" }
+                "enabled": { "type": "boolean", "description": "When false, the websearch tool is not registered (webfetch stays available)" },
+                "provider": { "type": "string", "enum": ["duckduckgo", "exa", "tavily"], "default": "duckduckgo", "description": "Search provider (default duckduckgo, no API key)" },
+                "apiKey": { "type": "string", "description": "API key for exa/tavily (supports {env:VAR})" },
+                "endpoint": { "type": "string", "description": "Optional endpoint override for the active provider" },
+                "maxResults": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 },
+                "timeoutMs": { "type": "integer", "minimum": 1, "default": 20000 }
               }
             },
             "sessions": {

@@ -66,6 +66,8 @@ public sealed class SessionManager : IAsyncDisposable
                 return await HandleSessionPromptAsync(parameters, ct).ConfigureAwait(false);
             case "session/set_model":
                 return HandleSetModel(parameters);
+            case "session/set_mode":
+                return await HandleSetModeAsync(parameters, ct).ConfigureAwait(false);
             case "session/load":
                 return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
             default:
@@ -157,7 +159,8 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
+            Modes: BuildModesState(runtime.ModeId));
 
         try
         {
@@ -207,7 +210,8 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
+            Modes: BuildModesState(runtime.ModeId));
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
 
@@ -268,6 +272,54 @@ public sealed class SessionManager : IAsyncDisposable
             pending.Completion.TrySetResult();
         }
     }
+
+    private async Task<JsonElement> HandleSetModeAsync(JsonElement? parameters, CancellationToken ct)
+    {
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModeParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/set_mode params.");
+
+        if (_svc is null || !_runtimes.TryGetValue(req.SessionId, out var runtime))
+        {
+            throw _dialect.CreateUnsupportedSessionError(req.SessionId);
+        }
+
+        if (string.IsNullOrWhiteSpace(req.ModeId) || !runtime.TrySetMode(req.ModeId))
+        {
+            throw new JsonRpcException(-32602, $"Unknown mode: {req.ModeId}");
+        }
+
+        try
+        {
+            await SendUpdateRawAsync(
+                runtime.SessionId,
+                new AcpSessionUpdate(
+                    SessionUpdate: "current_mode_update",
+                    CurrentModeId: runtime.ModeId),
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _trace.Log("warn", $"current_mode_update failed: {ex.Message}");
+        }
+
+        _trace.Log("session", $"session/set_mode id={runtime.SessionId} mode={runtime.ModeId}");
+        return AcpJsonContext.ToElement(new SessionSetModeResponse(), AcpJsonContext.Default.SessionSetModeResponse);
+    }
+
+    private static AcpModesState BuildModesState(string currentModeId) =>
+        new(
+            CurrentModeId: currentModeId,
+            AvailableModes:
+            [
+                new AcpModeInfo(
+                    Id: SessionModes.Full,
+                    Name: "Full access",
+                    Description: "All tools; configured permissions apply (default allow-all)."),
+                new AcpModeInfo(
+                    Id: SessionModes.Ask,
+                    Name: "Ask",
+                    Description: "Read, search and fetch run automatically; edit, shell, execute, MCP and external paths ask first."),
+            ]);
 
     private JsonElement HandleSetModel(JsonElement? parameters)
     {

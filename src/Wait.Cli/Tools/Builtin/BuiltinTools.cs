@@ -20,6 +20,11 @@ public static class BuiltinTools
         registry.Register(new GlobTool(searchEngine, config));
         registry.Register(new GrepTool(searchEngine, config));
         registry.Register(new ShellTool(config, processRunner));
+        registry.Register(new WebFetchTool(config));
+        if (config.Websearch?.Enabled != false)
+        {
+            registry.Register(new WebSearchTool(config));
+        }
     }
 
     public static ShellPlan ResolveShell(WaitConfig config)

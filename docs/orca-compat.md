@@ -36,7 +36,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - 权限：未配置 `permissionModes` 时按标准 ACP 走 `session/request_permission`（`allow_once/allow_always/reject_once/reject_always`）；`initialize` 的 `clientCapabilities` 含 `elicitation.form`。
 - 会话默认存储：`w8` 不依赖 Orca 传 `--session-dir`，默认落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖），因此跨重启可 `session/load`。
 
-**当前实现（T-0028 清理后）**：`w8 acp` 标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` + 反向 `session/request_permission`、`models` 字段、扩展 `usage_update` / `compaction_update` / `session_info_update` 直接可用；方言类为 `Dialect/OrcaAcpDialect.cs`。已删除 omp 壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、live steering（`_meta.steering` 与 `_session/steering` 返回 `-32601`）、`_omp/retry/end`、`planEndsReply` 等分支；`/model` 文本回执、`/context` 进度条行、`compaction` 回执保留为稳定文本格式。`~/.omp/agent` 仅作只读配置兼容输入。
+**当前实现（T-0028 清理后）**：`w8 acp` 标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` / `session/set_mode` + 反向 `session/request_permission`、`models` 与 `modes` 字段、扩展 `usage_update` / `compaction_update` / `session_info_update` 直接可用；方言类为 `Dialect/OrcaAcpDialect.cs`。已删除 omp 壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、live steering（`_meta.steering` 与 `_session/steering` 返回 `-32601`）、`_omp/retry/end`、`planEndsReply` 等分支；`/model` 文本回执、`/context` 进度条行、`compaction` 回执保留为稳定文本格式。`~/.omp/agent` 仅作只读配置兼容输入。
 
 ## 历史参考：omp 适配器契约（已退役，代码已于 T-0028 清理）
 
@@ -134,4 +134,5 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 2. `session/new` 返回的 `models` 在 Orca 模型下拉框的渲染与切换（自定义 ACP 走 `session/set_model`）。
 3. omp 回退路径：权限模式切换对 omp 壳的实际影响、`session/request_permission` 挂起期间 Cancel 的双工取消。
 4. 自定义 ACP agent 是否可用于子代理/automations（源码提示 non-bot automation 有限制）。
+- **会话模式 `full` / `ask`**：`session/new` 与 `session/load` 响应带 `modes: { currentModeId, availableModes:[{id:"full",name:"Full access"},{id:"ask",name:"Ask"}] }`；Orca 发 `session/set_mode { sessionId, modeId }` 切换，随后收到 `session/update { sessionUpdate:"current_mode_update", currentModeId }`。`ask` 模式下 `read/glob/grep/mcp_search/webfetch/websearch` 自动放行，`edit/shell/execute/MCP/external_directory` 一律弹审批（覆盖规则里的 allow），显式 deny 仍优先，会话级 `allow_always` 继续生效。新会话/加载默认 `full`。
 - **`usage_update` 实时上下文用量**：w8 在 `session/new`/`session/load` 后、每个 prompt 开始、每次模型流结束（provider usage 锚定 `input + cacheRead + cacheWrite + output`）、每个工具结果落盘后（估算视图 + 工具 schema）、compaction 完成后主动发 `session/update` `{sessionUpdate:"usage_update", used, size}`（值不变不重复）；Orca 后端收到即翻成 `context.usage` 实时刷新，不依赖 `session/prompt` 返回。

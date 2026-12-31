@@ -38,17 +38,18 @@ public sealed class PermissionCoordinator
         string toolName,
         AcpPermissionToolCall toolCall,
         Func<RequestPermissionParams, CancellationToken, Task<RequestPermissionResponse>> askHost,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool forceAsk = false)
     {
         var effect = _engine.Evaluate(action, resource);
-        if (effect == PermissionEffect.Allow)
-        {
-            return PermissionOutcomeKind.Allow;
-        }
-
         if (effect == PermissionEffect.Deny)
         {
             return PermissionOutcomeKind.Deny;
+        }
+
+        if (effect == PermissionEffect.Allow && !forceAsk)
+        {
+            return PermissionOutcomeKind.Allow;
         }
 
         var key = CacheKey(action, toolName);

@@ -40,7 +40,7 @@
 | `codeMode` | object | `{ enabled: false, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }` |
 | `provider` | object | OpenCode provider 表（旧别名 `providers`）；见下 |
 | `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
-| `websearch` | object | 占位 |
+| `websearch` | object | 网络搜索配置：`{ enabled?, provider?, apiKey?, endpoint?, maxResults?, timeoutMs? }`；`enabled:false` 时不注册 `websearch` 工具（`webfetch` 仍在） |
 | `sessions` | object | 会话保留/清理策略（`w8 session prune` 与 `pruneOnStart`），见下 |
 
 ### agents
@@ -187,7 +187,8 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - `resource` 在 `read` / `edit` / `external_directory` 开头为 `~`、`~/`、`$HOME`、`$HOME/` 时在加载时展开为用户目录一次。
 - 独立工具函数：`PermissionEngine.WildcardMatch(pattern, text)`；旧的 `PermissionEngine.GlobMatch`（支持 `**` 路径段）保留为通用路径工具。
 - v0 简化：shell 整串匹配（不拆复合命令）；`allow_always` 仅会话级内存缓存，不持久化为项目规则（后续任务）。
-- `external_directory`：提供 `PermissionEngine.CheckExternalDirectory(path, cwd, worktreeRoot?)`；路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）。工具层接入留待后续（本轮未改内置工具）。
+- `external_directory`：路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）；已接入 `read`/`edit` 工具前置检查（`wait://`、`local://` 不算外部目录）。
+- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch` 保持自动放行；显式 `deny` 规则始终优先；会话级 `allow_always` 缓存仍生效。
 
 ### 动作与工具对应
 
@@ -201,7 +202,9 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 | MCP 工具 `<server>/<tool>` | `<server>_<tool>`（非 `[A-Za-z0-9_-]` 字符替换为 `_`，保留 `-`） | `*` |
 | `mcp_search`（CodeMode） | `read` | `query` |
 | `code_execute`（CodeMode 外层） | `execute` | `*` |
-| 工作区外路径（待接线） | `external_directory` | 完整路径 |
+| `webfetch` | `webfetch` | URL |
+| `websearch` | `websearch` | 查询串 |
+| 工作区外路径 | `external_directory` | 完整路径（read/edit 前置检查） |
 
 ### 权限配置示例
 
@@ -390,4 +393,4 @@ OpenCode v2 新键（推荐）：
 - 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
 - OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
 - wait 扩展（OpenCode 没有）：`codeMode`、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
-- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`external_directory` 仅引擎 helper 尚未接入工具；`allow_always` 不持久化；`tool_output.max_lines` 仅解析尚未接入截断器；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`Program.cs` 仍以 `CommandLoader.Discover(config.Commands)` / `SkillLoader.Discover(config.Skills)` 构造服务，`command` map、`skills.enabled` 与 per-skill disable 需后续切到 `DiscoverFromConfig` 才能进入运行时（`skills.disable` 已通过清空有效 roots 生效）。
+- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`allow_always` 不持久化；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`mcp.timeout.catalog` 忽略；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

@@ -64,13 +64,23 @@ public sealed record AcpModelsState(
     List<AcpModelInfo> AvailableModels,
     string CurrentModelId);
 
+public sealed record AcpModeInfo(
+    string Id,
+    string Name,
+    string? Description = null);
+
+public sealed record AcpModesState(
+    string CurrentModeId,
+    List<AcpModeInfo> AvailableModes);
+
 public sealed record SessionNewParams(
     string Cwd,
     List<AcpMcpServer>? McpServers = null);
 
 public sealed record SessionNewResponse(
     string SessionId,
-    AcpModelsState? Models = null);
+    AcpModelsState? Models = null,
+    AcpModesState? Modes = null);
 
 public sealed record AcpContentBlock(
     string Type,
@@ -99,6 +109,12 @@ public sealed record SessionSetModelParams(
 
 public sealed record SessionSetModelResponse(
     string? ModelId = null);
+
+public sealed record SessionSetModeParams(
+    string SessionId,
+    string ModeId);
+
+public sealed record SessionSetModeResponse;
 
 public sealed record AcpToolLocation(
     string Path,
@@ -129,6 +145,7 @@ public sealed record AcpSessionUpdate(
     List<AcpToolLocation>? Locations = null,
     long? Used = null,
     long? Size = null,
+    string? CurrentModeId = null,
     string? UpdatedAt = null,
     List<AcpCommandInfo>? AvailableCommands = null,
     string? CompactionId = null,

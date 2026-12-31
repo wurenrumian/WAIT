@@ -14,6 +14,7 @@ tags: [feature-matrix, roadmap]
 | ACP over stdio（JSON-RPC 全双工 NDJSON，NativeAOT） | ✅ | `w8 acp` | T-0001 |
 | `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` | ✅ | Orca 方言已适配 | T-0001 |
 | `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always` | T-0010 |
+| ACP 模式 `full`（默认）/ `ask`（`session/set_mode` + `current_mode_update`；ask 对 edit/shell/execute/MCP/external_directory 强制审批） | ✅ | `read/glob/grep/mcp_search/webfetch/websearch` 在 ask 自动放行；显式 deny 优先；load 默认 full | T-0038 |
 | Orca 自定义 ACP agent 注册（`customAcpAgents`，不再借壳 omp） | 🟡 | 服务端 schema 已确认；实机注册/黄金帧待验证 | T-0001 |
 | omp 借壳模式（argv `--plugin-dir` 等、`_session/steering`、`planEndsReply`） | ❌ | 已退役并清理（T-0028） | T-0028 |
 | 流式 `compaction_update` / `compaction_summary_chunk` | ✅ | 对应 omp `qwC` 回执 | T-0014 |
@@ -52,7 +53,9 @@ tags: [feature-matrix, roadmap]
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
 | 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
-| `todo` 工具 / 后台 task 工具 / `web_search` / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉） | — |
+| `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
+| `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
+| `todo` 工具 / 后台 task 工具 / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉）；网络工具只做 `webfetch`/`websearch` | — |
 | `wait://session/*` 只读会话选择器 | ✅ | read/grep 读取渲染 transcript（offset/limit/literal/caseSensitive/context/limit），权限 resource 保持原始 URI | T-0029 |
 
 ## 4. 上下文管理（对标 omp）
@@ -96,7 +99,7 @@ tags: [feature-matrix, roadmap]
 | MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | catalog timeout 接受但暂忽略；stdio cwd 已传 | T-0030 |
 | compaction 键映射（`auto`/`background`/`buffer`/`keep.tokens`/`reserved`）、tool_output（`max_lines`/`max_bytes`） | ✅ | | T-0030 |
 | 文件搜索顺序（直接文件远→近、`.wait` 目录远→近、用户级、managed） | ✅ | | T-0030 |
-| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030 |
+| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030/T-0038 |
 | 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
 | 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
 | commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env}`；旧数组形状保留 warning | T-0032 |
