@@ -55,9 +55,8 @@
 ## 交互入口扩展（M4 后半，2026-12-30 新增需求）
 
 - Orca「自定义 ACP agent」注册已成为默认接入路径（Orca 1.4.327 更新包已内置；通用 ACP 方言，不再借壳）；omp 壳保留为 fallback。
-- 可选本地网络入口（不做 TUI/GUI）：
-  - `w8 serve`：loopback HTTP/SSE 暴露 ACP JSON-RPC（`POST /rpc`、`GET /events`），可选 bearer token；可选 REST 外观（`/v1/sessions`、`/v1/sessions/{id}/prompt` 流式 SSE）。
-  - `w8 mcp`（可选）：以 MCP server（stdio / Streamable HTTP）暴露会话控制工具，便于其他 agent 挂接。
+- 后续实现（后置，当前不做；不做 TUI/GUI）：`w8 serve` = loopback HTTP/SSE 暴露 ACP JSON-RPC（`POST /rpc`、`GET /events`），可选 bearer token；可选 REST 外观（`/v1/sessions`、`/v1/sessions/{id}/prompt` 流式 SSE）。
+- 明确不做：把 WAIT 包装成 MCP server（T-0021 已否决；agent 宿主已有 MCP 功能，无需反向套壳）。
 - 验证：curl 起会话→prompt→SSE 收 update；无 TUI/GUI；文本交互面仍只有协议，不含渲染。
 
 ## v1 — 平台与宿主演进

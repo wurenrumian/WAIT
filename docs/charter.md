@@ -14,7 +14,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 
 ## 定位
 
-- **纯运行时**：无 TUI、无 GUI；主入口是 stdio 上的 ACP 服务端（`w8 acp`），可另提供本地网络入口（HTTP/SSE 或 MCP server，如 `w8 serve`，见路线图），仍不提供 TUI/GUI。
+- **纯运行时**：无 TUI、无 GUI；主入口是 stdio 上的 ACP 服务端（`w8 acp`），后续可另提供本机 HTTP/SSE 入口（`w8 serve`，见路线图），仍不提供 TUI/GUI。
 - **被 Orca chat UI 拉起**：首选「自定义 ACP agent」注册（`command=w8.exe, args=["acp"]`，通用 ACP 方言）；`omp` 借壳（`agentCmdOverrides.omp`）仅作回退。
 - **配置模型**：OpenCode 形状的 `config.jsonc`（JSONC + `$schema` + permissions + `mcp.servers`），分层合并。
 - **扩展能力**：只有 MCP（stdio / HTTP 服务器）。没有插件系统，没有进程内 JS/TS 扩展 API。
@@ -32,7 +32,9 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - 强制 Git Bash；交互式 PTY；常驻 shell
 - SQLite 会话库；session 用 JSONL
 - ~~自建自定义 ACP agent 注册~~（已可用：Orca 已支持 `customAcpAgents` 注册，直接接入，不再需要借壳）
-- 网页界面 / 渲染型入口（网络入口若做，只做本机 HTTP/SSE 或 MCP，不做浏览器 UI）
+- 网页界面 / 渲染型入口（网络入口若做，只做本机 HTTP/SSE，不做浏览器 UI）
+- 把 WAIT 包装成 MCP server（明确不做：agent 宿主已有 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，不再反向套一层）
+- 当前不实现 `w8 serve`（记为后续，见路线图 / T-0020）
 
 ## 成功标准（v0）
 

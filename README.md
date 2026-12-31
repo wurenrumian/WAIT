@@ -11,7 +11,7 @@ only extension surface, and a small memory budget.
   `permissions`, `mcp.servers`, …)
 - Orca integration: register as a custom ACP agent (`command=w8.exe`, `args=["acp"]`);
   the legacy `agentCmdOverrides.omp` shell is kept only as a fallback
-- Other entry points: local HTTP/SSE or MCP server mode (`w8 serve` / `w8 mcp`) is planned; no TUI, no GUI
+- Other entry points: local HTTP/SSE mode (`w8 serve`) is planned for later; no TUI, no GUI, no MCP server wrapper
 
 ## Docs
 

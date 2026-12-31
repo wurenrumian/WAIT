@@ -71,10 +71,10 @@
 - **Orca 接入**：
   - 首选：Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
   - 回退：`agentCmdOverrides.omp` 借 omp 壳（带 omp 专用 argv `--plugin-dir/--session-dir/--model/--append-system-prompt` 与 `vJm` 方言特判；方言层隔离在 `OrcaOmpDialect`）。
-- **可选入口（不提供 TUI/GUI）**：
-  - 本机 HTTP/SSE 入口（`w8 serve`）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
-  - MCP server 模式：把 `session/new|prompt|cancel|load|set_model` 作为 MCP 工具暴露，便于 Orca/其他宿主以 MCP 挂接。
-  - 设计取舍与推荐顺序见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
+- **可选入口（不提供 TUI/GUI；MCP 套壳明确不做）**：
+  - 本机 HTTP/SSE 入口（`w8 serve`，后续实现）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
+  - 不把自身包装成 MCP server（不做的原因：agent 宿主本身已具备 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，无需再反向套一层）。
+  - 方案见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
 - 具体 Orca 契约见 [Orca 兼容](./orca-compat.md)。
 
 ## 启动 / 宿主接口（Orca 侧，供参考）
