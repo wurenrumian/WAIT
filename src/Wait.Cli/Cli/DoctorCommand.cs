@@ -11,7 +11,7 @@ public static class DoctorCommand
     public static int Run(TextWriter output, ConfigLoadOptions? configOptions = null)
     {
         var (shellKind, shellPath) = DetectAutoShell();
-        var compat = OmpCompatReader.Load();
+        var compat = LoadCompat(configOptions);
         var config = ConfigLoader.Load(configOptions);
 
         var effectiveShell = ResolveEffectiveShell(config.Config.Shell);
@@ -61,6 +61,57 @@ public static class DoctorCommand
         }
 
         return ("cmd", comspec);
+    }
+
+    private static OmpCompatSnapshot LoadCompat(ConfigLoadOptions? options)
+    {
+        if (options is null)
+        {
+            return OmpCompatReader.Load();
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.OmpAgentDir))
+        {
+            return OmpCompatReader.Load(options.OmpAgentDir);
+        }
+
+        if (options.Env is not null)
+        {
+            var envDir = GetEnv(options.Env, "PI_CODING_AGENT_DIR");
+            if (!string.IsNullOrWhiteSpace(envDir))
+            {
+                return OmpCompatReader.Load(envDir);
+            }
+
+            var home = GetEnv(options.Env, "HOME");
+            if (string.IsNullOrWhiteSpace(home))
+            {
+                home = GetEnv(options.Env, "USERPROFILE");
+            }
+
+            var baseDir = string.IsNullOrWhiteSpace(home) ? Path.GetTempPath() : home!;
+            return OmpCompatReader.Load(Path.Combine(baseDir, ".wait-no-omp-compat"));
+        }
+
+        return OmpCompatReader.Load();
+    }
+
+    private static string? GetEnv(IReadOnlyDictionary<string, string> env, string name)
+    {
+        if (env.TryGetValue(name, out var exact))
+        {
+            return exact;
+        }
+
+        foreach (var (key, value) in env)
+        {
+            if (key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                return value;
+            }
+        }
+
+        return null;
     }
 
     private static (string Kind, string Path) ResolveEffectiveShell(ShellConfig? shell)
@@ -179,14 +230,15 @@ public static class DoctorCommand
             return false;
         }
 
+        Process? proc = null;
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
+            proc = Process.Start(new ProcessStartInfo
             {
                 FileName = path,
                 Arguments = "--version",
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
+                RedirectStandardError = false,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             });
@@ -195,14 +247,56 @@ public static class DoctorCommand
                 return false;
             }
 
-            var firstLine = proc.StandardOutput.ReadLine() ?? string.Empty;
-            proc.WaitForExit(1500);
+            var readTask = proc.StandardOutput.ReadLineAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            string firstLine;
+            try
+            {
+                firstLine = readTask.WaitAsync(timeout.Token).GetAwaiter().GetResult() ?? string.Empty;
+            }
+            catch (OperationCanceledException)
+            {
+                _ = readTask.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Process may have exited concurrently.
+                }
+
+                return false;
+            }
+
             return firstLine.Contains("msys", StringComparison.OrdinalIgnoreCase) ||
                    firstLine.Contains("cygwin", StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            if (proc is not null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.WaitForExit(200);
+                    }
+                }
+                catch
+                {
+                }
+
+                proc.Dispose();
+            }
         }
     }
 }

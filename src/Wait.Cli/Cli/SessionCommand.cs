@@ -139,9 +139,17 @@ public static class SessionCommand
 
     private static bool HasHelp(string[] args, int start)
     {
+        // Only leading flags (before the subcommand or "--") count as help. Tokens after the
+        // subcommand belong to that subcommand, e.g. `w8 session search -h` is a query.
         for (var i = start; i < args.Length; i++)
         {
-            if (args[i] is "--help" or "-h")
+            var arg = args[i];
+            if (arg == "--" || !arg.StartsWith('-'))
+            {
+                return false;
+            }
+
+            if (arg is "--help" or "-h")
             {
                 return true;
             }
@@ -432,6 +440,7 @@ public static class SessionCommand
                 return 0;
             }
 
+            var tempPath = string.Empty;
             try
             {
                 var fullOutput = Path.GetFullPath(output!);
@@ -441,11 +450,30 @@ public static class SessionCommand
                     Directory.CreateDirectory(directory);
                 }
 
-                File.WriteAllText(fullOutput, content);
+                // Write to a sibling temp file, then atomically replace the target.
+                tempPath = fullOutput + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                File.WriteAllText(tempPath, content);
+                File.Move(tempPath, fullOutput, overwrite: true);
+                tempPath = string.Empty;
                 return 0;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
+                if (tempPath.Length > 0)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath))
+                        {
+                            File.Delete(tempPath);
+                        }
+                    }
+                    catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+                    {
+                        // Best-effort temp cleanup; report the original failure.
+                    }
+                }
+
                 stderr.WriteLine($"Failed to write export file '{output}': {ex.Message}");
                 return 1;
             }
@@ -663,13 +691,14 @@ public static class SessionCommand
         var root = SessionStore.ResolveRoot(rootOverride);
         var isInteractive = interactive ?? (stdin is not null || !Console.IsInputRedirected);
         Func<int, bool>? confirm = null;
-        if (!yes && !dryRun && isInteractive)
+        if (!yes && !dryRun && !json && isInteractive)
         {
             var reader = stdin ?? Console.In;
             confirm = count =>
             {
-                stdout.Write($"Prune {count} item(s)? [y/N] ");
-                stdout.Flush();
+                // Prompts go to stderr so machine-readable stdout stays clean.
+                stderr.Write($"Prune {count} item(s)? [y/N] ");
+                stderr.Flush();
                 var line = reader.ReadLine();
                 return line is not null
                        && (line.Trim().Equals("y", StringComparison.OrdinalIgnoreCase)
@@ -853,15 +882,7 @@ public static class SessionCommand
                     limit = parsedLimit;
                     break;
                 case "--cwd":
-                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
-                    {
-                        cwd = args[++i];
-                    }
-                    else
-                    {
-                        cwd = Directory.GetCurrentDirectory();
-                    }
-
+                    cwd = ParseSearchCwd(args, ref i, positionals);
                     break;
                 default:
                     if (args[i].StartsWith("--", StringComparison.Ordinal))
@@ -926,6 +947,35 @@ public static class SessionCommand
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private static string ParseSearchCwd(string[] args, ref int i, List<string> positionals)
+    {
+        const string Option = "--cwd";
+        var arg = args[i];
+        if (arg.StartsWith(Option + "=", StringComparison.Ordinal))
+        {
+            var value = arg[(Option.Length + 1)..];
+            return value.Length > 0 ? value : Directory.GetCurrentDirectory();
+        }
+
+        if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+        {
+            var next = args[i + 1];
+            // `--cwd needle` must not swallow the positional query word. Consume the next token
+            // as the cwd value only when it looks like a path (or the query is already present).
+            if (positionals.Count > 0
+                || Path.IsPathRooted(next)
+                || next.Contains('/')
+                || next.Contains('\\')
+                || Directory.Exists(next))
+            {
+                i++;
+                return next;
+            }
+        }
+
+        return Directory.GetCurrentDirectory();
+    }
 
     private static bool TryTakeValue(string[] args, ref int index, string option, TextWriter stderr, out string? value)
     {

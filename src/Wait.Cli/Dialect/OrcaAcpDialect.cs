@@ -78,7 +78,7 @@ public sealed class OrcaAcpDialect : IAcpDialect
         var detail = $"Provider request failed: {message}";
         if (retryAfterMs is > 0)
         {
-            detail += $" (retry-after-ms={retryAfterMs})";
+            detail += $" (retry-after-ms={retryAfterMs.Value.ToString(CultureInfo.InvariantCulture)})";
         }
 
         var data = AcpJsonContext.ToElement(new DetailsErrorData(detail), AcpJsonContext.Default.DetailsErrorData);
@@ -126,7 +126,8 @@ public sealed class OrcaAcpDialect : IAcpDialect
         var maxNameLen = categories.Count > 0 ? categories.Max(c => c.Name.Length) : 8;
 
         var sb = new StringBuilder();
-        sb.Append("Context window: ").Append(windowTokens).Append(" tokens (").Append(usedPct).Append("% used)");
+        sb.Append("Context window: ").Append(windowTokens.ToString(CultureInfo.InvariantCulture)).Append(" tokens (")
+            .Append(usedPct.ToString(CultureInfo.InvariantCulture)).Append("% used)");
 
         const int barWidth = 10;
         foreach (var cat in categories)
@@ -141,7 +142,7 @@ public sealed class OrcaAcpDialect : IAcpDialect
             sb.Append(cat.Name.PadRight(maxNameLen));
             sb.Append(" [").Append(bar).Append("] ");
             sb.Append(pct.ToString(CultureInfo.InvariantCulture).PadLeft(3)).Append("% ");
-            sb.Append(tokens).Append(" tokens");
+            sb.Append(tokens.ToString(CultureInfo.InvariantCulture)).Append(" tokens");
         }
 
         return sb.ToString();
@@ -151,6 +152,6 @@ public sealed class OrcaAcpDialect : IAcpDialect
     public string FormatCompactionComplete(long tokensBefore, long tokensAfter, string summaryHint = "Context compacted.")
     {
         var suffix = string.IsNullOrWhiteSpace(summaryHint) ? "done." : summaryHint.Trim();
-        return $"Compaction complete. Tokens: {tokensBefore} -> {tokensAfter} {suffix}";
+        return $"Compaction complete. Tokens: {tokensBefore.ToString(CultureInfo.InvariantCulture)} -> {tokensAfter.ToString(CultureInfo.InvariantCulture)} {suffix}";
     }
 }

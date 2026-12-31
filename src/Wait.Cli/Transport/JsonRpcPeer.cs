@@ -86,14 +86,9 @@ public sealed class JsonRpcPeer : IDisposable
 
     public void Dispose()
     {
+        // _closedCts has no OS handle and concurrent senders/handlers still read its Token;
+        // disposing it here would surface ObjectDisposedException on the close path.
         MarkClosed(null);
-        try
-        {
-            _closedCts.Dispose();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
     }
 
     public async Task RunAsync(CancellationToken ct = default)
@@ -172,6 +167,14 @@ public sealed class JsonRpcPeer : IDisposable
 
         try
         {
+            // Close can race between the IsClosed check above and TryAdd. If MarkClosed already
+            // swept pending requests, this entry would never be cancelled: detect and unwind it.
+            if (IsClosed)
+            {
+                _pendingOutbound.TryRemove(idString, out _);
+                throw new OperationCanceledException("JSON-RPC peer is closed.", _closedCts.Token);
+            }
+
             var envelope = new JsonRpcRequestEnvelope("2.0", idElement, method, paramsElement);
             var json = JsonSerializer.Serialize(envelope, AcpJsonContext.Default.JsonRpcRequestEnvelope);
             try
@@ -184,7 +187,8 @@ public sealed class JsonRpcPeer : IDisposable
                 throw new OperationCanceledException("JSON-RPC peer closed while sending request.", ex, _closedCts.Token);
             }
 
-            var response = await tcs.Task.WaitAsync(ct).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, ClosedToken);
+            var response = await tcs.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             if (response.Error is not null)
             {
                 throw new JsonRpcException(response.Error.Code, response.Error.Message, response.Error.Data);
@@ -237,6 +241,7 @@ public sealed class JsonRpcPeer : IDisposable
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
             _trace.Log("warn", $"stdin read loop ended: {ex.Message}");
+            MarkClosed(ex);
         }
         finally
         {
@@ -322,8 +327,26 @@ public sealed class JsonRpcPeer : IDisposable
                 {
                     var clonedId = idProp.Clone();
                     var key = Interlocked.Increment(ref _nextInboundKey);
-                    var task = Task.Run(() => HandleInboundRequestAsync(key, clonedId, method, clonedParams, peerCt), peerCt);
-                    _inflightInbound[key] = task;
+                    // Reserve the slot before scheduling the handler: a fast handler removes the
+                    // slot in its finally, so registering afterwards would leak the entry forever.
+                    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _inflightInbound[key] = done.Task;
+                    _ = Task.Run(
+                        async () =>
+                        {
+                            try
+                            {
+                                await HandleInboundRequestAsync(key, clonedId, method, clonedParams, done, peerCt).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                if (_inflightInbound.TryRemove(key, out _))
+                                {
+                                    done.TrySetResult();
+                                }
+                            }
+                        },
+                        CancellationToken.None);
                 }
                 else
                 {
@@ -348,9 +371,25 @@ public sealed class JsonRpcPeer : IDisposable
                 if (_pendingOutbound.TryRemove(idKey, out var tcs))
                 {
                     JsonRpcErrorObject? err = null;
-                    if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind == JsonValueKind.Object)
+                    if (root.TryGetProperty("error", out var errProp))
                     {
-                        err = errProp.Deserialize(AcpJsonContext.Default.JsonRpcErrorObject);
+                        if (errProp.ValueKind == JsonValueKind.Object)
+                        {
+                            try
+                            {
+                                err = errProp.Deserialize(AcpJsonContext.Default.JsonRpcErrorObject);
+                            }
+                            catch (JsonException ex)
+                            {
+                                _trace.Log("error", $"Malformed JSON-RPC error object: {ex.Message}");
+                            }
+
+                            err ??= new JsonRpcErrorObject(-32603, "Malformed JSON-RPC error object.");
+                        }
+                        else
+                        {
+                            err = new JsonRpcErrorObject(-32603, "Malformed JSON-RPC error payload.");
+                        }
                     }
 
                     JsonElement? res = root.TryGetProperty("result", out var resProp) ? resProp.Clone() : null;
@@ -369,6 +408,7 @@ public sealed class JsonRpcPeer : IDisposable
         JsonElement id,
         string method,
         JsonElement? parameters,
+        TaskCompletionSource done,
         CancellationToken ct)
     {
         try
@@ -382,12 +422,14 @@ public sealed class JsonRpcPeer : IDisposable
         {
             await SendErrorAsync(id, ex.Code, ex.Message, ex.ErrorData, ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || IsClosed)
         {
             await SendErrorAsync(id, -32800, "Request cancelled.", null, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            // Includes OperationCanceledException raised by an internal timeout (e.g. HTTP):
+            // the peer/turn itself was not cancelled, so report an internal error, not -32800.
             if (!IsClosed)
             {
                 _trace.Log("error", $"Unhandled error in {method}: {ex}");
@@ -399,6 +441,7 @@ public sealed class JsonRpcPeer : IDisposable
         finally
         {
             _inflightInbound.TryRemove(key, out _);
+            done.TrySetResult();
         }
     }
 
