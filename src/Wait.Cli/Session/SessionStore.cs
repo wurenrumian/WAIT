@@ -76,6 +76,15 @@ public sealed class SessionStore : IDisposable
     /// <summary>Problems found while loading the log (bad JSON lines etc.).</summary>
     public IReadOnlyList<string> LoadWarnings => _loadWarnings;
 
+    /// <summary>Thread-safe copy of all entries (for exporters that must not race appends).</summary>
+    public SessionLogEntry[] SnapshotEntries()
+    {
+        lock (_gate)
+        {
+            return [.. _entries];
+        }
+    }
+
     /// <summary>override ?? WAIT_SESSION_DIR ?? &lt;UserProfile&gt;/.config/wait/sessions</summary>
     public static string ResolveRoot(string? sessionDirOverride)
     {

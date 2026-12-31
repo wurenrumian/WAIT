@@ -17,7 +17,7 @@
 | `agents` | map | 见下 |
 | `permissions` | array | 有序规则：`{ action, resource, effect }` |
 | `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（默认 30000ms） |
-| `compaction` | object | `{ auto: true, keepRecentTokens: 20000, reservePercent: 15, reserveMinTokens: 16384, maxTokens: 690000 }` |
+| `compaction` | object | `{ auto: true, keepRecentTokens: 20000, reservePercent: 15, reserveMinTokens: 16384, maxTokens: 690000, preSummary: true, preSummaryAtPercent: 0.8 }` |
 | `instructions` | array | 额外指令文件/glob 路径（默认还会读 `AGENTS.md`/`WAIT.md`） |
 | `skills` | array | skills 目录（`SKILL.md` 渐进披露） |
 | `commands` | array | 自定义命令 markdown 目录（可选） |
@@ -28,6 +28,7 @@
 | `providers` | object | 模型提供方（见下）；支持 `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、无鉴权（`auth: "none"`）与 `promptCacheSessionHeader` |
 | `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
 | `websearch` | object | 占位，v0 可不实现 |
+| `sessionExport` | object | `{ omp: false, root?: string }`：把 w8 会话额外导出为 omp/Orca 兼容 JSONL（见下） |
 
 ### agents
 
@@ -126,11 +127,25 @@
 
 - `model`: 无（必须配置或 `WAIT_MODEL`）
 - `mcp.timeout`: 30000
-- `compaction.auto`: true；`keepRecentTokens`: 20000
+- `compaction.auto`: true；`keepRecentTokens`: 20000；`preSummary`: true（达到自动压缩阈值 80% 时在 turn 结束后的空闲期后台预摘要）；`preSummaryAtPercent`: 0.8
 - `shell`: auto
 - `images.noAutoResize`: false；`maxDimension`: 1568；`maxBytes`: 524288；`evictionStep`: 0.25；`blockImages`: false
 - `tool_output`: 见上；`read` 默认读 300 行（`read.defaultLimit`）
 - `codeMode.enabled`: false
+- `sessionExport.omp`: false（默认不写 `~/.omp/agent`）；`sessionExport.root`: 无（依次取 `OMP_AGENT_DIR`、`PI_CODING_AGENT_DIR`、`~/.omp/agent`）
+
+### sessionExport（omp 兼容 JSONL，默认关闭）
+
+```jsonc
+"sessionExport": {
+  "omp": true,                    // 默认 false：关闭时绝不写 omp 目录
+  "root": null                    // 可选覆盖 omp agent 根；null 时用 OMP_AGENT_DIR / PI_CODING_AGENT_DIR / ~/.omp/agent
+}
+```
+
+- 开启后每个 turn 结束（成功/取消/失败）及会话关闭时，把当前会话整文件原子重写到 `~/.omp/agent/sessions/<编码cwd>/<timestamp>_<sessionId>.jsonl`（编码规则同 omp：临时目录 `-tmp-…`、home 下 `-…`、其他绝对路径 `--D--path--`）。
+- 只重写本会话自己的导出文件；不覆盖/删除既有的其他 omp 会话文件。写失败只记 trace，不影响 turn。
+- 行结构对齐 omp：`title`、`session`（version 3 / id / timestamp / cwd）、`model_change`（model）、`message`（role: `user` / `assistant` / `toolResult`，content parts: `text` / `thinking` / `toolCall` / `image`，toolCall `arguments` 为对象）、`compaction`（summary）；每条事件带 `id`/`parentId` 链。
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 

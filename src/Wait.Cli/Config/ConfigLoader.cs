@@ -18,7 +18,7 @@ public static partial class ConfigLoader
     {
         "$schema", "model", "default_agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "commands", "shell", "tool_output", "images", "codeMode",
-        "providers", "models", "websearch",
+        "providers", "models", "websearch", "sessionExport",
     };
 
     // Known OpenCode/omp keys we tolerate silently (explicitly ignored).
@@ -696,6 +696,7 @@ public static partial class ConfigLoader
         cfg.ToolOutput ??= new ToolOutputConfig();
         cfg.Images ??= new ImagesConfig();
         cfg.CodeMode ??= new CodeModeConfig();
+        cfg.SessionExport ??= new SessionExportConfig();
     }
 
     private static AgentConfig? FindActiveAgent(WaitConfig cfg)
@@ -927,7 +928,9 @@ public static partial class ConfigLoader
                 "reservePercent": { "type": "number", "default": 15 },
                 "reserveMinTokens": { "type": "integer", "default": 16384 },
                 "maxTokens": { "type": "integer", "default": 690000 },
-                "compactionInstructions": { "type": "string" }
+                "compactionInstructions": { "type": "string" },
+                "preSummary": { "type": "boolean", "default": true },
+                "preSummaryAtPercent": { "type": "number", "default": 0.8, "minimum": 0, "maximum": 1 }
               }
             },
             "instructions": { "type": "array", "items": { "type": "string" } },
@@ -985,6 +988,13 @@ public static partial class ConfigLoader
               "type": "object",
               "properties": {
                 "enabled": { "type": "boolean" }
+              }
+            },
+            "sessionExport": {
+              "type": "object",
+              "properties": {
+                "omp": { "type": "boolean", "default": false, "description": "Write an omp-compatible JSONL copy under ~/.omp/agent/sessions after each turn" },
+                "root": { "type": "string", "description": "Override the omp agent dir (default: OMP_AGENT_DIR / PI_CODING_AGENT_DIR / ~/.omp/agent)" }
               }
             }
           },

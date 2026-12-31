@@ -26,6 +26,7 @@ public sealed class WaitConfig
     public Dictionary<string, ProviderConfig>? Providers { get; set; }
     public Dictionary<string, ModelConfig>? Models { get; set; }
     public WebSearchConfig? Websearch { get; set; }
+    public SessionExportConfig? SessionExport { get; set; }
 }
 
 public sealed class AgentConfig
@@ -113,6 +114,22 @@ public sealed class CompactionConfig
     public long ReserveMinTokens { get; set; } = 16384;
     public long MaxTokens { get; set; } = 690000;
     public string? CompactionInstructions { get; set; }
+
+    /// <summary>Start a background pre-summary once the context reaches the warning level (default true).</summary>
+    public bool PreSummary { get; set; } = true;
+
+    /// <summary>Warning level as a fraction of the auto-compact trigger (0..1, default 0.8).</summary>
+    public double PreSummaryAtPercent { get; set; } = 0.8;
+}
+
+/// <summary>Optional export of w8 sessions in omp/Orca-compatible JSONL format.</summary>
+public sealed class SessionExportConfig
+{
+    /// <summary>Write an omp-compatible JSONL copy after each turn. Off by default.</summary>
+    public bool Omp { get; set; }
+
+    /// <summary>Optional ~/.omp/agent override (else OMP_AGENT_DIR / PI_CODING_AGENT_DIR / ~/.omp/agent).</summary>
+    public string? Root { get; set; }
 }
 
 public sealed class ShellConfig

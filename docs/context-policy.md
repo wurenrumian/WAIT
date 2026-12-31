@@ -60,6 +60,7 @@
 | 预留 | `reserveMinTokens: 16384`, `reservePercent: 15` | 对应 `Auto-compact buf` |
 | 时机 | 工具循环内部阶段也检查；可后台预启动摘要，到阈值接入 | |
 | 配置指令 | `compactionInstructions`（omp 有） | 摘要提示 |
+| 预摘要 | `compaction.preSummary: true`, `preSummaryAtPercent: 0.8` | turn 结束空闲时达到阈值 80% 即后台摘要缓存；下一轮到阈值直接落 `compaction` 条目（不再调模型），上下文变化则丢弃缓存 |
 
 - Orca 侧事件：`compaction_update`（开始/结束）与 `compaction_summary_chunk`（摘要流）；回执文本格式见 orca-compat（`compaction failed:`、`tokensBefore/tokensAfter`）。
 
