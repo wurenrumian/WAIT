@@ -1,42 +1,35 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Text;
-using System.Text.Json;
-using Wait.Cli.Config;
 using Wait.Cli.Context;
-using Wait.Cli.Dialect;
-using Wait.Cli.Protocol;
-using Wait.Cli.Providers;
-using Wait.Cli.Tools;
-using Wait.Cli.Tools.CodeMode;
-using Wait.Cli.Tools.Mcp;
-using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
-public sealed partial class SessionRuntime
+/// <summary>
+/// Handles local slash commands (/model, /context, /shake, /compact). Stateless: all session
+/// mutations and output go through <see cref="SlashCommandContext"/>.
+/// </summary>
+public sealed class SlashCommandRouter : ISlashCommandRouter
 {
-    // ---------------- slash commands ----------------
-
-    private async Task<string?> TryHandleSlashAsync(string text, CancellationToken ct)
+    public async Task<bool> TryHandleAsync(string userText, SlashCommandContext ctx, CancellationToken ct)
     {
-        var commandLine = text.Split('\n', 2)[0].Trim();
+        ArgumentNullException.ThrowIfNull(userText);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var commandLine = userText.Split('\n', 2)[0].Trim();
         if (commandLine == "/model" || commandLine.StartsWith("/model ", StringComparison.Ordinal))
         {
             var arg = commandLine.Length > 6 ? commandLine[6..].Trim() : string.Empty;
             var reply = string.IsNullOrEmpty(arg)
-                ? $"Current model: {_modelId}"
-                : TryApplyModelForSlash(arg)
-                    ? _svc.Dialect.FormatModelSetReply(_modelId)
-                    : _svc.Dialect.FormatUnknownModelReply(arg);
-            await SendTextAsync(reply, ct).ConfigureAwait(false);
-            return "end_turn";
+                ? $"Current model: {ctx.CurrentModelId()}"
+                : ctx.TryApplyModel(arg)
+                    ? ctx.Dialect.FormatModelSetReply(ctx.CurrentModelId())
+                    : ctx.Dialect.FormatUnknownModelReply(arg);
+            await ctx.SendTextAsync(reply, ct).ConfigureAwait(false);
+            return true;
         }
 
         if (commandLine == "/context")
         {
-            await SendTextAsync(BuildContextReport(), ct).ConfigureAwait(false);
-            return "end_turn";
+            await ctx.SendTextAsync(ctx.BuildContextReport(), ct).ConfigureAwait(false);
+            return true;
         }
 
         if (commandLine == "/shake" || commandLine.StartsWith("/shake ", StringComparison.Ordinal))
@@ -71,55 +64,44 @@ public sealed partial class SessionRuntime
 
             if (invalid)
             {
-                await SendTextAsync(
+                await ctx.SendTextAsync(
                     $"Unknown shake mode: {arg}. Usage: /shake [elide|images|thinking|16k|4k]",
                     ct).ConfigureAwait(false);
-                return "end_turn";
+                return true;
             }
 
-            var view = BuildViewMessages();
-            var before = TokenEstimator.EstimateMessages(view) + _systemEstimateTokens;
-            var planned = _planner.PlanShake(view, _reductions, mode, protectRecentTokens);
-            foreach (var entry in planned)
-            {
-                _store.AppendReduction(entry);
-                _reductions.Add(entry);
-            }
+            var view = ctx.BuildViewMessages();
+            var before = TokenEstimator.EstimateMessages(view) + ctx.SystemEstimateTokens;
+            var planned = ctx.PlanShake(view, ctx.ExistingReductions, mode, protectRecentTokens);
+            ctx.ApplyReductions(planned);
 
-            if (planned.Count > 0)
-            {
-                _lastReductionAt = _time.GetUtcNow();
-                InvalidateContextAnchor();
-                MarkActivity();
-            }
-
-            var afterView = BuildViewMessages();
-            var after = TokenEstimator.EstimateMessages(afterView) + _systemEstimateTokens;
-            await SendTextAsync(
+            var afterView = ctx.BuildViewMessages();
+            var after = TokenEstimator.EstimateMessages(afterView) + ctx.SystemEstimateTokens;
+            await ctx.SendTextAsync(
                 planned.Count == 0
                     ? "Nothing to shake."
                     : $"Shaken: saved {Math.Max(0, before - after)} tokens ({planned.Count} reductions). Estimated context: {after} tokens.",
                 ct).ConfigureAwait(false);
             if (planned.Count > 0)
             {
-                await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+                await ctx.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
             }
 
-            return "end_turn";
+            return true;
         }
 
         if (commandLine == "/compact" || commandLine.StartsWith("/compact ", StringComparison.Ordinal))
         {
             var focus = commandLine.Length > 8 ? commandLine[8..].Trim() : null;
-            var reply = await CompactAsync(manual: true, focus, ct).ConfigureAwait(false);
+            var reply = await ctx.CompactAsync(focus, ct).ConfigureAwait(false);
             if (reply is not null)
             {
-                await SendTextAsync(reply, ct).ConfigureAwait(false);
+                await ctx.SendTextAsync(reply, ct).ConfigureAwait(false);
             }
 
-            return "end_turn";
+            return true;
         }
 
-        return null;
+        return false;
     }
 }

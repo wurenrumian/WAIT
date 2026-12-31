@@ -1,53 +1,106 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
-using Wait.Cli.Config;
 using Wait.Cli.Context;
+using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
-using Wait.Cli.Tools;
-using Wait.Cli.Tools.CodeMode;
-using Wait.Cli.Tools.Mcp;
-using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
-public sealed partial class SessionRuntime
+/// <summary>
+/// Context maintenance collaborator: cache-gated automatic reductions, auto/idle/manual/overflow
+/// compaction with background pre-summary, and the overflow/missing-output recovery plans.
+/// </summary>
+public sealed class CompactionCoordinator : ICompactionCoordinator
 {
+    private const int AutoCompactCooldownSteps = 3;
+    private static readonly TimeSpan IdleCompactTimeout = TimeSpan.FromSeconds(300);
+    private const long IdleCompactThresholdTokens = 200_000;
+
+    private readonly CompactionDependencies _deps;
+    private int _autoCompactCooldown;
+    private DateTimeOffset? _lastIdleCompactRequestAt;
+
+    private readonly Lock _preSummaryGate = new();
+    private int _preSummaryGeneration;
+    private CancellationTokenSource? _preSummaryCts;
+    private Task? _preSummaryTask;
+    private PreSummaryCache? _preSummaryCache;
+    private int _disposed;
+    private int _disposeStarted;
+
+    private sealed record CompactionPlan(
+        IReadOnlyList<ChatMessage> SummarizedMessages,
+        IReadOnlyList<ChatMessage> MainMessages,
+        IReadOnlyList<ChatMessage> TurnPrefixMessages,
+        IReadOnlyList<ChatMessage> TailMessages,
+        IReadOnlyList<string> SummarizedIds,
+        long TokensBefore,
+        string? FirstKeptEntryId,
+        bool IsSplitTurn,
+        int TurnStartIndex,
+        string? PreviousSummary);
+
+    private sealed record SummaryCallResult(string Text, SessionUsage Usage, long DurationMs);
+
+    private sealed record PreSummaryCache(
+        string SummaryText,
+        IReadOnlyList<string> TargetEventIds,
+        long TokensBefore,
+        string ModelId,
+        SessionUsage Usage,
+        long DurationMs);
+
+    public CompactionCoordinator(CompactionDependencies dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+        _deps = dependencies;
+    }
+
+    private CompactionConfig Config => _deps.Config;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0 || _deps.IsDisposed();
+
     /// <summary>
     /// Runs the automatic reduction pass for the current step. Returns the fingerprints of the
     /// inspected view when the view is unchanged (so the caller can reuse them for the request),
     /// or null once a rewrite changed the view.
     /// </summary>
-    private async Task<List<MessageFingerprint>?> MaybeAutoReduceAsync(ResolvedModel model, CancellationToken ct)
+    public async Task<List<MessageFingerprint>?> MaybeAutoReduceAsync(SessionContextState state, CancellationToken ct)
     {
-        var cfg = _svc.Config.Compaction!;
+        ArgumentNullException.ThrowIfNull(state);
+        var model = _deps.CurrentModel();
+        if (model is null)
+        {
+            return null;
+        }
+
+        var cfg = Config;
         var window = model.ContextWindow;
         var trigger = ComputeAutoCompactTrigger(cfg, window);
-        var view = BuildViewMessages();
+        var view = _deps.BuildViewMessages();
 
         // Prompt-cache suffix guard: pure appends keep the cached prefix hot; only a changed
         // prefix / context epoch (compaction, reduction, image eviction, model/system switch) allows
         // an automatic rewrite.
         var currentFingerprints = CacheSuffixGuard.Fingerprint(view);
-        var contextChanged = _modelOrSystemChanged || _lastRequestEpoch != _contextEpoch;
-        if (!CacheSuffixGuard.AllowsAutoReduction(_lastRequestFingerprints, currentFingerprints, contextChanged))
+        var contextChanged = state.ModelOrSystemChanged || state.LastRequestEpoch != state.ContextEpoch;
+        if (!CacheSuffixGuard.AllowsAutoReduction(state.LastRequestFingerprints, currentFingerprints, contextChanged))
         {
             return currentFingerprints;
         }
 
         var currentTokens = ContextTokenEstimator.Estimate(
             view,
-            _systemEstimateTokens,
-            ToolsEstimateTokens(),
-            _usageAnchor,
-            _contextEpoch);
+            _deps.SystemEstimateTokens(),
+            _deps.ToolsEstimateTokens(),
+            state.UsageAnchor,
+            state.ContextEpoch);
         var nearLimit = currentTokens >= trigger * 0.9;
         // Pure in-memory planning first: overflow logs are only materialized once the cache gate
         // allows the rewrite, so a hot cache never leaks orphan local://N.log files.
-        var plan = _planner.ComputeAutoPlan(view, _reductions, window, nearLimit);
+        var plan = _deps.Planner.ComputeAutoPlan(view, _deps.Store.Reductions, window, nearLimit);
         if (plan.Entries.Count == 0)
         {
             return currentFingerprints;
@@ -55,43 +108,43 @@ public sealed partial class SessionRuntime
 
         var plannedSavings = plan.TotalSavingsTokens;
         var gateInput = new CacheGateInput(
-            _time.GetUtcNow(),
-            _lastModelRequestAt,
-            _modelOrSystemChanged,
+            _deps.Time.GetUtcNow(),
+            state.LastModelRequestAt,
+            state.ModelOrSystemChanged,
             currentTokens,
             window,
-            _lastReductionAt,
-            _lastAutoReductionSavedTokens,
+            state.LastReductionAt,
+            state.LastAutoReductionSavedTokens,
             plannedSavings);
-        if (!_gate.ShouldRunAuto(gateInput))
+        if (!_deps.Gate.ShouldRunAuto(gateInput))
         {
             return currentFingerprints;
         }
 
-        var planned = _planner.MaterializeOverflow(plan);
+        var planned = _deps.Planner.MaterializeOverflow(plan);
         foreach (var entry in planned)
         {
-            _store.AppendReduction(entry);
-            _reductions.Add(entry);
+            _deps.Store.AppendReduction(entry);
         }
 
         if (planned.Count > 0)
         {
-            _lastReductionAt = _time.GetUtcNow();
-            _lastAutoReductionSavedTokens = plannedSavings;
-            InvalidateContextAnchor();
-            MarkActivity();
-            _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
-            await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+            state.LastReductionAt = _deps.Time.GetUtcNow();
+            state.LastAutoReductionSavedTokens = plannedSavings;
+            state.InvalidateAnchor();
+            _deps.MarkActivity();
+            _deps.Trace.Log("context", $"auto reduction: {planned.Count} entries");
+            await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
             return null;
         }
 
         return currentFingerprints;
     }
 
-    private async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
+    public async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
     {
-        var cfg = _svc.Config.Compaction!;
+        ArgumentNullException.ThrowIfNull(model);
+        var cfg = Config;
         if (!cfg.Auto || model.ContextWindow <= 0)
         {
             return false;
@@ -100,12 +153,12 @@ public sealed partial class SessionRuntime
         if (_autoCompactCooldown > 0)
         {
             _autoCompactCooldown--;
-            _svc.Trace.Log("context", $"auto-compact skipped: cooldown ({_autoCompactCooldown} remaining)");
+            _deps.Trace.Log("context", $"auto-compact skipped: cooldown ({_autoCompactCooldown} remaining)");
             return false;
         }
 
         var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
-        var tokens = EstimateCurrentContextTokens();
+        var tokens = _deps.EstimateContextTokens();
         if (tokens < trigger)
         {
             return false;
@@ -118,6 +171,251 @@ public sealed partial class SessionRuntime
             allowPreSummaryCache: true,
             ct).ConfigureAwait(false);
         return outcome.Applied;
+    }
+
+    public async Task<bool> MaybeRunIdleCompactionAsync(bool ignoreActiveTurn, CancellationToken ct)
+    {
+        if (IsDisposed || (!ignoreActiveTurn && _deps.IsTurnActive()))
+        {
+            return false;
+        }
+
+        var cfg = Config;
+        if (!cfg.Auto)
+        {
+            return false;
+        }
+
+        var model = _deps.CurrentModel();
+        if (model is null || model.ContextWindow <= 0)
+        {
+            return false;
+        }
+
+        if (_autoCompactCooldown > 0)
+        {
+            return false;
+        }
+
+        if (_deps.State.LastModelRequestAt is not { } last)
+        {
+            return false;
+        }
+
+        var now = _deps.Time.GetUtcNow();
+        if (now - last < IdleCompactTimeout || _lastIdleCompactRequestAt == last)
+        {
+            return false;
+        }
+
+        var threshold = Math.Min(model.ContextWindow, IdleCompactThresholdTokens);
+        if (_deps.EstimateContextTokens() < threshold)
+        {
+            return false;
+        }
+
+        _lastIdleCompactRequestAt = last;
+        try
+        {
+            var outcome = await CompactCoreAsync(
+                manual: false,
+                focus: null,
+                method: "idle",
+                allowPreSummaryCache: true,
+                ct).ConfigureAwait(false);
+            _deps.Trace.Log("context", $"idle compaction: applied={outcome.Applied}");
+            return outcome.Applied;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _deps.Trace.Log("context", $"idle compaction failed: {ex.Message}");
+            _autoCompactCooldown = AutoCompactCooldownSteps;
+            return false;
+        }
+    }
+
+    public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CancellationToken ct) =>
+        CompactAsync(trigger, focus: null, ct);
+
+    public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, string? focus, CancellationToken ct)
+    {
+        var (manual, method, allowPreSummaryCache) = trigger switch
+        {
+            CompactionTrigger.Auto => (false, "auto", true),
+            CompactionTrigger.Idle => (false, "idle", true),
+            CompactionTrigger.Manual => (true, "manual", false),
+            CompactionTrigger.Overflow => (false, "overflow", false),
+            CompactionTrigger.Incomplete => (false, "incomplete", false),
+            _ => (false, "auto", true),
+        };
+        return CompactCoreAsync(manual, focus, method, allowPreSummaryCache, ct);
+    }
+
+    public void SchedulePreSummaryIfEligible(SessionContextState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        var cfg = Config;
+        if (!cfg.Auto || !cfg.PreSummary || IsDisposed)
+        {
+            return;
+        }
+
+        var model = _deps.CurrentModel();
+        if (model is null)
+        {
+            return;
+        }
+
+        var provider = _deps.Catalog.ProviderFor(model);
+        if (provider is null)
+        {
+            return;
+        }
+
+        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var warm = (long)Math.Ceiling(trigger * EffectivePreSummaryPercent(cfg));
+        var tokens = _deps.EstimateContextTokens();
+        if (tokens < warm)
+        {
+            return;
+        }
+
+        var plan = BuildCompactionPlan(manual: false, out var planError);
+        if (plan is null)
+        {
+            if (planError is not null)
+            {
+                _deps.Trace.Log("context", $"pre-summary skipped: {planError}");
+            }
+
+            return;
+        }
+
+        CancellationTokenSource? previousCts = null;
+        Task? previousTask = null;
+        lock (_preSummaryGate)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (_preSummaryCache is not null &&
+                _preSummaryCache.TargetEventIds.SequenceEqual(plan.SummarizedIds, StringComparer.Ordinal))
+            {
+                return;
+            }
+
+            _preSummaryGeneration++;
+            var generation = _preSummaryGeneration;
+            previousCts = _preSummaryCts;
+            previousTask = _preSummaryTask;
+            _preSummaryCts = null;
+            _preSummaryCache = null;
+            var cts = new CancellationTokenSource();
+            _preSummaryCts = cts;
+            _preSummaryTask = Task.Run(async () =>
+            {
+                // Chain any still-running earlier pre-summary so DisposeAsync waits for both.
+                if (previousTask is not null)
+                {
+                    try
+                    {
+                        await previousTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                await RunPreSummaryAsync(generation, model, provider, plan, cts).ConfigureAwait(false);
+            });
+        }
+
+        if (previousCts is not null)
+        {
+            try
+            {
+                previousCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    public void CancelPreSummary(bool clearCache)
+    {
+        CancellationTokenSource? cts;
+        lock (_preSummaryGate)
+        {
+            _preSummaryGeneration++;
+            cts = _preSummaryCts;
+            _preSummaryCts = null;
+            if (clearCache)
+            {
+                _preSummaryCache = null;
+            }
+        }
+
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
+
+        Task? preSummaryTask;
+        CancellationTokenSource? preSummaryCts;
+        lock (_preSummaryGate)
+        {
+            Volatile.Write(ref _disposed, 1);
+            _preSummaryGeneration++;
+            preSummaryCts = _preSummaryCts;
+            _preSummaryCts = null;
+            preSummaryTask = _preSummaryTask;
+            _preSummaryTask = null;
+            _preSummaryCache = null;
+        }
+
+        if (preSummaryCts is not null)
+        {
+            try
+            {
+                preSummaryCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (preSummaryTask is not null)
+        {
+            try
+            {
+                await preSummaryTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Background pre-summary never throws; bounded wait only.
+            }
+        }
     }
 
     private static long ComputeAutoCompactTrigger(CompactionConfig cfg, long window) =>
@@ -152,8 +450,8 @@ public sealed partial class SessionRuntime
     private CompactionPlan? BuildCompactionPlan(bool manual, out string? error)
     {
         error = null;
-        var cfg = _svc.Config.Compaction!;
-        var view = BuildViewMessages();
+        var cfg = Config;
+        var view = _deps.BuildViewMessages();
         var summaryCount = view.Count > 0 && IsCompactionEntryId(view[0].Id) ? 1 : 0;
         var realCount = view.Count - summaryCount;
         if (realCount < 2)
@@ -167,7 +465,7 @@ public sealed partial class SessionRuntime
             real.Add(view[summaryCount + i]);
         }
 
-        var keep = ComputeEffectiveKeep(cfg, _model?.ContextWindow ?? SummaryBuilder.DefaultContextWindow);
+        var keep = ComputeEffectiveKeep(cfg, _deps.CurrentModel()?.ContextWindow ?? SummaryBuilder.DefaultContextWindow);
         var cut = CompactionPlanner.PlanCut(real, keep);
         if (cut is null)
         {
@@ -183,18 +481,18 @@ public sealed partial class SessionRuntime
                 return null;
             }
 
-            _svc.Trace.Log("context", $"compaction cut invalid ({message}); retrying at previous user boundary");
+            _deps.Trace.Log("context", $"compaction cut invalid ({message}); retrying at previous user boundary");
             var userBoundary = CompactionPlanner.FindTurnStartIndex(real, cut.FirstKeptIndex);
             if (userBoundary <= 0)
             {
-                _svc.Trace.Log("context", "compaction cut invalid: no earlier user boundary; skipping");
+                _deps.Trace.Log("context", "compaction cut invalid: no earlier user boundary; skipping");
                 return null;
             }
 
             cut = new CompactionCut(userBoundary, false, userBoundary);
             if (!TryValidateCut(real, cut, out violations))
             {
-                _svc.Trace.Log("context", $"compaction cut invalid after fallback: {string.Join("; ", violations)}");
+                _deps.Trace.Log("context", $"compaction cut invalid after fallback: {string.Join("; ", violations)}");
                 return null;
             }
         }
@@ -236,7 +534,7 @@ public sealed partial class SessionRuntime
             tail.Add(view[summaryCount + i]);
         }
 
-        var beforeTokens = TokenEstimator.EstimateMessages(view) + _systemEstimateTokens;
+        var beforeTokens = TokenEstimator.EstimateMessages(view) + _deps.SystemEstimateTokens();
         return new CompactionPlan(
             summarized,
             main,
@@ -270,7 +568,7 @@ public sealed partial class SessionRuntime
 
     private bool IsCompactionEntryId(string id)
     {
-        foreach (var entry in _store.Entries)
+        foreach (var entry in _deps.Store.Entries)
         {
             if (entry.Type == SessionEventTypes.Compaction && string.Equals(entry.Id, id, StringComparison.Ordinal))
             {
@@ -283,7 +581,7 @@ public sealed partial class SessionRuntime
 
     private string? ExtractPreviousSummary(ChatMessage summaryMessage)
     {
-        foreach (var entry in _store.Entries)
+        foreach (var entry in _deps.Store.Entries)
         {
             if (entry.Type == SessionEventTypes.Compaction
                 && string.Equals(entry.Id, summaryMessage.Id, StringComparison.Ordinal))
@@ -314,7 +612,7 @@ public sealed partial class SessionRuntime
         int maxOutputTokens)
     {
         var system = SummaryBuilder.BuildSummarySystemPrompt(
-            _svc.Config.Compaction,
+            Config,
             focus,
             splitTurnPrefix,
             previousSummary);
@@ -329,8 +627,8 @@ public sealed partial class SessionRuntime
             system,
             messages,
             [],
-            SessionId,
-            _effort,
+            _deps.SessionId,
+            _deps.CurrentEffort(),
             MaxOutputTokens: Math.Max(1, maxOutputTokens));
     }
 
@@ -345,7 +643,7 @@ public sealed partial class SessionRuntime
         string? compactionId,
         CancellationToken ct)
     {
-        var cfg = _svc.Config.Compaction!;
+        var cfg = Config;
         var budget = SummaryBuilder.ComputeBudget(cfg, model.ContextWindow);
         var minWindowBudget = SummaryBuilder.MinimumWindowBudget(budget);
         var options = new SummarySerializeOptions();
@@ -413,7 +711,7 @@ public sealed partial class SessionRuntime
                     }
 
                     overflowRetries++;
-                    _svc.Trace.Log("context", $"summary window overflow: budget {windowBudget} -> {halved} (retry {overflowRetries}/3)");
+                    _deps.Trace.Log("context", $"summary window overflow: budget {windowBudget} -> {halved} (retry {overflowRetries}/3)");
                     windowBudget = halved;
                 }
             }
@@ -445,7 +743,7 @@ public sealed partial class SessionRuntime
     {
         var summary = new StringBuilder();
         var usage = new SessionUsage();
-        await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
+        await foreach (var ev in _deps.Router.StreamAsync(request, ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
             switch (ev)
@@ -454,7 +752,7 @@ public sealed partial class SessionRuntime
                     summary.Append(td.Text);
                     if (compactionId is not null)
                     {
-                        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                        await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
                             SessionUpdate: "compaction_summary_chunk",
                             CompactionId: compactionId,
                             Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
@@ -474,6 +772,20 @@ public sealed partial class SessionRuntime
         }
 
         return (summary.ToString().Trim(), usage);
+    }
+
+    private static SessionUsage ToSessionUsage(UsageEvent usage)
+    {
+        var cacheRead = usage.CacheReadTokens ?? 0;
+        var cacheWrite = usage.CacheWriteTokens ?? 0;
+        return new SessionUsage
+        {
+            Input = usage.InputTokens,
+            Output = usage.OutputTokens,
+            CacheRead = cacheRead,
+            CacheWrite = cacheWrite,
+            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
+        };
     }
 
     private static void AddUsage(SessionUsage target, SessionUsage add)
@@ -557,7 +869,7 @@ public sealed partial class SessionRuntime
 
     private void CheckProgressGate(string method, ResolvedModel model, long tokensBefore, long tokensAfter)
     {
-        var cfg = _svc.Config.Compaction!;
+        var cfg = Config;
         if (model.ContextWindow <= 0)
         {
             return;
@@ -567,7 +879,7 @@ public sealed partial class SessionRuntime
         var band = (long)Math.Floor(0.8 * trigger);
         if (tokensAfter > band || tokensAfter >= tokensBefore)
         {
-            _svc.Trace.Log("warn", $"{method} compaction made insufficient progress: tokens {tokensBefore} -> {tokensAfter} (band {band}); auto-compact cooldown {AutoCompactCooldownSteps} steps");
+            _deps.Trace.Log("warn", $"{method} compaction made insufficient progress: tokens {tokensBefore} -> {tokensAfter} (band {band}); auto-compact cooldown {AutoCompactCooldownSteps} steps");
             _autoCompactCooldown = AutoCompactCooldownSteps;
         }
     }
@@ -587,7 +899,7 @@ public sealed partial class SessionRuntime
 
         if (!plan.SummarizedIds.SequenceEqual(cache.TargetEventIds, StringComparer.Ordinal))
         {
-            _svc.Trace.Log("context", "pre-summary cache discarded: context changed");
+            _deps.Trace.Log("context", "pre-summary cache discarded: context changed");
             return false;
         }
 
@@ -610,32 +922,32 @@ public sealed partial class SessionRuntime
         var violations = ReductionReplayer.FindInvariantViolations(preview);
         if (violations.Count > 0)
         {
-            _svc.Trace.Log("context", "pre-summary cache discarded: " + string.Join("; ", violations));
+            _deps.Trace.Log("context", "pre-summary cache discarded: " + string.Join("; ", violations));
             return new CompactionOutcome(false, null, "invalid pre-summary");
         }
 
         var beforeTokens = plan.TokensBefore;
-        var afterTokens = TokenEstimator.EstimateMessages(preview) + _systemEstimateTokens;
-        _store.AppendCompaction(
+        var afterTokens = TokenEstimator.EstimateMessages(preview) + _deps.SystemEstimateTokens();
+        _deps.Store.AppendCompaction(
             cache.SummaryText,
             beforeTokens,
             afterTokens,
             plan.SummarizedIds,
             plan.FirstKeptEntryId,
             "pre-summary");
-        _store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
-        _lastReductionAt = _time.GetUtcNow();
-        InvalidateContextAnchor();
-        MarkActivity();
+        _deps.Store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
+        _deps.State.LastReductionAt = _deps.Time.GetUtcNow();
+        _deps.State.InvalidateAnchor();
+        _deps.MarkActivity();
         CheckProgressGate("pre-summary", model, beforeTokens, afterTokens);
-        _svc.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
+        _deps.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
 
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
             SessionUpdate: "compaction_update",
             CompactionId: compactionId,
             Status: "completed",
             Summary: [new AcpCompactionSummaryEntry("text", cache.SummaryText)]), ct).ConfigureAwait(false);
-        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+        await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
         return new CompactionOutcome(true, null, null);
     }
 
@@ -643,7 +955,7 @@ public sealed partial class SessionRuntime
     {
         try
         {
-            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
                 SessionUpdate: "compaction_update",
                 CompactionId: compactionId,
                 Status: "failed",
@@ -651,7 +963,7 @@ public sealed partial class SessionRuntime
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _svc.Trace.Log("warn", $"compaction failed update could not be sent: {ex.Message}");
+            _deps.Trace.Log("warn", $"compaction failed update could not be sent: {ex.Message}");
         }
     }
 
@@ -662,14 +974,14 @@ public sealed partial class SessionRuntime
         bool allowPreSummaryCache,
         CancellationToken ct)
     {
-        if (_model is null)
+        var model = _deps.CurrentModel();
+        if (model is null)
         {
-            throw _svc.Dialect.CreateNoModelSelectedError();
+            throw _deps.Dialect.CreateNoModelSelectedError();
         }
 
-        var model = _model;
-        var provider = _svc.Catalog.ProviderFor(model)
-            ?? throw _svc.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
+        var provider = _deps.Catalog.ProviderFor(model)
+            ?? throw _deps.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
         var plan = BuildCompactionPlan(manual, out var planError);
         if (plan is null)
         {
@@ -677,10 +989,10 @@ public sealed partial class SessionRuntime
             {
                 if (manual)
                 {
-                    return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(planError), planError);
+                    return new CompactionOutcome(false, _deps.Dialect.FormatCompactionFailed(planError), planError);
                 }
 
-                _svc.Trace.Log("context", $"auto compaction skipped: {planError}");
+                _deps.Trace.Log("context", $"auto compaction skipped: {planError}");
                 _autoCompactCooldown = AutoCompactCooldownSteps;
                 return new CompactionOutcome(false, null, planError);
             }
@@ -699,7 +1011,7 @@ public sealed partial class SessionRuntime
             }
         }
 
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
             SessionUpdate: "compaction_update",
             CompactionId: compactionId,
             Status: "in_progress"), ct).ConfigureAwait(false);
@@ -724,10 +1036,10 @@ public sealed partial class SessionRuntime
             await TrySendCompactionFailedAsync(compactionId, ex.Message).ConfigureAwait(false);
             if (manual)
             {
-                return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(ex.Message), ex.Message);
+                return new CompactionOutcome(false, _deps.Dialect.FormatCompactionFailed(ex.Message), ex.Message);
             }
 
-            _svc.Trace.Log("context", $"{method} compaction failed: {ex.Message}");
+            _deps.Trace.Log("context", $"{method} compaction failed: {ex.Message}");
             _autoCompactCooldown = AutoCompactCooldownSteps;
             return new CompactionOutcome(false, null, ex.Message);
         }
@@ -745,160 +1057,49 @@ public sealed partial class SessionRuntime
             await TrySendCompactionFailedAsync(compactionId, reason).ConfigureAwait(false);
             if (manual)
             {
-                return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(reason), reason);
+                return new CompactionOutcome(false, _deps.Dialect.FormatCompactionFailed(reason), reason);
             }
 
-            _svc.Trace.Log("context", $"auto compaction rejected: {reason}");
+            _deps.Trace.Log("context", $"auto compaction rejected: {reason}");
             _autoCompactCooldown = AutoCompactCooldownSteps;
             return new CompactionOutcome(false, null, reason);
         }
 
         var beforeTokens = plan.TokensBefore;
-        var afterTokens = TokenEstimator.EstimateMessages(preview) + _systemEstimateTokens;
-        _store.AppendCompaction(
+        var afterTokens = TokenEstimator.EstimateMessages(preview) + _deps.SystemEstimateTokens();
+        _deps.Store.AppendCompaction(
             finalSummary,
             beforeTokens,
             afterTokens,
             plan.SummarizedIds,
             plan.FirstKeptEntryId,
             method);
-        _store.AppendModelUsage(
+        _deps.Store.AppendModelUsage(
             method == "manual" ? "compaction:manual" : $"compaction:{method}",
             model.Id,
             usage,
             durationMs);
-        _lastReductionAt = _time.GetUtcNow();
-        InvalidateContextAnchor();
-        MarkActivity();
+        _deps.State.LastReductionAt = _deps.Time.GetUtcNow();
+        _deps.State.InvalidateAnchor();
+        _deps.MarkActivity();
         CheckProgressGate(method, model, beforeTokens, afterTokens);
 
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
             SessionUpdate: "compaction_update",
             CompactionId: compactionId,
             Status: "completed",
             Summary: [new AcpCompactionSummaryEntry("text", finalSummary)]), ct).ConfigureAwait(false);
-        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+        await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
 
         if (manual)
         {
             return new CompactionOutcome(
                 true,
-                _svc.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {plan.SummarizedIds.Count} messages."),
+                _deps.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {plan.SummarizedIds.Count} messages."),
                 null);
         }
 
         return new CompactionOutcome(true, null, null);
-    }
-
-    /// <summary>Summarize the oldest turns with the model and record a compaction entry.</summary>
-    private async Task<string?> CompactAsync(bool manual, string? focus, CancellationToken ct)
-    {
-        var outcome = await CompactCoreAsync(
-            manual,
-            focus,
-            manual ? "manual" : "auto",
-            allowPreSummaryCache: !manual,
-            ct).ConfigureAwait(false);
-        return outcome.Reply;
-    }
-
-    // ---------------- background pre-summary ----------------
-
-    /// <summary>
-    /// Called when a turn ends while the session is idle. Starts a background summary when the
-    /// estimated context reaches the warning level, caching the result for the next threshold hit.
-    /// Background work only computes text: store writes and ACP updates stay on the main loop.
-    /// </summary>
-    private void MaybeStartPreSummary()
-    {
-        var cfg = _svc.Config.Compaction!;
-        if (!cfg.Auto || !cfg.PreSummary || Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
-
-        var model = _model;
-        if (model is null)
-        {
-            return;
-        }
-
-        var provider = _svc.Catalog.ProviderFor(model);
-        if (provider is null)
-        {
-            return;
-        }
-
-        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
-        var warm = (long)Math.Ceiling(trigger * EffectivePreSummaryPercent(cfg));
-        var tokens = EstimateCurrentContextTokens();
-        if (tokens < warm)
-        {
-            return;
-        }
-
-        var plan = BuildCompactionPlan(manual: false, out var planError);
-        if (plan is null)
-        {
-            if (planError is not null)
-            {
-                _svc.Trace.Log("context", $"pre-summary skipped: {planError}");
-            }
-
-            return;
-        }
-
-        CancellationTokenSource? previousCts = null;
-        Task? previousTask = null;
-        lock (_preSummaryGate)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            if (_preSummaryCache is not null &&
-                _preSummaryCache.TargetEventIds.SequenceEqual(plan.SummarizedIds, StringComparer.Ordinal))
-            {
-                return;
-            }
-
-            _preSummaryGeneration++;
-            var generation = _preSummaryGeneration;
-            previousCts = _preSummaryCts;
-            previousTask = _preSummaryTask;
-            _preSummaryCts = null;
-            _preSummaryCache = null;
-            var cts = new CancellationTokenSource();
-            _preSummaryCts = cts;
-            _preSummaryTask = Task.Run(async () =>
-            {
-                // Chain any still-running earlier pre-summary so DisposeAsync waits for both.
-                if (previousTask is not null)
-                {
-                    try
-                    {
-                        await previousTask.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                await RunPreSummaryAsync(generation, model, provider, plan, cts).ConfigureAwait(false);
-            });
-        }
-
-        if (previousCts is not null)
-        {
-            try
-            {
-                previousCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
     }
 
     private async Task RunPreSummaryAsync(
@@ -928,7 +1129,7 @@ public sealed partial class SessionRuntime
 
             lock (_preSummaryGate)
             {
-                if (Volatile.Read(ref _disposed) == 0 && _preSummaryGeneration == generation)
+                if (!IsDisposed && _preSummaryGeneration == generation)
                 {
                     _preSummaryCache = new PreSummaryCache(
                         text,
@@ -947,7 +1148,7 @@ public sealed partial class SessionRuntime
         catch (Exception ex)
         {
             // Provider failures never surface to the user and never persist a stale summary.
-            _svc.Trace.Log("context", $"pre-summary failed: {ex.Message}");
+            _deps.Trace.Log("context", $"pre-summary failed: {ex.Message}");
         }
         finally
         {
@@ -961,32 +1162,6 @@ public sealed partial class SessionRuntime
             }
 
             cts.Dispose();
-        }
-    }
-
-    private void CancelPreSummary(bool clearCache)
-    {
-        CancellationTokenSource? cts;
-        lock (_preSummaryGate)
-        {
-            _preSummaryGeneration++;
-            cts = _preSummaryCts;
-            _preSummaryCts = null;
-            if (clearCache)
-            {
-                _preSummaryCache = null;
-            }
-        }
-
-        if (cts is not null)
-        {
-            try
-            {
-                cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
         }
     }
 }

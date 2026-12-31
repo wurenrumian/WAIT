@@ -75,14 +75,12 @@ public sealed partial class SessionRuntime
 
         used = Math.Max(0, used);
         var size = Math.Max(1, window);
-        if (used == _lastSentUsageUsed && size == _lastSentUsageSize)
+        if (!_context.TryMarkUsageSent(used, size))
         {
             return;
         }
 
-        _lastSentUsageUsed = used;
-        _lastSentUsageSize = size;
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "usage_update",
             Used: used,
             Size: size), ct).ConfigureAwait(false);
@@ -103,7 +101,7 @@ public sealed partial class SessionRuntime
         }
 
         _store.AppendTitleChange(title, "auto");
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "session_info_update",
             Title: title,
             UpdatedAt: _time.GetUtcNow().ToString("O")), ct).ConfigureAwait(false);
@@ -111,7 +109,7 @@ public sealed partial class SessionRuntime
 
     private async Task SendTextAsync(string text, CancellationToken ct)
     {
-        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+        await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "agent_message_chunk",
             Content: new AcpContentBlock("text", Text: text)), ct).ConfigureAwait(false);
     }

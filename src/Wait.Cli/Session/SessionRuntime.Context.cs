@@ -1,16 +1,8 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Cli.Dialect;
-using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
-using Wait.Cli.Tools;
-using Wait.Cli.Tools.CodeMode;
-using Wait.Cli.Tools.Mcp;
-using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
@@ -25,7 +17,12 @@ public sealed partial class SessionRuntime
     public long EstimateCurrentContextTokens()
     {
         var view = BuildViewMessages();
-        return ContextTokenEstimator.Estimate(view, _systemEstimateTokens, ToolsEstimateTokens(), _usageAnchor, _contextEpoch);
+        return ContextTokenEstimator.Estimate(
+            view,
+            _systemEstimateTokens,
+            ToolsEstimateTokens(),
+            _context.UsageAnchor,
+            _context.ContextEpoch);
     }
 
     /// <summary>
@@ -38,7 +35,7 @@ public sealed partial class SessionRuntime
     public async Task RunPreTurnMaintenanceAsync(CancellationToken ct)
     {
         FlushIdleCore(ignoreActiveTurn: true);
-        await RunIdleCompactionCoreAsync(ignoreActiveTurn: true, ct).ConfigureAwait(false);
+        await _compaction.MaybeRunIdleCompactionAsync(ignoreActiveTurn: true, ct).ConfigureAwait(false);
     }
 
     private bool FlushIdleCore(bool ignoreActiveTurn)
@@ -60,9 +57,8 @@ public sealed partial class SessionRuntime
         }
 
         _lastFlushActivityAt = _lastActivityAt;
-        CancelPreSummary(clearCache: true);
-        _usageAnchor = null;
-        _lastRequestFingerprints = null;
+        _compaction.CancelPreSummary(clearCache: true);
+        _context.ClearAnchor();
         _svc.Trace.Log("session", "idle flush: cleared pre-summary cache and usage anchor");
         return true;
     }
@@ -82,76 +78,11 @@ public sealed partial class SessionRuntime
 
         try
         {
-            return await RunIdleCompactionCoreAsync(ignoreActiveTurn: false, ct).ConfigureAwait(false);
+            return await _compaction.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, ct).ConfigureAwait(false);
         }
         finally
         {
             _turnGate.Release();
-        }
-    }
-
-    private async Task<bool> RunIdleCompactionCoreAsync(bool ignoreActiveTurn, CancellationToken ct)
-    {
-        if (Volatile.Read(ref _disposed) != 0 || (!ignoreActiveTurn && IsTurnActive))
-        {
-            return false;
-        }
-
-        var cfg = _svc.Config.Compaction!;
-        if (!cfg.Auto)
-        {
-            return false;
-        }
-
-        var model = _model;
-        if (model is null || model.ContextWindow <= 0)
-        {
-            return false;
-        }
-
-        if (_autoCompactCooldown > 0)
-        {
-            return false;
-        }
-
-        if (_lastModelRequestAt is not { } last)
-        {
-            return false;
-        }
-
-        var now = _time.GetUtcNow();
-        if (now - last < IdleCompactTimeout || _lastIdleCompactRequestAt == last)
-        {
-            return false;
-        }
-
-        var threshold = Math.Min(model.ContextWindow, IdleCompactThresholdTokens);
-        if (EstimateCurrentContextTokens() < threshold)
-        {
-            return false;
-        }
-
-        _lastIdleCompactRequestAt = last;
-        try
-        {
-            var outcome = await CompactCoreAsync(
-                manual: false,
-                focus: null,
-                method: "idle",
-                allowPreSummaryCache: true,
-                ct).ConfigureAwait(false);
-            _svc.Trace.Log("context", $"idle compaction: applied={outcome.Applied}");
-            return outcome.Applied;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _svc.Trace.Log("context", $"idle compaction failed: {ex.Message}");
-            _autoCompactCooldown = AutoCompactCooldownSteps;
-            return false;
         }
     }
 
@@ -214,11 +145,10 @@ public sealed partial class SessionRuntime
 
     private void MarkActivity() => _lastActivityAt = _time.GetUtcNow();
 
-    private void InvalidateContextAnchor()
-    {
-        _contextEpoch++;
-        _usageAnchor = null;
-    }
+    private static long ComputeAutoCompactTrigger(CompactionConfig cfg, long window) =>
+        Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
+
+    private void InvalidateContextAnchor() => _context.InvalidateAnchor();
 
     private long ToolsEstimateTokens()
     {
@@ -243,26 +173,16 @@ public sealed partial class SessionRuntime
     private IReadOnlyList<ChatMessage> BuildViewMessages()
     {
         var storeVersion = _store.Version;
-        var reductionCount = _reductions.Count;
-        lock (_viewCacheLock)
+        var reductions = _store.Reductions;
+        var reductionCount = reductions.Count;
+        if (_context.TryGetCachedView(storeVersion, reductionCount, out var cached))
         {
-            if (_viewCache is not null
-                && _viewCacheStoreVersion == storeVersion
-                && _viewCacheReductionCount == reductionCount)
-            {
-                return _viewCache;
-            }
+            return cached;
         }
 
         IReadOnlyList<ChatMessage> raw = BuildRawMessages();
-        var view = reductionCount == 0 ? raw : ReductionReplayer.Apply(raw, _reductions);
-        lock (_viewCacheLock)
-        {
-            _viewCache = view;
-            _viewCacheStoreVersion = storeVersion;
-            _viewCacheReductionCount = reductionCount;
-        }
-
+        var view = reductionCount == 0 ? raw : ReductionReplayer.Apply(raw, reductions);
+        _context.SetCachedView(storeVersion, reductionCount, view);
         return view;
     }
 
@@ -290,19 +210,18 @@ public sealed partial class SessionRuntime
 
         if (imageCount > MaxRequestImages)
         {
-            var evictions = _planner.PlanImageEviction(view, _reductions, MaxRequestImages);
+            var evictions = _planner.PlanImageEviction(view, _store.Reductions, MaxRequestImages);
             foreach (var entry in evictions)
             {
                 _store.AppendReduction(entry);
-                _reductions.Add(entry);
             }
 
             if (evictions.Count > 0)
             {
-                _lastReductionAt = _time.GetUtcNow();
+                _context.LastReductionAt = _time.GetUtcNow();
                 InvalidateContextAnchor();
                 MarkActivity();
-                view = ReductionReplayer.Apply(BuildRawMessages(), _reductions);
+                view = ReductionReplayer.Apply(BuildRawMessages(), _store.Reductions);
                 sameAsBaseView = false;
             }
         }
