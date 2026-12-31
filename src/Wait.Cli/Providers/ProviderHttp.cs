@@ -56,10 +56,7 @@ internal static class ProviderHttp
     }
 
     public static long? ResolveMaxTokens(ModelRequest request)
-    {
-        var value = request.MaxOutputTokens ?? request.Model.MaxOutput;
-        return value > 0 ? value : null;
-    }
+        => OutputBudget.FitMaxTokens(request);
 
     public static bool TryGetReasoningEffort(ModelRequest request, out string effort)
     {

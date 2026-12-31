@@ -145,6 +145,28 @@ public sealed class OpenAiCompletionsClientTests
     }
 
     [Fact]
+    public async Task TightContextWindow_FitsMaxTokensInOutboundBody()
+    {
+        var sse = TestHttp.SseData(
+            "{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+            "[DONE]");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var model = ProviderFixtures.Model("openai-completions", maxOutput: 16_000) with { ContextWindow = 5_000 };
+        var request = ProviderFixtures.Request(
+            "openai-completions",
+            [ProviderFixtures.User(new string('a', 8_000))],
+            systemPrompt: string.Empty) with { Model = model };
+
+        await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var fitted = OutputBudget.FitMaxTokens(request);
+        Assert.NotNull(fitted);
+        Assert.InRange(fitted.Value, OutputBudget.MinFittedOutputTokens, 15_999);
+        Assert.Equal(fitted.Value, handler.Requests[0].Json().GetProperty("max_tokens").GetInt32());
+    }
+
+    [Fact]
     public async Task StreamErrorPayload_ThrowsProviderRequestException()
     {
         var sse = TestHttp.SseData("{\"error\":{\"message\":\"boom\",\"code\":\"rate_limit_exceeded\"}}");
