@@ -90,7 +90,7 @@ public sealed record ModelErrorEvent(
 
 public interface IModelClient
 {
-    IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken ct);
+    IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken ct = default);
 }
 
 /// <summary>Upstream model/HTTP failure (mapped by the dialect to "Provider request failed: ...").</summary>

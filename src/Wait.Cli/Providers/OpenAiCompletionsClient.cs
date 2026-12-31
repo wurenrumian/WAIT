@@ -1,64 +1,40 @@
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
 namespace Wait.Cli.Providers;
 
 /// <summary>OpenAI Chat Completions streaming client (POST /chat/completions).</summary>
-public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
+internal sealed class OpenAiCompletionsClient(HttpClient http) : SseProviderClientBase(http)
 {
-    private readonly HttpClient _http = http ?? throw new ArgumentNullException(nameof(http));
-
     private static readonly string[] ReasoningFields = ["reasoning_content", "reasoning"];
 
-    public async IAsyncEnumerable<ModelStreamEvent> StreamAsync(
-        ModelRequest request,
-        [EnumeratorCancellation] CancellationToken ct = default)
+    protected override string Api => ProviderAuth.OpenAiCompletionsApi;
+
+    protected override string DefaultBaseUrl => ProviderAuth.DefaultOpenAiBaseUrl;
+
+    protected override string BuildEndpoint(ModelRequest request, string baseUrl)
+        => baseUrl + "/chat/completions";
+
+    protected override void ApplyAuth(HttpRequestMessage request, HttpContent content, string? apiKey)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        var apiKey = ProviderHttp.ResolveApiKey(request, ProviderHttp.OpenAiCompletionsApi);
-        var baseUrl = ProviderHttp.ResolveBaseUrl(request.Provider, ProviderHttp.DefaultOpenAiBaseUrl);
-        var uri = ProviderHttp.ParseUri(baseUrl + "/chat/completions");
-        using var response = await ProviderHttp.SendAsync(
-            _http,
-            request,
-            apiKey,
-            uri,
-            writer => WriteRequestBody(writer, request),
-            (req, content) =>
-            {
-                if (apiKey is not null)
-                {
-                    ProviderHttp.SetHeader(req, content, "Authorization", "Bearer " + apiKey);
-                }
-            },
-            ct).ConfigureAwait(false);
-        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
-
-        var providerLabel = ProviderHttp.ProviderLabel(request);
-        var reader = new SseReader(stream);
-        var toolStates = new SortedDictionary<int, ToolCallState>();
-        string? finishReason = null;
-
-        await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
+        if (apiKey is not null)
         {
-            ct.ThrowIfCancellationRequested();
-            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
-            {
-                continue;
-            }
+            ProviderTransport.SetHeader(request, content, "Authorization", "Bearer " + apiKey);
+        }
+    }
 
-            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
+    protected override IProviderStreamSession CreateSession() => new Session();
 
+    private sealed class Session : IProviderStreamSession
+    {
+        private readonly SortedDictionary<int, ToolCallState> _toolStates = new();
+        private string? _finishReason;
+
+        public void ProcessSseEvent(SseEvent sse, JsonElement root, List<ModelStreamEvent> events)
+        {
             if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
             {
-                throw ProviderHttp.CreateStreamError(errorElement);
+                throw ProviderErrorParser.CreateStreamError(errorElement);
             }
 
             if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
@@ -75,7 +51,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                                 var text = contentElement.GetString();
                                 if (!string.IsNullOrEmpty(text))
                                 {
-                                    yield return new TextDeltaEvent(text);
+                                    events.Add(new TextDeltaEvent(text));
                                 }
                             }
                             else if (contentElement.ValueKind == JsonValueKind.Array)
@@ -84,10 +60,10 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                                 {
                                     if (part.ValueKind == JsonValueKind.Object)
                                     {
-                                        var text = ProviderHttp.TryGetString(part, "text");
+                                        var text = ProviderJsonHelpers.TryGetString(part, "text");
                                         if (!string.IsNullOrEmpty(text))
                                         {
-                                            yield return new TextDeltaEvent(text);
+                                            events.Add(new TextDeltaEvent(text));
                                         }
                                     }
                                 }
@@ -96,10 +72,10 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
                         foreach (var field in ReasoningFields)
                         {
-                            var thought = ProviderHttp.TryGetString(delta, field);
+                            var thought = ProviderJsonHelpers.TryGetString(delta, field);
                             if (!string.IsNullOrEmpty(thought))
                             {
-                                yield return new ThoughtDeltaEvent(thought);
+                                events.Add(new ThoughtDeltaEvent(thought));
                             }
                         }
 
@@ -114,14 +90,14 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                                     continue;
                                 }
 
-                                var index = ProviderHttp.TryGetInt(toolCall, "index") ?? implicitPosition;
-                                if (!toolStates.TryGetValue(index, out var state))
+                                var index = ProviderJsonHelpers.TryGetInt(toolCall, "index") ?? implicitPosition;
+                                if (!_toolStates.TryGetValue(index, out var state))
                                 {
                                     state = new ToolCallState(index);
-                                    toolStates.Add(index, state);
+                                    _toolStates.Add(index, state);
                                 }
 
-                                var idDelta = ProviderHttp.TryGetString(toolCall, "id");
+                                var idDelta = ProviderJsonHelpers.TryGetString(toolCall, "id");
                                 if (!string.IsNullOrEmpty(idDelta))
                                 {
                                     state.CallId = AppendFragment(state.CallId, idDelta);
@@ -129,18 +105,18 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
                                 if (toolCall.TryGetProperty("function", out var function) && function.ValueKind == JsonValueKind.Object)
                                 {
-                                    var nameDelta = ProviderHttp.TryGetString(function, "name");
+                                    var nameDelta = ProviderJsonHelpers.TryGetString(function, "name");
                                     if (!string.IsNullOrEmpty(nameDelta))
                                     {
                                         state.Name = AppendFragment(state.Name, nameDelta);
                                     }
 
-                                    var argumentsDelta = ProviderHttp.TryGetString(function, "arguments");
+                                    var argumentsDelta = ProviderJsonHelpers.TryGetString(function, "arguments");
                                     if (state.Started)
                                     {
                                         if (!string.IsNullOrEmpty(argumentsDelta))
                                         {
-                                            yield return new ToolCallArgsDeltaEvent(index, argumentsDelta);
+                                            events.Add(new ToolCallArgsDeltaEvent(index, argumentsDelta));
                                         }
                                     }
                                     else if (!string.IsNullOrEmpty(argumentsDelta))
@@ -153,50 +129,53 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                                 if (!state.Started && state.Name.Length > 0 && state.PendingArgs is { Length: > 0 })
                                 {
                                     state.Started = true;
-                                    yield return new ToolCallStartEvent(index, state.CallId, state.Name);
+                                    events.Add(new ToolCallStartEvent(index, state.CallId, state.Name));
                                     var pending = state.PendingArgs.ToString();
                                     state.PendingArgs.Clear();
-                                    yield return new ToolCallArgsDeltaEvent(index, pending);
+                                    events.Add(new ToolCallArgsDeltaEvent(index, pending));
                                 }
                             }
                         }
                     }
 
-                    var reason = ProviderHttp.TryGetString(choice, "finish_reason");
+                    var reason = ProviderJsonHelpers.TryGetString(choice, "finish_reason");
                     if (!string.IsNullOrEmpty(reason))
                     {
-                        finishReason = reason;
+                        _finishReason = reason;
                     }
                 }
             }
 
             if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
-                yield return ReadUsage(usage);
+                events.Add(ReadUsage(usage));
             }
         }
 
-        foreach (var state in toolStates.Values)
+        public void Complete(List<ModelStreamEvent> events)
         {
-            if (!state.Started)
+            foreach (var state in _toolStates.Values)
             {
-                state.Started = true;
-                yield return new ToolCallStartEvent(state.Index, state.CallId, state.Name);
-                if (state.PendingArgs is { Length: > 0 })
+                if (!state.Started)
                 {
-                    var pending = state.PendingArgs.ToString();
-                    state.PendingArgs.Clear();
-                    yield return new ToolCallArgsDeltaEvent(state.Index, pending);
+                    state.Started = true;
+                    events.Add(new ToolCallStartEvent(state.Index, state.CallId, state.Name));
+                    if (state.PendingArgs is { Length: > 0 })
+                    {
+                        var pending = state.PendingArgs.ToString();
+                        state.PendingArgs.Clear();
+                        events.Add(new ToolCallArgsDeltaEvent(state.Index, pending));
+                    }
                 }
+
+                events.Add(new ToolCallEndEvent(state.Index));
             }
 
-            yield return new ToolCallEndEvent(state.Index);
+            var stopReason = _finishReason is null
+                ? _toolStates.Count > 0 ? "tool_use" : "end_turn"
+                : MapFinishReason(_finishReason);
+            events.Add(new CompletedEvent(stopReason));
         }
-
-        var stopReason = finishReason is null
-            ? toolStates.Count > 0 ? "tool_use" : "end_turn"
-            : MapFinishReason(finishReason);
-        yield return new CompletedEvent(stopReason);
     }
 
     private static string MapFinishReason(string finishReason) => finishReason switch
@@ -208,24 +187,24 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
     private static UsageEvent ReadUsage(JsonElement usage)
     {
-        var input = ProviderHttp.TryGetLong(usage, "prompt_tokens")
-            ?? ProviderHttp.TryGetLong(usage, "input_tokens")
+        var input = ProviderJsonHelpers.TryGetLong(usage, "prompt_tokens")
+            ?? ProviderJsonHelpers.TryGetLong(usage, "input_tokens")
             ?? 0;
-        var output = ProviderHttp.TryGetLong(usage, "completion_tokens")
-            ?? ProviderHttp.TryGetLong(usage, "output_tokens")
+        var output = ProviderJsonHelpers.TryGetLong(usage, "completion_tokens")
+            ?? ProviderJsonHelpers.TryGetLong(usage, "output_tokens")
             ?? 0;
 
         long? cacheRead = null;
         if (usage.TryGetProperty("prompt_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object)
         {
-            cacheRead = ProviderHttp.TryGetLong(details, "cached_tokens")
-                ?? ProviderHttp.TryGetLong(details, "cache_read_tokens");
+            cacheRead = ProviderJsonHelpers.TryGetLong(details, "cached_tokens")
+                ?? ProviderJsonHelpers.TryGetLong(details, "cache_read_tokens");
         }
 
-        cacheRead ??= ProviderHttp.TryGetLong(usage, "prompt_cache_hit_tokens")
-            ?? ProviderHttp.TryGetLong(usage, "cache_read_input_tokens");
-        var cacheWrite = ProviderHttp.TryGetLong(usage, "cache_creation_input_tokens")
-            ?? ProviderHttp.TryGetLong(usage, "cache_write_tokens");
+        cacheRead ??= ProviderJsonHelpers.TryGetLong(usage, "prompt_cache_hit_tokens")
+            ?? ProviderJsonHelpers.TryGetLong(usage, "cache_read_input_tokens");
+        var cacheWrite = ProviderJsonHelpers.TryGetLong(usage, "cache_creation_input_tokens")
+            ?? ProviderJsonHelpers.TryGetLong(usage, "cache_write_tokens");
         return new UsageEvent(input, output, cacheRead, cacheWrite);
     }
 
@@ -247,10 +226,10 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
         return existing + fragment;
     }
 
-    private static void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
+    protected override void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
     {
         writer.WriteStartObject();
-        writer.WriteString("model", ProviderHttp.RawModelId(request));
+        writer.WriteString("model", ProviderAuth.RawModelId(request));
 
         writer.WritePropertyName("messages");
         writer.WriteStartArray();
@@ -274,7 +253,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                 writer.WriteString("name", tool.Name);
                 writer.WriteString("description", tool.Description ?? string.Empty);
                 writer.WritePropertyName("parameters");
-                ProviderHttp.WriteJsonSchema(writer, tool.ParametersJsonSchema);
+                ProviderJsonHelpers.WriteJsonSchema(writer, tool.ParametersJsonSchema);
                 writer.WriteEndObject();
                 writer.WriteEndObject();
             }
@@ -283,12 +262,12 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             writer.WriteString("tool_choice", "auto");
         }
 
-        if (ProviderHttp.ResolveMaxTokens(request) is { } maxTokens)
+        if (ResolveMaxTokens(request) is { } maxTokens)
         {
             writer.WriteNumber("max_tokens", maxTokens);
         }
 
-        if (ProviderHttp.TryGetReasoningEffort(request, out var effort))
+        if (TryGetReasoningEffort(request, out var effort))
         {
             writer.WriteString("reasoning_effort", effort);
         }
@@ -309,7 +288,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             {
                 case ChatRole.System:
                 {
-                    var text = ProviderHttp.JoinText(message.Parts);
+                    var text = ProviderJsonHelpers.JoinText(message.Parts);
                     if (!string.IsNullOrEmpty(text))
                     {
                         WriteSimpleMessage(writer, "system", text);
@@ -357,7 +336,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             writer.WriteStartObject();
             writer.WriteString("role", "tool");
             writer.WriteString("tool_call_id", result.CallId);
-            writer.WriteString("content", ProviderHttp.ToolResultText(result));
+            writer.WriteString("content", ToolResultText(result));
             writer.WriteEndObject();
 
             if (result.Images is { Count: > 0 })
@@ -383,7 +362,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             writer.WriteStartObject();
             writer.WriteString("type", "image_url");
             writer.WriteStartObject("image_url");
-            ProviderHttp.WriteDataUrlProperty(writer, "url", image);
+            ProviderJsonHelpers.WriteDataUrlProperty(writer, "url", image);
             writer.WriteEndObject();
             writer.WriteEndObject();
         }
@@ -417,7 +396,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
         writer.WriteString("role", "user");
         if (!hasImage)
         {
-            writer.WriteString("content", ProviderHttp.JoinText(parts) ?? string.Empty);
+            writer.WriteString("content", ProviderJsonHelpers.JoinText(parts) ?? string.Empty);
             writer.WriteEndObject();
             return;
         }
@@ -438,7 +417,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                     writer.WriteStartObject();
                     writer.WriteString("type", "image_url");
                     writer.WriteStartObject("image_url");
-                    ProviderHttp.WriteDataUrlProperty(writer, "url", image);
+                    ProviderJsonHelpers.WriteDataUrlProperty(writer, "url", image);
                     writer.WriteEndObject();
                     writer.WriteEndObject();
                     break;
@@ -451,7 +430,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
     private static void WriteAssistantMessage(Utf8JsonWriter writer, IReadOnlyList<ContentPart> parts)
     {
-        var text = ProviderHttp.JoinText(parts);
+        var text = ProviderJsonHelpers.JoinText(parts);
         var thinking = JoinThinking(parts);
         var hasToolUse = false;
         foreach (var part in parts)

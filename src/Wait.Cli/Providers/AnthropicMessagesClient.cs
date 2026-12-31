@@ -1,72 +1,48 @@
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
 namespace Wait.Cli.Providers;
 
 /// <summary>Anthropic Messages API streaming client (POST /messages).</summary>
-public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
+internal sealed class AnthropicMessagesClient(HttpClient http) : SseProviderClientBase(http)
 {
     private const string AnthropicVersion = "2023-06-01";
-    private readonly HttpClient _http = http ?? throw new ArgumentNullException(nameof(http));
 
-    public async IAsyncEnumerable<ModelStreamEvent> StreamAsync(
-        ModelRequest request,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(request);
+    protected override string Api => ProviderAuth.AnthropicMessagesApi;
 
-        var apiKey = ProviderHttp.ResolveApiKey(request, ProviderHttp.AnthropicMessagesApi);
-        var baseUrl = ProviderHttp.ResolveBaseUrl(request.Provider, ProviderHttp.DefaultAnthropicBaseUrl);
-        var endpoint = baseUrl == ProviderHttp.DefaultAnthropicBaseUrl
+    protected override string DefaultBaseUrl => ProviderAuth.DefaultAnthropicBaseUrl;
+
+    protected override string BuildEndpoint(ModelRequest request, string baseUrl)
+        => baseUrl == ProviderAuth.DefaultAnthropicBaseUrl
             ? baseUrl + "/v1/messages"
             : baseUrl + "/messages";
-        var uri = ProviderHttp.ParseUri(endpoint);
-        using var response = await ProviderHttp.SendAsync(
-            _http,
-            request,
-            apiKey,
-            uri,
-            writer => WriteRequestBody(writer, request),
-            (req, content) =>
-            {
-                if (apiKey is not null)
-                {
-                    ProviderHttp.SetHeader(req, content, "x-api-key", apiKey);
-                }
 
-                ProviderHttp.SetHeader(req, content, "anthropic-version", AnthropicVersion);
-            },
-            ct).ConfigureAwait(false);
-        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
-
-        var providerLabel = ProviderHttp.ProviderLabel(request);
-        var reader = new SseReader(stream);
-        var thinkingSignatures = new Dictionary<int, StringBuilder>();
-        var toolBlocks = new HashSet<int>();
-        long inputTokens = 0;
-        long outputTokens = 0;
-        long? cacheRead = null;
-        long? cacheWrite = null;
-        var hasToolUse = false;
-        var completed = false;
-
-        await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
+    protected override void ApplyAuth(HttpRequestMessage request, HttpContent content, string? apiKey)
+    {
+        if (apiKey is not null)
         {
-            ct.ThrowIfCancellationRequested();
-            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
-            {
-                continue;
-            }
+            ProviderTransport.SetHeader(request, content, "x-api-key", apiKey);
+        }
 
-            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
+        ProviderTransport.SetHeader(request, content, "anthropic-version", AnthropicVersion);
+    }
 
-            var eventType = ProviderHttp.TryGetString(root, "type") ?? sse.Event;
+    protected override IProviderStreamSession CreateSession() => new Session();
+
+    private sealed class Session : IProviderStreamSession
+    {
+        private readonly Dictionary<int, StringBuilder> _thinkingSignatures = new();
+        private readonly HashSet<int> _toolBlocks = new();
+        private long _inputTokens;
+        private long _outputTokens;
+        private long? _cacheRead;
+        private long? _cacheWrite;
+        private bool _hasToolUse;
+        private bool _completed;
+
+        public void ProcessSseEvent(SseEvent sse, JsonElement root, List<ModelStreamEvent> events)
+        {
+            var eventType = ProviderJsonHelpers.TryGetString(root, "type") ?? sse.Event;
             switch (eventType)
             {
                 case "message_start":
@@ -74,10 +50,10 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     if (root.TryGetProperty("message", out var startMessage) && startMessage.ValueKind == JsonValueKind.Object
                         && startMessage.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
                     {
-                        inputTokens = ProviderHttp.TryGetLong(usage, "input_tokens") ?? inputTokens;
-                        outputTokens = ProviderHttp.TryGetLong(usage, "output_tokens") ?? outputTokens;
-                        cacheRead = ProviderHttp.TryGetLong(usage, "cache_read_input_tokens") ?? cacheRead;
-                        cacheWrite = ProviderHttp.TryGetLong(usage, "cache_creation_input_tokens") ?? cacheWrite;
+                        _inputTokens = ProviderJsonHelpers.TryGetLong(usage, "input_tokens") ?? _inputTokens;
+                        _outputTokens = ProviderJsonHelpers.TryGetLong(usage, "output_tokens") ?? _outputTokens;
+                        _cacheRead = ProviderJsonHelpers.TryGetLong(usage, "cache_read_input_tokens") ?? _cacheRead;
+                        _cacheWrite = ProviderJsonHelpers.TryGetLong(usage, "cache_creation_input_tokens") ?? _cacheWrite;
                     }
 
                     break;
@@ -85,41 +61,41 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                 case "content_block_start":
                 {
-                    var index = ProviderHttp.TryGetInt(root, "index") ?? 0;
+                    var index = ProviderJsonHelpers.TryGetInt(root, "index") ?? 0;
                     if (!root.TryGetProperty("content_block", out var block) || block.ValueKind != JsonValueKind.Object)
                     {
                         break;
                     }
 
-                    var blockType = ProviderHttp.TryGetString(block, "type");
+                    var blockType = ProviderJsonHelpers.TryGetString(block, "type");
                     if (blockType == "text")
                     {
-                        var text = ProviderHttp.TryGetString(block, "text");
+                        var text = ProviderJsonHelpers.TryGetString(block, "text");
                         if (!string.IsNullOrEmpty(text))
                         {
-                            yield return new TextDeltaEvent(text);
+                            events.Add(new TextDeltaEvent(text));
                         }
                     }
                     else if (blockType == "thinking")
                     {
-                        thinkingSignatures[index] = new StringBuilder();
-                        var thinking = ProviderHttp.TryGetString(block, "thinking");
+                        _thinkingSignatures[index] = new StringBuilder();
+                        var thinking = ProviderJsonHelpers.TryGetString(block, "thinking");
                         if (!string.IsNullOrEmpty(thinking))
                         {
-                            yield return new ThoughtDeltaEvent(thinking);
+                            events.Add(new ThoughtDeltaEvent(thinking));
                         }
                     }
                     else if (blockType == "tool_use")
                     {
-                        var id = ProviderHttp.TryGetString(block, "id") ?? string.Empty;
-                        var name = ProviderHttp.TryGetString(block, "name") ?? string.Empty;
-                        hasToolUse = true;
-                        toolBlocks.Add(index);
-                        yield return new ToolCallStartEvent(index, id, name);
+                        var id = ProviderJsonHelpers.TryGetString(block, "id") ?? string.Empty;
+                        var name = ProviderJsonHelpers.TryGetString(block, "name") ?? string.Empty;
+                        _hasToolUse = true;
+                        _toolBlocks.Add(index);
+                        events.Add(new ToolCallStartEvent(index, id, name));
                     }
                     else if (blockType == "redacted_thinking")
                     {
-                        yield return new ThinkingCompletedEvent(null, block.GetRawText());
+                        events.Add(new ThinkingCompletedEvent(null, block.GetRawText()));
                     }
 
                     break;
@@ -127,20 +103,20 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                 case "content_block_delta":
                 {
-                    var index = ProviderHttp.TryGetInt(root, "index") ?? 0;
+                    var index = ProviderJsonHelpers.TryGetInt(root, "index") ?? 0;
                     if (!root.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
                     {
                         break;
                     }
 
-                    switch (ProviderHttp.TryGetString(delta, "type"))
+                    switch (ProviderJsonHelpers.TryGetString(delta, "type"))
                     {
                         case "text_delta":
                         {
-                            var text = ProviderHttp.TryGetString(delta, "text");
+                            var text = ProviderJsonHelpers.TryGetString(delta, "text");
                             if (!string.IsNullOrEmpty(text))
                             {
-                                yield return new TextDeltaEvent(text);
+                                events.Add(new TextDeltaEvent(text));
                             }
 
                             break;
@@ -148,10 +124,10 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                         case "thinking_delta":
                         {
-                            var thinking = ProviderHttp.TryGetString(delta, "thinking");
+                            var thinking = ProviderJsonHelpers.TryGetString(delta, "thinking");
                             if (!string.IsNullOrEmpty(thinking))
                             {
-                                yield return new ThoughtDeltaEvent(thinking);
+                                events.Add(new ThoughtDeltaEvent(thinking));
                             }
 
                             break;
@@ -159,13 +135,13 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                         case "signature_delta":
                         {
-                            var signature = ProviderHttp.TryGetString(delta, "signature");
+                            var signature = ProviderJsonHelpers.TryGetString(delta, "signature");
                             if (!string.IsNullOrEmpty(signature))
                             {
-                                if (!thinkingSignatures.TryGetValue(index, out var signatureBuilder))
+                                if (!_thinkingSignatures.TryGetValue(index, out var signatureBuilder))
                                 {
                                     signatureBuilder = new StringBuilder();
-                                    thinkingSignatures[index] = signatureBuilder;
+                                    _thinkingSignatures[index] = signatureBuilder;
                                 }
 
                                 signatureBuilder.Append(signature);
@@ -176,10 +152,10 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                         case "input_json_delta":
                         {
-                            var partialJson = ProviderHttp.TryGetString(delta, "partial_json");
+                            var partialJson = ProviderJsonHelpers.TryGetString(delta, "partial_json");
                             if (!string.IsNullOrEmpty(partialJson))
                             {
-                                yield return new ToolCallArgsDeltaEvent(index, partialJson);
+                                events.Add(new ToolCallArgsDeltaEvent(index, partialJson));
                             }
 
                             break;
@@ -191,15 +167,15 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
                 case "content_block_stop":
                 {
-                    var index = ProviderHttp.TryGetInt(root, "index") ?? 0;
-                    if (thinkingSignatures.Remove(index, out var signatureBuilder) && signatureBuilder.Length > 0)
+                    var index = ProviderJsonHelpers.TryGetInt(root, "index") ?? 0;
+                    if (_thinkingSignatures.Remove(index, out var signatureBuilder) && signatureBuilder.Length > 0)
                     {
-                        yield return new ThinkingCompletedEvent(signatureBuilder.ToString());
+                        events.Add(new ThinkingCompletedEvent(signatureBuilder.ToString()));
                     }
 
-                    if (toolBlocks.Remove(index))
+                    if (_toolBlocks.Remove(index))
                     {
-                        yield return new ToolCallEndEvent(index);
+                        events.Add(new ToolCallEndEvent(index));
                     }
 
                     break;
@@ -209,13 +185,13 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                 {
                     if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
                     {
-                        outputTokens = ProviderHttp.TryGetLong(usage, "output_tokens") ?? outputTokens;
-                        inputTokens = ProviderHttp.TryGetLong(usage, "input_tokens") ?? inputTokens;
-                        cacheRead = ProviderHttp.TryGetLong(usage, "cache_read_input_tokens") ?? cacheRead;
-                        cacheWrite = ProviderHttp.TryGetLong(usage, "cache_creation_input_tokens") ?? cacheWrite;
+                        _outputTokens = ProviderJsonHelpers.TryGetLong(usage, "output_tokens") ?? _outputTokens;
+                        _inputTokens = ProviderJsonHelpers.TryGetLong(usage, "input_tokens") ?? _inputTokens;
+                        _cacheRead = ProviderJsonHelpers.TryGetLong(usage, "cache_read_input_tokens") ?? _cacheRead;
+                        _cacheWrite = ProviderJsonHelpers.TryGetLong(usage, "cache_creation_input_tokens") ?? _cacheWrite;
                     }
 
-                    if (completed)
+                    if (_completed)
                     {
                         break;
                     }
@@ -223,34 +199,34 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     string? rawStopReason = null;
                     if (root.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
                     {
-                        rawStopReason = ProviderHttp.TryGetString(delta, "stop_reason");
+                        rawStopReason = ProviderJsonHelpers.TryGetString(delta, "stop_reason");
                     }
 
-                    foreach (var endEvent in CloseToolBlocks(toolBlocks))
+                    foreach (var endEvent in CloseToolBlocks(_toolBlocks))
                     {
-                        yield return endEvent;
+                        events.Add(endEvent);
                     }
 
-                    yield return new UsageEvent(inputTokens, outputTokens, cacheRead, cacheWrite);
-                    yield return new CompletedEvent(rawStopReason is null
-                        ? hasToolUse ? "tool_use" : "end_turn"
-                        : MapStopReason(rawStopReason));
-                    completed = true;
+                    events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
+                    events.Add(new CompletedEvent(rawStopReason is null
+                        ? _hasToolUse ? "tool_use" : "end_turn"
+                        : MapStopReason(rawStopReason)));
+                    _completed = true;
                     break;
                 }
 
                 case "message_stop":
                 {
-                    foreach (var endEvent in CloseToolBlocks(toolBlocks))
+                    foreach (var endEvent in CloseToolBlocks(_toolBlocks))
                     {
-                        yield return endEvent;
+                        events.Add(endEvent);
                     }
 
-                    if (!completed)
+                    if (!_completed)
                     {
-                        yield return new UsageEvent(inputTokens, outputTokens, cacheRead, cacheWrite);
-                        yield return new CompletedEvent(hasToolUse ? "tool_use" : "end_turn");
-                        completed = true;
+                        events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
+                        events.Add(new CompletedEvent(_hasToolUse ? "tool_use" : "end_turn"));
+                        _completed = true;
                     }
 
                     break;
@@ -262,20 +238,23 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                         && errorObject.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
                         ? errorObject
                         : root;
-                    throw ProviderHttp.CreateStreamError(error);
+                    throw ProviderErrorParser.CreateStreamError(error);
                 }
             }
         }
 
-        foreach (var endEvent in CloseToolBlocks(toolBlocks))
+        public void Complete(List<ModelStreamEvent> events)
         {
-            yield return endEvent;
-        }
+            foreach (var endEvent in CloseToolBlocks(_toolBlocks))
+            {
+                events.Add(endEvent);
+            }
 
-        if (!completed)
-        {
-            yield return new UsageEvent(inputTokens, outputTokens, cacheRead, cacheWrite);
-            yield return new CompletedEvent(hasToolUse ? "tool_use" : "end_turn");
+            if (!_completed)
+            {
+                events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
+                events.Add(new CompletedEvent(_hasToolUse ? "tool_use" : "end_turn"));
+            }
         }
     }
 
@@ -306,13 +285,13 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         _ => "end_turn",
     };
 
-    private static void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
+    protected override void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
     {
         var system = BuildSystemText(request);
-        var maxTokens = ResolveMaxTokens(request, out var thinkingBudget);
+        var maxTokens = ResolveMaxTokensWithThinking(request, out var thinkingBudget);
 
         writer.WriteStartObject();
-        writer.WriteString("model", ProviderHttp.RawModelId(request));
+        writer.WriteString("model", ProviderAuth.RawModelId(request));
         writer.WriteNumber("max_tokens", maxTokens);
 
         if (!string.IsNullOrEmpty(system))
@@ -335,7 +314,7 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                 writer.WriteString("name", tool.Name);
                 writer.WriteString("description", tool.Description ?? string.Empty);
                 writer.WritePropertyName("input_schema");
-                ProviderHttp.WriteJsonSchema(writer, tool.ParametersJsonSchema);
+                ProviderJsonHelpers.WriteJsonSchema(writer, tool.ParametersJsonSchema);
                 writer.WriteEndObject();
             }
 
@@ -369,7 +348,7 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                 continue;
             }
 
-            var text = ProviderHttp.JoinText(message.Parts);
+            var text = ProviderJsonHelpers.JoinText(message.Parts);
             if (string.IsNullOrEmpty(text))
             {
                 continue;
@@ -382,11 +361,11 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         return parts is null ? null : parts.Count == 1 ? parts[0] : string.Join("\n\n", parts);
     }
 
-    private static long ResolveMaxTokens(ModelRequest request, out long? thinkingBudget)
+    private static long ResolveMaxTokensWithThinking(ModelRequest request, out long? thinkingBudget)
     {
-        var maxTokens = ProviderHttp.ResolveMaxTokens(request) ?? 4096;
+        var maxTokens = ResolveMaxTokens(request) ?? 4096;
         thinkingBudget = null;
-        if (!ProviderHttp.TryGetReasoningEffort(request, out var effort))
+        if (!TryGetReasoningEffort(request, out var effort))
         {
             return maxTokens;
         }
@@ -540,7 +519,7 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     writer.WriteString("id", toolUse.CallId);
                     writer.WriteString("name", toolUse.Name);
                     writer.WritePropertyName("input");
-                    ProviderHttp.WriteToolInputObject(writer, toolUse.ArgumentsJson);
+                    ProviderJsonHelpers.WriteToolInputObject(writer, toolUse.ArgumentsJson);
                     writer.WriteEndObject();
                     break;
             }
