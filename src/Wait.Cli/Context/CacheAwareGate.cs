@@ -39,25 +39,26 @@ public sealed class CacheAwareGate
             return false;
         }
 
-        // A previous reduction that saved too little must not be followed by another tiny rewrite.
-        if (input.LastReductionAt is not null
-            && input.LastReductionSavedTokens is { } saved
-            && saved < MinReductionSavingTokens)
-        {
-            return false;
-        }
-
         var nearLimit = 0.85 * input.ContextWindow;
 
-        // A model/system switch or approaching the context limit forces a cold (allowed) run.
+        // A model/system switch or approaching the context limit forces a cold (allowed) run. This
+        // must outrank the low-yield cooldown: one small earlier reduction must never lock out a
+        // model switch or let the window approach overflow.
         if (input.ModelOrSystemChanged || input.CurrentTokens >= nearLimit)
         {
             return true;
         }
 
         // A fresh reduction starts a cooldown: don't fragment the window with back-to-back rewrites.
+        // The low-yield ("saved too little") guard is bounded by the same TTL, so it expires instead
+        // of permanently disabling automatic reduction.
         if (input.LastReductionAt is { } reduced && input.Now - reduced < _ttl)
         {
+            if (input.LastReductionSavedTokens is { } saved && saved < MinReductionSavingTokens)
+            {
+                return false;
+            }
+
             return false;
         }
 

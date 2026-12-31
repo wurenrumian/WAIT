@@ -59,9 +59,12 @@ public sealed class ToolOutputTruncator
         var bytes = Encoding.UTF8.GetBytes(rawOutput);
         var originalBytes = bytes.LongLength;
         var clamped = ClampLines(rawOutput, _maxLineChars);
+        var lineCount = CountLines(rawOutput);
+        var exceedsBytes = bytes.Length > _inlineMaxBytes;
+        var exceedsLines = lineCount > _maxLines;
 
         // Fits inline: only per-line clamping applies (byte and line ceilings).
-        if (bytes.Length <= _inlineMaxBytes && CountLines(rawOutput) <= _maxLines)
+        if (!exceedsBytes && !exceedsLines)
         {
             return new TruncatedOutput(
                 clamped,
@@ -75,24 +78,74 @@ public sealed class ToolOutputTruncator
         // Too large: the full, untouched raw output goes to overflow storage.
         var overflowRef = _overflow.Write(rawOutput);
 
-        var headEnd = ComputeHeadEnd(bytes, _headBytes);
-        var tailStart = ComputeTailStart(bytes, _tailBytes, _tailLines);
-        if (tailStart < headEnd)
+        int headEnd;
+        int tailStart;
+        if (exceedsLines)
         {
-            tailStart = Math.Min(headEnd, bytes.Length);
-            while (tailStart < bytes.Length && (bytes[tailStart] & 0xC0) == 0x80)
+            // Line ceiling: keep head lines + tail lines (also bounded by head/tail bytes) so short
+            // many-line output actually omits content instead of emitting a zero-byte marker.
+            var tailLines = Math.Min(_tailLines, _maxLines);
+            var headLines = _maxLines - tailLines;
+            headEnd = Math.Min(ComputeHeadEndByLines(bytes, headLines), bytes.Length);
+            if (_headBytes > 0)
             {
-                tailStart++;
+                headEnd = Math.Min(headEnd, _headBytes);
+                while (headEnd > 0 && headEnd < bytes.Length && (bytes[headEnd] & 0xC0) == 0x80)
+                {
+                    headEnd--;
+                }
+            }
+            else
+            {
+                headEnd = 0;
+            }
+
+            tailStart = ComputeTailStart(bytes, _tailBytes, tailLines);
+            if (tailStart < headEnd)
+            {
+                tailStart = Math.Min(headEnd, bytes.Length);
+                while (tailStart < bytes.Length && (bytes[tailStart] & 0xC0) == 0x80)
+                {
+                    tailStart++;
+                }
+            }
+        }
+        else
+        {
+            headEnd = ComputeHeadEnd(bytes, _headBytes);
+            tailStart = ComputeTailStart(bytes, _tailBytes, _tailLines);
+            if (tailStart < headEnd)
+            {
+                tailStart = Math.Min(headEnd, bytes.Length);
+                while (tailStart < bytes.Length && (bytes[tailStart] & 0xC0) == 0x80)
+                {
+                    tailStart++;
+                }
             }
         }
 
+        var tailLength = bytes.Length - tailStart;
         var headText = ClampLines(Encoding.UTF8.GetString(bytes, 0, headEnd), _maxLineChars);
-        var tailText = ClampLines(Encoding.UTF8.GetString(bytes, tailStart, bytes.Length - tailStart), _maxLineChars);
-        var omitted = Math.Max(0L, (long)bytes.Length - headEnd - (bytes.Length - tailStart));
+        var tailText = tailLength > 0
+            ? ClampLines(Encoding.UTF8.GetString(bytes, tailStart, tailLength), _maxLineChars)
+            : string.Empty;
+        var omitted = Math.Max(0L, (long)bytes.Length - headEnd - tailLength);
 
-        var marker =
-            $"\n[... {omitted} bytes omitted; full output stored at {overflowRef} — use read with path \"{overflowRef}\" to retrieve ...]\n";
-        var inline = string.Concat(headText, marker, tailText);
+        string inline;
+        if (omitted > 0)
+        {
+            var marker =
+                $"\n[... {omitted} bytes omitted; full output stored at {overflowRef} — use read with path \"{overflowRef}\" to retrieve ...]\n";
+            inline = string.Concat(headText, marker, tailText);
+        }
+        else
+        {
+            // Head + tail covered everything: keep the overflow reference without a bogus
+            // zero-byte omission marker (which would only inflate the inline text).
+            var marker =
+                $"\n[... full output stored at {overflowRef} — use read with path \"{overflowRef}\" to retrieve ...]\n";
+            inline = string.Concat(headText, marker);
+        }
 
         return new TruncatedOutput(
             inline,
@@ -115,6 +168,31 @@ public sealed class ToolOutputTruncator
         }
 
         return lines;
+    }
+
+    private static int ComputeHeadEndByLines(byte[] bytes, int headLines)
+    {
+        if (headLines <= 0 || bytes.Length == 0)
+        {
+            return 0;
+        }
+
+        var lines = 0;
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            if (bytes[i] != (byte)'\n')
+            {
+                continue;
+            }
+
+            lines++;
+            if (lines >= headLines)
+            {
+                return i + 1;
+            }
+        }
+
+        return bytes.Length;
     }
 
     private static int ComputeHeadEnd(byte[] bytes, int headBytes)
@@ -202,7 +280,9 @@ public sealed class ToolOutputTruncator
             if (lineLength > maxLineChars)
             {
                 var take = Math.Max(0, maxLineChars - 1);
-                if (take > 0 && char.IsHighSurrogate(text[lineStart + take - 1]))
+                if (take > 0 && lineStart + take < text.Length
+                    && char.IsHighSurrogate(text[lineStart + take - 1])
+                    && char.IsLowSurrogate(text[lineStart + take]))
                 {
                     take--;
                 }

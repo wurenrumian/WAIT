@@ -1,4 +1,5 @@
 using System.Text;
+using Wait.Cli.Context;
 
 namespace Wait.Cli.Session;
 
@@ -128,7 +129,7 @@ public static partial class SessionAdmin
         const int maxLength = 160;
         var start = Math.Max(0, index - window);
         var length = Math.Min(text.Length - start, Math.Min(maxLength, window * 2 + 24));
-        var slice = text.Substring(start, length);
+        var slice = SessionFormat.SafeSlice(text, start, length);
         var builder = new StringBuilder(slice.Length + 4);
         if (start > 0)
         {

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
@@ -178,6 +179,51 @@ public sealed class SessionLockTests : IDisposable
             var after = SessionLock.Inspect(SessionsRoot, id).Holder!.StartedAt;
             Assert.True(after >= before);
             Assert.Equal(Environment.ProcessId, SessionLock.Inspect(SessionsRoot, id).Holder!.Pid);
+        }
+        finally
+        {
+            handle!.Release();
+        }
+    }
+
+    [Fact]
+    public async Task SessionLock_Refresh_IsAtomic_ConcurrentInspectNeverSeesEmptyFile()
+    {
+        var id = "atomic-refresh";
+        Assert.True(SessionLock.TryAcquire(id, SessionsRoot, out var handle));
+        try
+        {
+            var failures = new ConcurrentBag<string>();
+            using var stop = new CancellationTokenSource();
+            var reader = Task.Run(() =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    var status = SessionLock.Inspect(SessionsRoot, id);
+                    if (!status.Exists)
+                    {
+                        failures.Add("lock file missing during refresh");
+                    }
+                    else if (status.Holder is null)
+                    {
+                        failures.Add($"lock file read as corrupt/empty: exists={status.Exists} stale={status.Stale}");
+                    }
+                    else if (!status.Active || status.Holder.Pid != Environment.ProcessId)
+                    {
+                        failures.Add($"lock not active for owner: active={status.Active} pid={status.Holder.Pid}");
+                    }
+                }
+            });
+
+            for (var i = 0; i < 300; i++)
+            {
+                handle!.Refresh();
+                await Task.Yield();
+            }
+
+            stop.Cancel();
+            await reader;
+            Assert.Empty(failures);
         }
         finally
         {

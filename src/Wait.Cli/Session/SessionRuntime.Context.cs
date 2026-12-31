@@ -43,7 +43,7 @@ public sealed partial class SessionRuntime
 
     private bool FlushIdleCore(bool ignoreActiveTurn)
     {
-        if (_disposed || (!ignoreActiveTurn && IsTurnActive))
+        if (Volatile.Read(ref _disposed) != 0 || (!ignoreActiveTurn && IsTurnActive))
         {
             return false;
         }
@@ -71,12 +71,28 @@ public sealed partial class SessionRuntime
     /// Idle compaction: after 300s without a model request, an idle session whose context is at least
     /// min(window, 200k) tokens triggers one idle compaction (Auto + cooldown respected).
     /// </summary>
-    public Task<bool> MaybeRunIdleCompactionAsync(CancellationToken ct = default) =>
-        RunIdleCompactionCoreAsync(ignoreActiveTurn: false, ct);
+    public async Task<bool> MaybeRunIdleCompactionAsync(CancellationToken ct = default)
+    {
+        // Opportunistic maintenance: only run when the turn gate is free right now; never queue
+        // behind a prompt (the prompt itself runs maintenance under its own gate acquisition).
+        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await RunIdleCompactionCoreAsync(ignoreActiveTurn: false, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _turnGate.Release();
+        }
+    }
 
     private async Task<bool> RunIdleCompactionCoreAsync(bool ignoreActiveTurn, CancellationToken ct)
     {
-        if (_disposed || (!ignoreActiveTurn && IsTurnActive))
+        if (Volatile.Read(ref _disposed) != 0 || (!ignoreActiveTurn && IsTurnActive))
         {
             return false;
         }
@@ -146,7 +162,6 @@ public sealed partial class SessionRuntime
             try
             {
                 await Task.Delay(IdleTickInterval, _time, _idleCts.Token).ConfigureAwait(false);
-                _sessionLock?.Refresh();
                 MaybeFlushIdle();
                 await MaybeRunIdleCompactionAsync(_idleCts.Token).ConfigureAwait(false);
             }
@@ -158,6 +173,42 @@ public sealed partial class SessionRuntime
             {
                 _svc.Trace.Log("warn", $"idle maintenance failed: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Dedicated lock heartbeat independent of slow idle compaction; the interval is well below
+    /// <see cref="SessionLock.DefaultStaleTimeout"/> / 3 so a live session never loses its lock.
+    /// </summary>
+    private async Task RunLockHeartbeatAsync()
+    {
+        if (_sessionLock is null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var timer = new PeriodicTimer(LockHeartbeatInterval, _time);
+            while (await timer.WaitForNextTickAsync(_idleCts.Token).ConfigureAwait(false))
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                _sessionLock.Refresh();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _svc.Trace.Log("warn", $"lock heartbeat failed: {ex.Message}");
         }
     }
 
@@ -218,9 +269,25 @@ public sealed partial class SessionRuntime
     private List<ChatMessage> BuildViewMessagesWithImages()
     {
         IReadOnlyList<ChatMessage> view = BuildViewMessages();
-        // Evict oldest images if a request exceeds the per-request image budget.
-        var images = view.SelectMany(m => m.Parts.OfType<ImagePart>()).ToList();
-        if (images.Count > MaxRequestImages)
+        // Evict oldest images if a request exceeds the per-request image budget. Count both
+        // user ImagePart and images attached to ToolResultPart.
+        var imageCount = 0;
+        foreach (var message in view)
+        {
+            foreach (var part in message.Parts)
+            {
+                if (part is ImagePart)
+                {
+                    imageCount++;
+                }
+                else if (part is ToolResultPart { Images: { Count: > 0 } images })
+                {
+                    imageCount += images.Count;
+                }
+            }
+        }
+
+        if (imageCount > MaxRequestImages)
         {
             var evictions = _planner.PlanImageEviction(view, _reductions, MaxRequestImages);
             foreach (var entry in evictions)
@@ -238,13 +305,25 @@ public sealed partial class SessionRuntime
             }
         }
 
-        // Return a copy with blocked images replaced when configured.
+        // Return a copy with blocked images replaced when configured (including tool-result images).
         var cfg = _svc.Config.Images!;
         if (cfg.BlockImages)
         {
             return view.Select(m => m with
             {
-                Parts = m.Parts.Select(p => p is ImagePart ? (ContentPart)new TextPart("[image blocked]") : p).ToList(),
+                Parts = m.Parts.Select(p => p switch
+                {
+                    ImagePart => (ContentPart)new TextPart("[image blocked]"),
+                    ToolResultPart { Images: { Count: > 0 } } result =>
+                        new ToolResultPart(
+                            result.CallId,
+                            string.IsNullOrEmpty(result.Content)
+                                ? "[image blocked]"
+                                : result.Content + "\n[image blocked]",
+                            result.IsError,
+                            Images: null),
+                    _ => p,
+                }).ToList(),
             }).ToList();
         }
 

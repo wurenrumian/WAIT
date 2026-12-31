@@ -40,18 +40,15 @@ public sealed partial class SessionRuntime
             _usageAnchor,
             _contextEpoch);
         var nearLimit = currentTokens >= trigger * 0.9;
-        var planned = _planner.PlanAuto(view, _reductions, window, nearLimit);
-        if (planned.Count == 0)
+        // Pure in-memory planning first: overflow logs are only materialized once the cache gate
+        // allows the rewrite, so a hot cache never leaks orphan local://N.log files.
+        var plan = _planner.ComputeAutoPlan(view, _reductions, window, nearLimit);
+        if (plan.Entries.Count == 0)
         {
             return;
         }
 
-        long plannedSavings = 0;
-        foreach (var entry in planned)
-        {
-            plannedSavings += Math.Max(0, entry.TokensBefore - entry.TokensAfter);
-        }
-
+        var plannedSavings = plan.TotalSavingsTokens;
         var gateInput = new CacheGateInput(
             _time.GetUtcNow(),
             _lastModelRequestAt,
@@ -66,6 +63,7 @@ public sealed partial class SessionRuntime
             return;
         }
 
+        var planned = _planner.MaterializeOverflow(plan);
         foreach (var entry in planned)
         {
             _store.AppendReduction(entry);
@@ -398,8 +396,15 @@ public sealed partial class SessionRuntime
                 catch (ProviderRequestException ex) when (ProviderErrors.IsContextOverflow(ex) && overflowRetries < 3)
                 {
                     stopwatch.Stop();
-                    overflowRetries++;
                     var halved = Math.Max(minWindowBudget, windowBudget / 2);
+                    if (halved >= windowBudget)
+                    {
+                        // Already at the minimum window budget: retrying the same payload cannot
+                        // make progress, so surface the provider error instead of looping.
+                        throw;
+                    }
+
+                    overflowRetries++;
                     _svc.Trace.Log("context", $"summary window overflow: budget {windowBudget} -> {halved} (retry {overflowRetries}/3)");
                     windowBudget = halved;
                 }
@@ -799,7 +804,7 @@ public sealed partial class SessionRuntime
     private void MaybeStartPreSummary()
     {
         var cfg = _svc.Config.Compaction!;
-        if (!cfg.Auto || !cfg.PreSummary || _disposed)
+        if (!cfg.Auto || !cfg.PreSummary || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -836,9 +841,10 @@ public sealed partial class SessionRuntime
         }
 
         CancellationTokenSource? previousCts = null;
+        Task? previousTask = null;
         lock (_preSummaryGate)
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
@@ -852,11 +858,27 @@ public sealed partial class SessionRuntime
             _preSummaryGeneration++;
             var generation = _preSummaryGeneration;
             previousCts = _preSummaryCts;
+            previousTask = _preSummaryTask;
             _preSummaryCts = null;
             _preSummaryCache = null;
             var cts = new CancellationTokenSource();
             _preSummaryCts = cts;
-            _preSummaryTask = Task.Run(() => RunPreSummaryAsync(generation, model, provider, plan, cts));
+            _preSummaryTask = Task.Run(async () =>
+            {
+                // Chain any still-running earlier pre-summary so DisposeAsync waits for both.
+                if (previousTask is not null)
+                {
+                    try
+                    {
+                        await previousTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                await RunPreSummaryAsync(generation, model, provider, plan, cts).ConfigureAwait(false);
+            });
         }
 
         if (previousCts is not null)
@@ -898,7 +920,7 @@ public sealed partial class SessionRuntime
 
             lock (_preSummaryGate)
             {
-                if (!_disposed && _preSummaryGeneration == generation)
+                if (Volatile.Read(ref _disposed) == 0 && _preSummaryGeneration == generation)
                 {
                     _preSummaryCache = new PreSummaryCache(
                         text,

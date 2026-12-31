@@ -55,12 +55,6 @@ public sealed partial class SessionStore : IDisposable
             throw new IOException($"Session '{id}' already exists at '{filePath}'.");
         }
 
-        // Create the log file immediately (append-only).
-        using (var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-        {
-            fs.Flush();
-        }
-
         string? headerModel = model;
         if (headerModel is null && meta is not null && meta.TryGetValue("model", out var metaModel) && !string.IsNullOrEmpty(metaModel))
         {
@@ -80,9 +74,38 @@ public sealed partial class SessionStore : IDisposable
         };
 
         var store = new SessionStore(sessionDir, id, header, [], [], needsLineBreak: false, legacyBlobs: null);
-        lock (store._gate)
+        var headerBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(header, SessionJsonContext.Default.SessionHeader));
+        var created = false;
+        FileStream? stream = null;
+        try
         {
-            store.WriteHeaderLineLocked();
+            // Write the header into the same newly-created handle and flush to disk: a crash can
+            // never leave a zero-byte session file behind.
+            stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+            created = true;
+            stream.Write(headerBytes, 0, headerBytes.Length);
+            stream.WriteByte((byte)'\n');
+            stream.Flush(flushToDisk: true);
+        }
+        catch
+        {
+            stream?.Dispose();
+            if (created)
+            {
+                try
+                {
+                    File.Delete(filePath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            throw;
+        }
+        finally
+        {
+            stream?.Dispose();
         }
 
         return store;

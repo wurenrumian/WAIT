@@ -96,53 +96,40 @@ public sealed partial class SessionRuntime
         PermissionOutcomeKind outcome;
         try
         {
-            if (action is "read" or "edit")
+            var externalTarget = ExternalDirectoryTarget(action, resource, args);
+            var external = externalTarget is null
+                || externalTarget.StartsWith("wait://", StringComparison.OrdinalIgnoreCase)
+                ? PermissionEffect.Allow
+                : _permissions.CheckExternalDirectory(externalTarget, Cwd);
+            if (external != PermissionEffect.Allow)
             {
-                // wait://session/* is a virtual in-store resource, never an external directory.
-                var external = resource.StartsWith("wait://", StringComparison.OrdinalIgnoreCase)
-                    ? PermissionEffect.Allow
-                    : _permissions.CheckExternalDirectory(resource, Cwd);
-                if (external != PermissionEffect.Allow)
+                var fullPath = externalTarget!;
+                if (!fullPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
                 {
-                    var fullPath = resource;
-                    if (!resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
+                    try
                     {
-                        try
-                        {
-                            fullPath = Path.GetFullPath(Path.Combine(Cwd, resource));
-                        }
-                        catch (Exception)
-                        {
-                            fullPath = resource;
-                        }
+                        fullPath = Path.GetFullPath(Path.Combine(Cwd, fullPath));
                     }
-
-                    permAction = "external_directory";
-                    permResource = fullPath;
-                    outcome = await _permissions.AuthorizeAsync(
-                        permAction,
-                        permResource,
-                        call.Name,
-                        permissionCall,
-                        (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                        ct,
-                        forceAsk: ForceAsk(permAction)).ConfigureAwait(false);
-                    if (outcome == PermissionOutcomeKind.Allow)
+                    catch (Exception)
                     {
-                        permAction = action;
-                        permResource = resource;
-                        outcome = await _permissions.AuthorizeAsync(
-                            action,
-                            resource,
-                            call.Name,
-                            permissionCall,
-                            (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                            ct,
-                            forceAsk: ForceAsk(action)).ConfigureAwait(false);
+                        fullPath = externalTarget!;
                     }
                 }
-                else
+
+                permAction = "external_directory";
+                permResource = fullPath;
+                outcome = await _permissions.AuthorizeAsync(
+                    permAction,
+                    permResource,
+                    call.Name,
+                    permissionCall,
+                    (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                    ct,
+                    forceAsk: ForceAsk(permAction)).ConfigureAwait(false);
+                if (outcome == PermissionOutcomeKind.Allow)
                 {
+                    permAction = action;
+                    permResource = resource;
                     outcome = await _permissions.AuthorizeAsync(
                         action,
                         resource,
@@ -174,7 +161,7 @@ public sealed partial class SessionRuntime
         if (outcome == PermissionOutcomeKind.Cancelled)
         {
             await CompleteToolCallAsync(call, "[Permission request cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
-            throw new OperationCanceledException(ct);
+            throw new PermissionCancelledException();
         }
 
         if (outcome == PermissionOutcomeKind.Deny)
@@ -494,6 +481,30 @@ public sealed partial class SessionRuntime
         }
     }
 
+    private static string? ExternalDirectoryTarget(string action, string resource, JsonElement args)
+    {
+        switch (action)
+        {
+            case "read":
+            case "edit":
+                return string.IsNullOrWhiteSpace(resource) ? null : resource;
+            case "glob":
+            case "grep":
+            {
+                var path = GetString(args, "path");
+                return string.IsNullOrWhiteSpace(path) ? null : path;
+            }
+            case "shell":
+            case "execute":
+            {
+                var workdir = GetString(args, "workdir");
+                return string.IsNullOrWhiteSpace(workdir) ? null : workdir;
+            }
+            default:
+                return null;
+        }
+    }
+
     private static string? GetString(JsonElement args, string name)
     {
         if (args.ValueKind == JsonValueKind.Object &&
@@ -513,7 +524,7 @@ public sealed partial class SessionRuntime
             return text;
         }
 
-        return text[..max] + "…";
+        return SessionFormat.SafePrefix(text, max) + "…";
     }
 
     private static string TruncateTitle(string text, int max)
@@ -523,6 +534,8 @@ public sealed partial class SessionRuntime
             return text;
         }
 
-        return max <= 1 ? text[..max] : text[..(max - 1)] + "…";
+        return max <= 1
+            ? SessionFormat.SafePrefix(text, max)
+            : SessionFormat.SafePrefix(text, max - 1) + "…";
     }
 }

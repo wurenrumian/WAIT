@@ -225,7 +225,10 @@ public sealed partial class SessionStore : IDisposable
         ArgumentNullException.ThrowIfNull(entry);
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
 
             var log = new SessionLogEntry
             {
@@ -259,7 +262,10 @@ public sealed partial class SessionStore : IDisposable
         ArgumentNullException.ThrowIfNull(summary);
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
 
             var entry = new SessionLogEntry
             {
@@ -294,7 +300,11 @@ public sealed partial class SessionStore : IDisposable
         };
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
+
             AppendEntryLocked(entry);
             Header.Title = title;
             Header.TitleSource = normalizedSource;
@@ -313,7 +323,11 @@ public sealed partial class SessionStore : IDisposable
         };
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
+
             AppendEntryLocked(entry);
             Header.Model = model;
             return entry.Id;
@@ -389,7 +403,11 @@ public sealed partial class SessionStore : IDisposable
         };
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
+
             AppendEntryLocked(entry, flushToDisk: true);
             return entry.Id;
         }
@@ -428,7 +446,11 @@ public sealed partial class SessionStore : IDisposable
     {
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return string.Empty;
+            }
+
             AppendEntryLocked(entry);
             return entry.Id;
         }
@@ -450,12 +472,6 @@ public sealed partial class SessionStore : IDisposable
         _version++;
     }
 
-    private void WriteHeaderLineLocked()
-    {
-        var json = JsonSerializer.Serialize(Header, SessionJsonContext.Default.SessionHeader);
-        WriteJsonLineLocked(json);
-    }
-
     private void WriteEntryLineLocked(SessionLogEntry entry, bool flushToDisk = false)
     {
         var lineBytes = entry.Type switch
@@ -469,24 +485,29 @@ public sealed partial class SessionStore : IDisposable
         WriteLineBytesLocked(lineBytes, flushToDisk);
     }
 
-    private void WriteJsonLineLocked(string json)
-    {
-        WriteLineBytesLocked(Utf8NoBom.GetBytes(json));
-    }
-
     private void WriteLineBytesLocked(byte[] lineBytes, bool flushToDisk = false)
     {
-        using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
-        // Repair a missing trailing newline from a crash-truncated log before appending.
-        if (_needsLineBreak)
+        try
         {
-            fs.WriteByte((byte)'\n');
-        }
+            using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+            // Repair a missing trailing newline from a crash-truncated log before appending.
+            if (_needsLineBreak)
+            {
+                fs.WriteByte((byte)'\n');
+            }
 
-        fs.Write(lineBytes, 0, lineBytes.Length);
-        fs.WriteByte((byte)'\n');
-        fs.Flush(flushToDisk);
-        _needsLineBreak = false;
+            fs.Write(lineBytes, 0, lineBytes.Length);
+            fs.WriteByte((byte)'\n');
+            fs.Flush(flushToDisk);
+            _needsLineBreak = false;
+        }
+        catch (IOException)
+        {
+            // A partial write may have left a bad line tail: separate the next append with a
+            // leading newline instead of gluing it onto the truncated line.
+            _needsLineBreak = true;
+            throw;
+        }
     }
 
     private static byte[] SerializeModelChangeEntry(SessionLogEntry entry)

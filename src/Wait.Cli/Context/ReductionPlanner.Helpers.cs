@@ -25,9 +25,9 @@ public sealed partial class ReductionPlanner
         return flags;
     }
 
-    private static HashSet<string> CollectCovered(IReadOnlyList<ReductionEntry> existingReductions)
+    private static Dictionary<string, HashSet<string>> CollectCovered(IReadOnlyList<ReductionEntry> existingReductions)
     {
-        var covered = new HashSet<string>(StringComparer.Ordinal);
+        var covered = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var reduction in existingReductions)
         {
             if (reduction?.TargetEventIds is not { Count: > 0 } targets)
@@ -35,17 +35,94 @@ public sealed partial class ReductionPlanner
                 continue;
             }
 
+            var categories = CoveredCategories(reduction);
             foreach (var target in targets)
             {
-                if (!string.IsNullOrEmpty(target))
+                if (string.IsNullOrEmpty(target))
                 {
-                    covered.Add(target);
+                    continue;
+                }
+
+                if (!covered.TryGetValue(target, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    covered[target] = set;
+                }
+
+                foreach (var category in categories)
+                {
+                    set.Add(category);
                 }
             }
         }
 
         return covered;
     }
+
+    private static HashSet<string> CoveredCategories(ReductionEntry reduction)
+    {
+        var categories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (reduction.DropPartKinds is { Count: > 0 } drops)
+        {
+            foreach (var drop in drops)
+            {
+                if (string.IsNullOrEmpty(drop))
+                {
+                    continue;
+                }
+
+                if (string.Equals(drop, "thinking", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredThinking);
+                }
+                else if (string.Equals(drop, "image", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(drop, "images", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredImages);
+                }
+                else if (string.Equals(drop, "toolArguments", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredToolArgs);
+                }
+                else
+                {
+                    categories.Add(CoveredContent);
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(reduction.Kind))
+        {
+            if (string.Equals(reduction.Kind, "thinking", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredThinking);
+            }
+            else if (string.Equals(reduction.Kind, "images", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredImages);
+            }
+            else if (string.Equals(reduction.Kind, "toolArgs", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredToolArgs);
+            }
+            else
+            {
+                categories.Add(CoveredContent);
+            }
+        }
+        else if (reduction.ReplacementText is not null || reduction.ReplacementRef is not null)
+        {
+            categories.Add(CoveredContent);
+        }
+
+        return categories;
+    }
+
+    private static bool IsCovered(
+        Dictionary<string, HashSet<string>> covered,
+        string messageId,
+        string category) =>
+        covered.TryGetValue(messageId, out var set) && set.Contains(category);
 
     private static Dictionary<string, ToolUsePart>? CollectToolUses(IReadOnlyList<ChatMessage> messages)
     {
@@ -124,41 +201,8 @@ public sealed partial class ReductionPlanner
         return false;
     }
 
-    private static string? TryGetPathArgument(string? argumentsJson)
-    {
-        if (string.IsNullOrWhiteSpace(argumentsJson))
-        {
-            return null;
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(argumentsJson);
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            foreach (var key in PathKeys)
-            {
-                if (document.RootElement.TryGetProperty(key, out var value)
-                    && value.ValueKind == JsonValueKind.String)
-                {
-                    var path = value.GetString();
-                    if (!string.IsNullOrWhiteSpace(path))
-                    {
-                        return path;
-                    }
-                }
-            }
-
-            return null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
+    private static string? TryGetPathArgument(string? argumentsJson) =>
+        SessionFormat.TryExtractToolPath(argumentsJson, out var path) ? path : null;
 
     private static bool IsProtectedToolMessage(ChatMessage message, Dictionary<string, ToolUsePart>? usesByCallId)
     {
@@ -417,8 +461,9 @@ public sealed partial class ReductionPlanner
         return false;
     }
 
-    /// <summary>Builds the marker replacing oversized tool-call arguments.</summary>
-    public static string FormatOmittedToolArgs(int bytes) => $"[tool args omitted: {bytes} bytes]";
+    /// <summary>Builds the valid JSON placeholder replacing oversized tool-call arguments.</summary>
+    public static string FormatOmittedToolArgs(int bytes) =>
+        $"{{\"_omittedBytes\":{bytes.ToString(System.Globalization.CultureInfo.InvariantCulture)}}}";
 
     /// <summary>Folds fenced code blocks larger than <see cref="FenceElideThresholdBytes"/> to head+marker+tail.</summary>
     public static string? FoldLargeFences(string content)

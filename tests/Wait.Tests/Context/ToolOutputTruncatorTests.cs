@@ -120,6 +120,32 @@ public sealed class ToolOutputTruncatorTests
     }
 
     [Fact]
+    public void ToolOutputTruncator_ShortManyLines_DoesNotEmitZeroByteOmittedMarker()
+    {
+        using var temp = new TempOverflow();
+        var options = Defaults();
+        options.MaxLines = 2000;
+        options.TailLines = 500;
+        var truncator = new ToolOutputTruncator(options, temp.Store);
+        var raw = string.Join('\n', Enumerable.Range(0, 2500).Select(i => $"line-{i:D5}"));
+        Assert.True(Encoding.UTF8.GetByteCount(raw) < options.InlineMaxBytes);
+
+        var result = truncator.Truncate(raw);
+
+        Assert.True(result.Truncated);
+        Assert.NotNull(result.Ref);
+        Assert.DoesNotContain("[... 0 bytes omitted", result.Text);
+        Assert.Contains("bytes omitted", result.Text);
+        Assert.Contains("local://0.log", result.Text);
+        Assert.True(temp.Store.TryRead(result.Ref!, out var stored));
+        Assert.Equal(raw, stored);
+        Assert.True(result.Text.Length < raw.Length);
+        Assert.Contains("line-00000", result.Text);
+        Assert.Contains("line-02499", result.Text);
+        Assert.DoesNotContain("line-01750", result.Text);
+    }
+
+    [Fact]
     public void Truncate_MultipleSpills_UseIncrementingLogIndexes()
     {
         using var temp = new TempOverflow();

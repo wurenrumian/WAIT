@@ -8,6 +8,8 @@ namespace Wait.Cli.Context;
 /// </summary>
 public sealed class OverflowStore
 {
+    private static readonly System.Text.UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private readonly Lock _gate = new();
     private int _nextNumber;
 
@@ -38,14 +40,52 @@ public sealed class OverflowStore
     /// <summary>Write content to the next free N.log and return its local:// URI.</summary>
     public string Write(string content)
     {
+        var bytes = Utf8NoBom.GetBytes(content);
         lock (_gate)
         {
-            var number = _nextNumber++;
-            var path = PathFor(number);
-            var tmp = path + ".tmp";
-            File.WriteAllText(tmp, content);
-            File.Move(tmp, path, overwrite: false);
-            return LocalUriFor(number);
+            while (true)
+            {
+                var number = _nextNumber;
+                var path = PathFor(number);
+                // Unique temp name: concurrent stores sharing one logs directory never collide on
+                // the staging file, and a failed write never leaves an orphan ".tmp".
+                var tmp = Path.Combine(LogsDirectory, $"{number}.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                        fs.Flush(flushToDisk: true);
+                    }
+
+                    try
+                    {
+                        // Atomic claim of the final name; Move without overwrite fails if another
+                        // session already took this index.
+                        File.Move(tmp, path, overwrite: false);
+                        _nextNumber = number + 1;
+                        return LocalUriFor(number);
+                    }
+                    catch (IOException)
+                    {
+                        _nextNumber = number + 1;
+                        continue;
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(tmp))
+                        {
+                            File.Delete(tmp);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
         }
     }
 

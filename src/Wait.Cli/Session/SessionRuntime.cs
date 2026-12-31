@@ -27,6 +27,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
     private static readonly TimeSpan IdleFlushTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan IdleCompactTimeout = TimeSpan.FromSeconds(300);
     private static readonly TimeSpan IdleTickInterval = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan LockHeartbeatInterval = TimeSpan.FromSeconds(15);
     private const long IdleCompactThresholdTokens = 200_000;
 
     private readonly SessionServices _svc;
@@ -46,10 +47,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable
     private readonly long _systemEstimateTokens;
     private readonly TimeProvider _time;
     private readonly Lock _turnLock = new();
+    private readonly SemaphoreSlim _turnGate = new(1, 1);
     private readonly CancellationTokenSource _idleCts = new();
 
     private CancellationTokenSource? _activeTurnCts;
     private Task? _idleTask;
+    private Task? _lockHeartbeatTask;
     private UsageAnchor? _usageAnchor;
     private int _contextEpoch;
     private List<MessageFingerprint>? _lastRequestFingerprints;
@@ -87,7 +90,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
     private CancellationTokenSource? _preSummaryCts;
     private Task? _preSummaryTask;
     private PreSummaryCache? _preSummaryCache;
-    private bool _disposed;
+    private int _disposed;
     private int _disposeStarted;
     private int _exitRecorded;
 
@@ -184,9 +187,54 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         _systemEstimateTokens = TokenEstimator.Estimate(_systemPrompt);
         _lastActivityAt = _time.GetUtcNow();
         _idleTask = Task.Run(RunIdleLoopAsync);
+        _lockHeartbeatTask = _sessionLock is null ? Task.CompletedTask : Task.Run(RunLockHeartbeatAsync);
     }
 
-    public bool TrySetModel(string selector)
+    public enum ModelSetResult
+    {
+        Ok,
+        UnknownModel,
+        Busy,
+    }
+
+    public bool TrySetModel(string selector) => TrySetModelForRequest(selector) == ModelSetResult.Ok;
+
+    /// <summary>
+    /// Model switch from an ACP request: takes the turn gate only when no turn or idle compaction
+    /// owns it; otherwise reports busy so the caller can answer session_busy instead of mutating
+    /// model/anchor state mid-turn.
+    /// </summary>
+    public ModelSetResult TrySetModelForRequest(string selector)
+    {
+        var match = _svc.Catalog.Find(selector);
+        if (match is null)
+        {
+            return ModelSetResult.UnknownModel;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0))
+        {
+            return ModelSetResult.Busy;
+        }
+
+        try
+        {
+            if (IsTurnActive)
+            {
+                return ModelSetResult.Busy;
+            }
+
+            ApplyModelSelection(match);
+            return ModelSetResult.Ok;
+        }
+        finally
+        {
+            _turnGate.Release();
+        }
+    }
+
+    /// <summary>Model switch from the /model slash command, already serialized under the turn gate.</summary>
+    private bool TryApplyModelForSlash(string selector)
     {
         var match = _svc.Catalog.Find(selector);
         if (match is null)
@@ -194,6 +242,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             return false;
         }
 
+        ApplyModelSelection(match);
+        return true;
+    }
+
+    private void ApplyModelSelection(ResolvedModel match)
+    {
         var changed = !string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase);
         if (changed)
         {
@@ -209,8 +263,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             _store.AppendModelChange(match.Id, _effort);
             MarkActivity();
         }
-
-        return true;
     }
 
     public void SetEffort(string? effort) => _effort = effort;
@@ -261,6 +313,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             throw services.Dialect.CreateSessionBusyError();
         }
 
+        McpManager? mcp = null;
         try
         {
             if (!createdNew)
@@ -294,7 +347,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                 }
             }
 
-            McpManager? mcp = null;
             if (services.Compat is not null)
             {
                 try
@@ -337,8 +389,34 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         }
         catch
         {
+            if (mcp is not null)
+            {
+                try
+                {
+                    await mcp.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    services.Trace.Log("warn", $"MCP dispose failed after session open failure: {ex.Message}");
+                }
+            }
+
             sessionLock.Release();
             store.Dispose();
+            if (createdNew)
+            {
+                try
+                {
+                    if (store.Entries.Count == 0 && File.Exists(store.FilePath))
+                    {
+                        File.Delete(store.FilePath);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
             throw;
         }
     }
@@ -420,6 +498,14 @@ public sealed partial class SessionRuntime : IAsyncDisposable
 
         cts.Dispose();
     }
+
+    /// <summary>
+    /// Serializes a full turn (maintenance + model/tool loop) against idle compaction and model
+    /// switches. Acquired by the manager after TryBeginTurn and always released in its finally.
+    /// </summary>
+    public Task AcquireTurnGateAsync(CancellationToken ct) => _turnGate.WaitAsync(ct);
+
+    public void ReleaseTurnGate() => _turnGate.Release();
 
     public void CancelActiveTurn()
     {
@@ -686,10 +772,54 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             }
 
             // Execute tool calls sequentially, preserving tool_use/tool_result pairing.
-            for (var i = 0; i < toolCalls.Count; i++)
+            var toolEntriesBefore = _store.SnapshotEntries().Length;
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                await ExecuteToolCallAsync(toolCalls[i], ct).ConfigureAwait(false);
+                for (var i = 0; i < toolCalls.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await ExecuteToolCallAsync(toolCalls[i], ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancellation can land after some tool_result entries were written; synthesize
+                // results for every remaining tool call so the next request keeps valid pairing.
+                var written = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in _store.SnapshotEntries().Skip(toolEntriesBefore))
+                {
+                    if (entry.Type == SessionEventTypes.Message
+                        && string.Equals(entry.Role, "toolResult", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrEmpty(entry.ToolCallId))
+                    {
+                        written.Add(entry.ToolCallId);
+                    }
+                }
+
+                foreach (var pendingCall in toolCalls)
+                {
+                    if (written.Contains(pendingCall.CallId))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await CompleteToolCallAsync(
+                            pendingCall,
+                            "[Tool execution cancelled]",
+                            isError: true,
+                            images: null,
+                            rawOutput: null,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _svc.Trace.Log("warn", $"synthetic cancelled tool_result failed for {pendingCall.CallId}: {ex.Message}");
+                    }
+                }
+
+                throw;
             }
         }
 
@@ -723,7 +853,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         CancellationTokenSource? preSummaryCts;
         lock (_preSummaryGate)
         {
-            _disposed = true;
+            Volatile.Write(ref _disposed, 1);
             _preSummaryGeneration++;
             preSummaryCts = _preSummaryCts;
             _preSummaryCts = null;
@@ -782,12 +912,67 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             }
         }
 
+        if (_lockHeartbeatTask is not null)
+        {
+            try
+            {
+                await _lockHeartbeatTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Lock heartbeat never throws; bounded wait only.
+            }
+        }
+
+        // Give an abandoned turn a bounded chance to release the gate before the store is closed;
+        // late writes are no-ops after Dispose, so a non-cooperative turn cannot corrupt the log.
+        var turnGateHeld = false;
         try
         {
-            _idleCts.Dispose();
+            turnGateHeld = await _turnGate.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
         }
-        catch (ObjectDisposedException)
+        catch
         {
+        }
+
+        if (turnGateHeld)
+        {
+            _turnGate.Release();
+        }
+
+        var maintenanceCompleted = (_idleTask is null || _idleTask.IsCompleted)
+                                   && (_lockHeartbeatTask is null || _lockHeartbeatTask.IsCompleted);
+        if (maintenanceCompleted)
+        {
+            try
+            {
+                _idleCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        else
+        {
+            // Never dispose the CTS while a background task may still observe its token; release it
+            // only once both maintenance tasks have actually finished.
+            var idle = _idleTask ?? Task.CompletedTask;
+            var heartbeat = _lockHeartbeatTask ?? Task.CompletedTask;
+            _ = Task.WhenAll(idle, heartbeat).ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                },
+                _idleCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         if (_mcp is not null)
@@ -849,5 +1034,14 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         }
 
         return result;
+    }
+}
+
+/// <summary>Internal signal that the host dismissed a permission prompt; mapped to stopReason "cancelled".</summary>
+internal sealed class PermissionCancelledException : OperationCanceledException
+{
+    public PermissionCancelledException()
+        : base("Permission request cancelled.")
+    {
     }
 }

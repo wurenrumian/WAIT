@@ -160,7 +160,7 @@ public static class CompactionPlanner
             }
 
             var assistant = messages[j];
-            if (assistant.Role != ChatRole.Assistant)
+            if (assistant is null || assistant.Role != ChatRole.Assistant)
             {
                 return false;
             }

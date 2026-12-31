@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Text.Json;
 using Wait.Cli.Context;
 using Wait.Cli.Providers;
+using Wait.Cli.Session;
+using Wait.Tests.Platform;
 using Wait.Tests.Support;
 using Xunit;
 
@@ -101,6 +103,133 @@ public sealed class ContextGuardsTests
 
         File.WriteAllText(path, builder.ToString(0, bytes));
         return name;
+    }
+
+    [Fact]
+    public async Task MaybeAutoReduce_WhenCacheHot_DoesNotLeakOverflowLogFiles()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"compaction\": { \"preSummary\": false }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var bigName = WriteBigFile(h, "big.txt", 60_000);
+        File.WriteAllText(Path.Combine(h.WorkDirectory, "empty.txt"), string.Empty);
+
+        // Turn 1: large tool result (candidate for prune).
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_big", "read", JsonSerializer.Serialize(new { path = bigName })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done-big"));
+        await h.SendAsync(PromptJson(3, sid, "read big"));
+        Assert.Equal("done-big", (await h.ReadPromptResultAsync(3)).Text);
+
+        // Turn 2: dead-weight tool result for the later /shake elide.
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_empty", "read", JsonSerializer.Serialize(new { path = "empty.txt" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done-empty"));
+        await h.SendAsync(PromptJson(4, sid, "read empty"));
+        Assert.Equal("done-empty", (await h.ReadPromptResultAsync(4)).Text);
+
+        // Turn 3: large filler moves the big tool result outside the 20k/40k protection windows.
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done-filler"));
+        await h.SendAsync(PromptJson(5, sid, LargeText("RECENT-MARKER ", 160_000, 'f')));
+        Assert.Equal("done-filler", (await h.ReadPromptResultAsync(5)).Text);
+
+        // /shake elide records a fresh reduction (setting the cache gate cooldown) without pruning
+        // the big tool result.
+        await h.SendAsync(PromptJson(6, sid, "/shake elide"));
+        var shake = await h.ReadPromptResultAsync(6);
+        Assert.StartsWith("Shaken:", shake.Text);
+
+        var sessionDir = Path.GetDirectoryName(SessionLogPath(h, sid))!;
+        var logsDir = Path.Combine(sessionDir, "logs");
+        var logsBefore = Directory.GetFiles(logsDir, "*.log").Length;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done-final"));
+        await h.SendAsync(PromptJson(7, sid, "final question"));
+        Assert.Equal("done-final", (await h.ReadPromptResultAsync(7)).Text);
+
+        // The cache gate is hot (recent fresh reduction), so the prune plan must be discarded
+        // without materializing an orphan local://N.log overflow file.
+        Assert.Equal(logsBefore, Directory.GetFiles(logsDir, "*.log").Length);
+    }
+
+    [Fact]
+    public async Task BuildViewMessagesWithImages_BlockImagesAndEviction_CoverToolResultImages()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"images\": { \"noAutoResize\": true, \"blockImages\": false }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+        await File.WriteAllBytesAsync(Path.Combine(h.WorkDirectory, "img.png"), PngTestImage.CreateRgb(4, 4));
+
+        for (var i = 0; i < 9; i++)
+        {
+            h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+                $"call_img_{i}", "read", JsonSerializer.Serialize(new { path = "img.png" })));
+            h.ModelServer.EnqueueSse(FakeModelServer.TextResponse($"ok-{i}"));
+            await h.SendAsync(PromptJson(100 + i, sid, $"read image {i}"));
+            Assert.Equal($"ok-{i}", (await h.ReadPromptResultAsync(100 + i)).Text);
+        }
+
+        var log = SessionLogPath(h, sid);
+        Assert.Contains(ReadLogEntries(log), e => e.Type == "reduction" && e.Root.GetProperty("kind").GetString() == "images");
+    }
+
+    [Fact]
+    public async Task BuildViewMessagesWithImages_BlockImages_ReplacesToolResultImages()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"images\": { \"noAutoResize\": true, \"blockImages\": true }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+
+        using (var store = SessionStore.Create(h.SessionRoot, h.WorkDirectory, sessionId: "s-blocked", model: "fake/test"))
+        {
+            store.AppendUserMessage("look");
+            store.AppendAssistantMessage(
+                null,
+                toolCalls: [new SessionToolCall { CallId = "c_img", Name = "read", ArgumentsJson = "{\"path\":\"a.png\"}" }],
+                stopReason: "toolUse");
+            store.AppendToolResult(
+                "c_img",
+                "read",
+                "Image: a.png (4x4)",
+                isError: false,
+                images:
+                [
+                    new SessionImage
+                    {
+                        MimeType = "image/png",
+                        DataBase64 = Convert.ToBase64String(PngTestImage.CreateRgb(4, 4)),
+                    },
+                ]);
+            store.AppendAssistantMessage("done");
+        }
+
+        await h.SendAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 50,
+            method = "session/load",
+            @params = new { sessionId = "s-blocked", cwd = h.WorkDirectory },
+        }));
+        using (var load = await h.ReadUntilIdAsync(50))
+        {
+            Assert.False(load.RootElement.TryGetProperty("error", out _));
+        }
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("blocked-ok"));
+        await h.SendAsync(PromptJson(51, "s-blocked", "again"));
+        Assert.Equal("blocked-ok", (await h.ReadPromptResultAsync(51)).Text);
+
+        var body = h.ModelServer.Requests[^1].Body;
+        Assert.DoesNotContain("data:image", body, StringComparison.Ordinal);
+        Assert.Contains("[image blocked]", body, StringComparison.Ordinal);
     }
 
     [Fact]

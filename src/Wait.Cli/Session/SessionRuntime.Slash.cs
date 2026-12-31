@@ -26,7 +26,7 @@ public sealed partial class SessionRuntime
             var arg = commandLine.Length > 6 ? commandLine[6..].Trim() : string.Empty;
             var reply = string.IsNullOrEmpty(arg)
                 ? $"Current model: {_modelId}"
-                : TrySetModel(arg)
+                : TryApplyModelForSlash(arg)
                     ? _svc.Dialect.FormatModelSetReply(_modelId)
                     : _svc.Dialect.FormatUnknownModelReply(arg);
             await SendTextAsync(reply, ct).ConfigureAwait(false);

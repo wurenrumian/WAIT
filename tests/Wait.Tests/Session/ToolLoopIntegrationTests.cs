@@ -128,6 +128,122 @@ public sealed class ToolLoopIntegrationTests
         }
     }
 
+    private static string PermissionDismissedResponse(string rawId)
+    {
+        using var doc = JsonDocument.Parse(rawId);
+        return JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = doc.RootElement.Clone(),
+            result = new { outcome = new { outcome = "cancelled" } },
+        });
+    }
+
+    private static string MultiToolCallResponse(
+        IReadOnlyList<(string CallId, string ToolName, string ArgumentsJson)> calls)
+    {
+        var toolCalls = calls
+            .Select((call, index) => new
+            {
+                index,
+                id = call.CallId,
+                type = "function",
+                function = new { name = call.ToolName, arguments = call.ArgumentsJson },
+            })
+            .ToArray();
+        var call = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            @object = "chat.completion.chunk",
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new { tool_calls = toolCalls },
+                    finish_reason = (string?)null,
+                },
+            },
+        });
+        var finish = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = new[] { new { index = 0, delta = new { }, finish_reason = "tool_calls" } },
+        });
+        var usage = JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = Array.Empty<object>(),
+            usage = new { prompt_tokens = -1, completion_tokens = 8 },
+        });
+        return FakeModelServer.Sse(call, finish, usage);
+    }
+
+    [Fact]
+    public async Task MultiToolTurn_CancelDuringFirstTool_SynthesizesResultsForAllRemainingTools()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var calls = new List<(string CallId, string ToolName, string ArgumentsJson)>
+        {
+            ("call_m1", "shell", JsonSerializer.Serialize(new { command = "echo one" })),
+            ("call_m2", "shell", JsonSerializer.Serialize(new { command = "echo two" })),
+            ("call_m3", "shell", JsonSerializer.Serialize(new { command = "echo three" })),
+        };
+        h.ModelServer.EnqueueSse(MultiToolCallResponse(calls));
+
+        await h.SendAsync(PromptJson(20, sid, "run three tools"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        await h.SendAsync(CancelJson(sid));
+        using var cancelled = await h.ReadUntilIdAsync(20);
+        Assert.Equal("cancelled", cancelled.RootElement.GetProperty("result").GetProperty("stopReason").GetString());
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("continued"));
+        await h.SendAsync(PromptJson(21, sid, "continue"));
+        var second = await h.ReadPromptResultAsync(21);
+        Assert.Equal("continued", second.Text);
+        Assert.Equal("end_turn", second.StopReason);
+
+        using (var store = Wait.Cli.Session.SessionStore.Open(h.SessionRoot, sid))
+        {
+            Assert.NotNull(store);
+            var raw = store!.BuildRawMessages();
+            Assert.Empty(Wait.Cli.Session.ReductionReplayer.FindInvariantViolations(raw));
+            var results = raw
+                .Where(static m => m.Role == Wait.Cli.Providers.ChatRole.Tool)
+                .SelectMany(static m => m.Parts.OfType<Wait.Cli.Providers.ToolResultPart>())
+                .Select(static p => p.CallId)
+                .ToList();
+            Assert.Contains("call_m1", results);
+            Assert.Contains("call_m2", results);
+            Assert.Contains("call_m3", results);
+        }
+
+        var body = h.ModelServer.Requests[^1].Body;
+        Assert.Contains("call_m1", body);
+        Assert.Contains("call_m2", body);
+        Assert.Contains("call_m3", body);
+        Assert.Contains("Tool execution cancelled", body);
+    }
+
+    [Fact]
+    public async Task PermissionDismissedByHost_ReturnsCancelledStopReason_NotInternalError()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_dismiss", "shell", JsonSerializer.Serialize(new { command = "echo dismissed" })));
+        await h.SendAsync(PromptJson(30, sid, "run shell"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        await h.SendAsync(PermissionDismissedResponse(perm.RootElement.GetProperty("id").GetRawText()));
+
+        using var resp = await h.ReadUntilIdAsync(30);
+        Assert.False(resp.RootElement.TryGetProperty("error", out _));
+        Assert.Equal("cancelled", resp.RootElement.GetProperty("result").GetProperty("stopReason").GetString());
+    }
+
     [Fact]
     public async Task ToolLoop_PermissionReject_ReturnsDeniedResultToModel()
     {

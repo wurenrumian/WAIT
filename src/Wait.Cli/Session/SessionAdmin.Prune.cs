@@ -232,10 +232,28 @@ public static partial class SessionAdmin
                             break;
                         }
 
-                        MoveToTrash(root, action.Path, action.Target, action.SizeBytes, now);
-                        SessionLock.Remove(root, action.Target);
-                        executed.Add(action);
-                        freed += action.SizeBytes;
+                        if (!SessionLock.TryAcquire(action.Target, root, out var sessionLock) || sessionLock is null)
+                        {
+                            warnings.Add($"skipped busy session during prune: {action.Target}");
+                            break;
+                        }
+
+                        try
+                        {
+                            if (!File.Exists(action.Path))
+                            {
+                                break;
+                            }
+
+                            MoveToTrash(root, action.Path, action.Target, action.SizeBytes, now);
+                            executed.Add(action);
+                            freed += action.SizeBytes;
+                        }
+                        finally
+                        {
+                            sessionLock.Release();
+                        }
+
                         break;
                     }
                     case "trash":

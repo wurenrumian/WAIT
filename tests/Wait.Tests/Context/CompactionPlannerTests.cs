@@ -75,6 +75,21 @@ public sealed class CompactionPlannerTests
     }
 
     [Fact]
+    public void FindValidCutPoints_NullMessageBeforeToolResult_DoesNotThrow()
+    {
+        var messages = new List<ChatMessage>
+        {
+            null!,
+            ToolResult("t1", "call_1"),
+            Assistant("a2", "next"),
+        };
+
+        var cuts = CompactionPlanner.FindValidCutPoints(messages);
+        Assert.DoesNotContain(2, cuts);
+        Assert.Null(CompactionPlanner.PlanCut(messages, 10, FixedEstimator));
+    }
+
+    [Fact]
     public void PlanCut_NeverSplitsAssistantToolCallFromToolResults()
     {
         var messages = new List<ChatMessage>

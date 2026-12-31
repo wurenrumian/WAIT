@@ -537,9 +537,9 @@ public static partial class SessionAdmin
         }
 
         var canonicalId = Path.GetFileNameWithoutExtension(file);
-        var lockStatus = SessionLock.Inspect(root, canonicalId);
-        if (lockStatus.Active)
+        if (!SessionLock.TryAcquire(canonicalId, root, out var sessionLock) || sessionLock is null)
         {
+            var lockStatus = SessionLock.Inspect(root, canonicalId);
             return new SessionOperationResult(
                 false,
                 1,
@@ -548,13 +548,20 @@ public static partial class SessionAdmin
 
         try
         {
-            using var store = SessionStore.OpenPath(file);
-            store.AppendTitleChange(trimmed, "manual");
-            return new SessionOperationResult(true, 0, $"Renamed session {canonicalId} to '{trimmed}'.");
+            try
+            {
+                using var store = SessionStore.OpenPath(file);
+                store.AppendTitleChange(trimmed, "manual");
+                return new SessionOperationResult(true, 0, $"Renamed session {canonicalId} to '{trimmed}'.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new SessionOperationResult(false, 1, $"Failed to rename session {canonicalId}: {ex.Message}");
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            return new SessionOperationResult(false, 1, $"Failed to rename session {canonicalId}: {ex.Message}");
+            sessionLock.Release();
         }
     }
 
@@ -579,63 +586,68 @@ public static partial class SessionAdmin
         }
 
         var canonicalId = Path.GetFileNameWithoutExtension(file);
-        var lockStatus = SessionLock.Inspect(root, canonicalId);
-        if (lockStatus.Active)
+        if (!SessionLock.TryAcquire(canonicalId, root, out var sessionLock) || sessionLock is null)
         {
+            var lockStatus = SessionLock.Inspect(root, canonicalId);
             return new SessionOperationResult(
                 false,
                 1,
                 $"Session is busy (locked by pid {lockStatus.Holder?.Pid.ToString(CultureInfo.InvariantCulture) ?? "?"}): {canonicalId}");
         }
 
-        if (!yes)
-        {
-            var prompt = purge
-                ? $"Permanently delete session {canonicalId}?"
-                : $"Move session {canonicalId} to trash?";
-            if (confirm is null)
-            {
-                return new SessionOperationResult(false, 2, $"Refusing to remove session {canonicalId} without --yes ({prompt})");
-            }
-
-            if (!confirm(prompt))
-            {
-                return new SessionOperationResult(false, 1, "Aborted.");
-            }
-        }
-
         try
         {
-            long size;
-            try
+            if (!yes)
             {
-                size = new FileInfo(file).Length;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                size = 0;
+                var prompt = purge
+                    ? $"Permanently delete session {canonicalId}?"
+                    : $"Move session {canonicalId} to trash?";
+                if (confirm is null)
+                {
+                    return new SessionOperationResult(false, 2, $"Refusing to remove session {canonicalId} without --yes ({prompt})");
+                }
+
+                if (!confirm(prompt))
+                {
+                    return new SessionOperationResult(false, 1, "Aborted.");
+                }
             }
 
-            if (purge)
+            try
             {
-                File.Delete(file);
-                SessionLock.Remove(root, canonicalId);
+                long size;
+                try
+                {
+                    size = new FileInfo(file).Length;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    size = 0;
+                }
+
+                if (purge)
+                {
+                    File.Delete(file);
+                    return new SessionOperationResult(
+                        true,
+                        0,
+                        $"Permanently deleted session {canonicalId} ({size.ToString(CultureInfo.InvariantCulture)} bytes).");
+                }
+
+                var (trashFile, _) = MoveToTrash(root, file, canonicalId, size, now ?? DateTimeOffset.UtcNow);
                 return new SessionOperationResult(
                     true,
                     0,
-                    $"Permanently deleted session {canonicalId} ({size.ToString(CultureInfo.InvariantCulture)} bytes).");
+                    $"Moved session {canonicalId} to trash: {trashFile}");
             }
-
-            var (trashFile, _) = MoveToTrash(root, file, canonicalId, size, now ?? DateTimeOffset.UtcNow);
-            SessionLock.Remove(root, canonicalId);
-            return new SessionOperationResult(
-                true,
-                0,
-                $"Moved session {canonicalId} to trash: {trashFile}");
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new SessionOperationResult(false, 1, $"Failed to remove session {canonicalId}: {ex.Message}");
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            return new SessionOperationResult(false, 1, $"Failed to remove session {canonicalId}: {ex.Message}");
+            sessionLock.Release();
         }
     }
 

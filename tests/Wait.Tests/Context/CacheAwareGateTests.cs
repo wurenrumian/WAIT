@@ -155,19 +155,41 @@ public sealed class CacheAwareGateTests
     }
 
     [Fact]
-    public void ShouldRunAuto_PreviousReductionSavedBelowMinimum_Skips()
+    public void ShouldRunAuto_LowYieldGuard_ExpiresAfterTtl()
     {
         var gate = new CacheAwareGate();
-        var input = new CacheGateInput(
+        var withinTtl = new CacheGateInput(
             Now,
-            LastModelRequestAt: Now.AddMinutes(-10),
+            LastModelRequestAt: Now.AddMinutes(-1),
             ModelOrSystemChanged: false,
             CurrentTokens: 10_000,
             ContextWindow: 200_000,
-            LastReductionAt: Now.AddMinutes(-10),
+            LastReductionAt: Now.AddSeconds(-10),
             LastReductionSavedTokens: CacheAwareGate.MinReductionSavingTokens - 1);
+        Assert.False(gate.ShouldRunAuto(withinTtl));
 
-        Assert.False(gate.ShouldRunAuto(input));
-        Assert.True(gate.ShouldRunAuto(input with { LastReductionSavedTokens = CacheAwareGate.MinReductionSavingTokens }));
+        var expired = withinTtl with
+        {
+            LastModelRequestAt = Now.AddMinutes(-10),
+            LastReductionAt = Now.AddMinutes(-10),
+        };
+        Assert.True(gate.ShouldRunAuto(expired));
+    }
+
+    [Fact]
+    public void CacheAwareGate_SmallPriorSavings_DoesNotLockOutModelSwitchOrNearLimit()
+    {
+        var gate = new CacheAwareGate();
+        var baseInput = new CacheGateInput(
+            Now,
+            LastModelRequestAt: Now.AddSeconds(-10),
+            ModelOrSystemChanged: false,
+            CurrentTokens: 10_000,
+            ContextWindow: 200_000,
+            LastReductionAt: Now.AddSeconds(-10),
+            LastReductionSavedTokens: 100);
+
+        Assert.True(gate.ShouldRunAuto(baseInput with { ModelOrSystemChanged = true }));
+        Assert.True(gate.ShouldRunAuto(baseInput with { CurrentTokens = 180_000 }));
     }
 }

@@ -30,6 +30,16 @@ public static partial class SessionAdmin
                 issues.AddRange(fileIssues);
                 if (fix)
                 {
+                    if (!SessionLock.TryAcquire(id, root, out var fixLock) || fixLock is null)
+                    {
+                        issues.Add(new SessionCheckIssue(
+                            id,
+                            file,
+                            null,
+                            "cannot fix corrupt session: session is locked by a live process"));
+                        continue;
+                    }
+
                     try
                     {
                         MoveToCorrupt(root, id, file, now ?? DateTimeOffset.UtcNow);
@@ -37,6 +47,10 @@ public static partial class SessionAdmin
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
+                    }
+                    finally
+                    {
+                        fixLock.Release();
                     }
                 }
 
@@ -94,7 +108,7 @@ public static partial class SessionAdmin
                 return;
             }
 
-            if (SessionLock.IsLocked(root, sessionId))
+            if (!SessionLock.TryAcquire(sessionId, root, out var repairLock) || repairLock is null)
             {
                 issues.Add(new SessionCheckIssue(
                     sessionId,
@@ -104,16 +118,23 @@ public static partial class SessionAdmin
                 return;
             }
 
-            var result = SessionRepair.RepairIfNeeded(store);
-            if (!result.Repaired)
+            try
             {
-                return;
-            }
+                var result = SessionRepair.RepairIfNeeded(store);
+                if (!result.Repaired)
+                {
+                    return;
+                }
 
-            foreach (var action in result.Actions)
+                foreach (var action in result.Actions)
+                {
+                    repaired.Add($"{sessionId}: {action}");
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                }
+            }
+            finally
             {
-                repaired.Add($"{sessionId}: {action}");
-                issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                repairLock.Release();
             }
         }
     }

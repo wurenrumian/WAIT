@@ -14,11 +14,15 @@ public sealed record SessionMissingToolResult(string ToolCallId, string ToolName
 public sealed record SessionRepairPlan(
     IReadOnlyList<SessionRepairIssue> Issues,
     IReadOnlyList<SessionMissingToolResult> MissingToolResults,
-    bool NeedsSyntheticAssistant)
+    bool NeedsSyntheticAssistant,
+    IReadOnlyList<SessionMissingToolResult>? DanglingToolExecutions = null)
 {
-    public bool NeedsRepair => MissingToolResults.Count > 0 || NeedsSyntheticAssistant;
+    public IReadOnlyList<SessionMissingToolResult> Dangling => DanglingToolExecutions ?? [];
 
-    public static SessionRepairPlan None { get; } = new([], [], false);
+    public bool NeedsRepair =>
+        MissingToolResults.Count > 0 || NeedsSyntheticAssistant || (DanglingToolExecutions?.Count ?? 0) > 0;
+
+    public static SessionRepairPlan None { get; } = new([], [], false, []);
 }
 
 /// <summary>Outcome of <see cref="SessionRepair.RepairIfNeeded"/>.</summary>
@@ -77,9 +81,26 @@ public static class SessionRepair
 
         var issues = new List<SessionRepairIssue>();
         var missing = new List<SessionMissingToolResult>();
+        var missingIds = new HashSet<string>(StringComparer.Ordinal);
+        var processedAssistants = new HashSet<int>();
         var needsAssistant = false;
         var lastMessage = entries[lastMessageIndex];
         var role = lastMessage.Role ?? string.Empty;
+
+        void AddMissing(SessionMissingToolResult call)
+        {
+            if (string.IsNullOrEmpty(call.ToolCallId) || !missingIds.Add(call.ToolCallId))
+            {
+                return;
+            }
+
+            missing.Add(call);
+            issues.Add(new SessionRepairIssue(
+                "missing_tool_result",
+                $"unfinished turn: missing tool_result for call '{call.ToolCallId}' ({call.ToolName})",
+                call.ToolCallId,
+                call.ToolName));
+        }
 
         if (IsRole(role, "user"))
         {
@@ -95,22 +116,20 @@ public static class SessionRepair
             {
                 foreach (var call in calls)
                 {
-                    missing.Add(call);
-                    issues.Add(new SessionRepairIssue(
-                        "missing_tool_result",
-                        $"unfinished turn: missing tool_result for call '{call.ToolCallId}' ({call.ToolName})",
-                        call.ToolCallId,
-                        call.ToolName));
+                    AddMissing(call);
                 }
 
                 needsAssistant = true;
             }
+
+            processedAssistants.Add(lastMessageIndex);
         }
         else if (IsToolResultRole(role))
         {
             var assistantIndex = FindPreviousAssistant(entries, lastMessageIndex);
             if (assistantIndex >= 0)
             {
+                processedAssistants.Add(assistantIndex);
                 var calls = CollectToolCalls(entries[assistantIndex]);
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 for (var i = assistantIndex + 1; i < entries.Count; i++)
@@ -128,12 +147,7 @@ public static class SessionRepair
                 {
                     if (!seen.Contains(call.ToolCallId))
                     {
-                        missing.Add(call);
-                        issues.Add(new SessionRepairIssue(
-                            "missing_tool_result",
-                            $"unfinished turn: missing tool_result for call '{call.ToolCallId}' ({call.ToolName})",
-                            call.ToolCallId,
-                            call.ToolName));
+                        AddMissing(call);
                     }
                 }
             }
@@ -146,10 +160,108 @@ public static class SessionRepair
             needsAssistant = true;
         }
 
+        // Active history starts at the latest compaction's kept boundary; compacted-away entries
+        // are excluded from pairing analysis.
+        var activeStart = 0;
+        HashSet<string>? compactedIds = null;
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            if (entries[i].Type != SessionEventTypes.Compaction)
+            {
+                continue;
+            }
+
+            var compaction = entries[i];
+            if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
+            {
+                for (var k = 0; k < entries.Count; k++)
+                {
+                    if (string.Equals(entries[k].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
+                    {
+                        activeStart = k;
+                        break;
+                    }
+                }
+            }
+
+            if (compaction.TargetEventIds is { Count: > 0 } targets)
+            {
+                compactedIds = new HashSet<string>(targets, StringComparer.Ordinal);
+            }
+
+            break;
+        }
+
+        // Scan the whole active history: an assistant tool_call missing its tool_result in the
+        // middle of the log must be reported, not just the tail.
+        for (var i = activeStart; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (entry.Type != SessionEventTypes.Message || !IsRole(entry.Role, "assistant"))
+            {
+                continue;
+            }
+
+            if (processedAssistants.Contains(i)
+                || (compactedIds is not null && compactedIds.Contains(entry.Id)))
+            {
+                continue;
+            }
+
+            var calls = CollectToolCalls(entry);
+            if (calls.Count == 0)
+            {
+                continue;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (var j = i + 1; j < entries.Count; j++)
+            {
+                var candidate = entries[j];
+                if (candidate.Type != SessionEventTypes.Message)
+                {
+                    continue;
+                }
+
+                if (IsToolResultRole(candidate.Role))
+                {
+                    if (!string.IsNullOrEmpty(candidate.ToolCallId))
+                    {
+                        seen.Add(candidate.ToolCallId);
+                    }
+
+                    continue;
+                }
+
+                break;
+            }
+
+            foreach (var call in calls)
+            {
+                if (seen.Contains(call.ToolCallId) || string.IsNullOrEmpty(call.ToolCallId))
+                {
+                    continue;
+                }
+
+                // Mid-history gaps cannot be repaired in place append-only; report them without
+                // synthesizing an out-of-order tool_result.
+                var key = "history:" + call.ToolCallId;
+                if (missingIds.Add(key))
+                {
+                    issues.Add(new SessionRepairIssue(
+                        "missing_tool_result",
+                        $"unfinished turn: missing tool_result for call '{call.ToolCallId}' ({call.ToolName})",
+                        call.ToolCallId,
+                        call.ToolName));
+                }
+            }
+        }
+
         // A recorded tool_execution_start with no matching tool_result anywhere after it also
-        // indicates an interrupted tool call. Only report it separately when the assistant-tail
-        // analysis above did not already capture the same call id.
-        for (var i = 0; i < entries.Count; i++)
+        // indicates an interrupted tool call. Carry it in the plan so check --fix converges.
+        var dangling = new List<SessionMissingToolResult>();
+        var danglingSeen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = activeStart; i < entries.Count; i++)
         {
             var entry = entries[i];
             if (entry.Type != SessionEventTypes.ToolExecutionStart || string.IsNullOrEmpty(entry.ToolCallId))
@@ -170,17 +282,23 @@ public static class SessionRepair
                 }
             }
 
-            if (!hasResult && !missing.Any(m => string.Equals(m.ToolCallId, entry.ToolCallId, StringComparison.Ordinal)))
+            if (hasResult
+                || missing.Any(m => string.Equals(m.ToolCallId, entry.ToolCallId, StringComparison.Ordinal))
+                || !danglingSeen.Add(entry.ToolCallId))
             {
-                issues.Add(new SessionRepairIssue(
-                    "dangling_tool_execution_start",
-                    $"unfinished tool execution: '{entry.ToolName ?? "unknown"}' call '{entry.ToolCallId}' has no tool_result",
-                    entry.ToolCallId,
-                    entry.ToolName));
+                continue;
             }
+
+            var toolName = string.IsNullOrEmpty(entry.ToolName) ? "unknown" : entry.ToolName;
+            dangling.Add(new SessionMissingToolResult(entry.ToolCallId, toolName));
+            issues.Add(new SessionRepairIssue(
+                "dangling_tool_execution_start",
+                $"unfinished tool execution: '{entry.ToolName ?? "unknown"}' call '{entry.ToolCallId}' has no tool_result",
+                entry.ToolCallId,
+                entry.ToolName));
         }
 
-        return new SessionRepairPlan(issues, missing, needsAssistant);
+        return new SessionRepairPlan(issues, missing, needsAssistant, dangling);
     }
 
     /// <summary>
@@ -198,6 +316,49 @@ public static class SessionRepair
 
         var added = new List<string>();
         var actions = new List<string>();
+        var handledCallIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var missing in plan.MissingToolResults)
+        {
+            if (!string.IsNullOrEmpty(missing.ToolCallId))
+            {
+                handledCallIds.Add(missing.ToolCallId);
+            }
+        }
+
+        var danglingRepaired = false;
+        foreach (var dangling in plan.Dangling)
+        {
+            if (string.IsNullOrEmpty(dangling.ToolCallId) || !handledCallIds.Add(dangling.ToolCallId))
+            {
+                continue;
+            }
+
+            var toolName = string.IsNullOrEmpty(dangling.ToolName) ? "unknown" : dangling.ToolName;
+            var assistantId = store.AppendAssistantMessage(
+                null,
+                toolCalls:
+                [
+                    new SessionToolCall
+                    {
+                        CallId = dangling.ToolCallId,
+                        Name = toolName,
+                        ArgumentsJson = "{}",
+                    },
+                ],
+                stopReason: "toolUse");
+            added.Add(assistantId);
+            actions.Add($"synthetic assistant tool_call for dangling execution {dangling.ToolCallId} ({toolName})");
+
+            var entryId = store.AppendToolResult(
+                dangling.ToolCallId,
+                toolName,
+                InterruptedToolOutput,
+                isError: true);
+            added.Add(entryId);
+            actions.Add($"synthetic tool_result for {dangling.ToolCallId} ({toolName})");
+            danglingRepaired = true;
+        }
+
         foreach (var missing in plan.MissingToolResults)
         {
             var toolName = string.IsNullOrEmpty(missing.ToolName) ? "unknown" : missing.ToolName;
@@ -210,7 +371,7 @@ public static class SessionRepair
             actions.Add($"synthetic tool_result for {missing.ToolCallId} ({toolName})");
         }
 
-        if (plan.NeedsSyntheticAssistant)
+        if (plan.NeedsSyntheticAssistant || danglingRepaired)
         {
             var entryId = store.AppendAssistantMessage(
                 AbortedAssistantText,
@@ -255,7 +416,19 @@ public static class SessionRepair
         for (var i = beforeIndex - 1; i >= 0; i--)
         {
             var entry = entries[i];
-            if (entry.Type == SessionEventTypes.Message && IsRole(entry.Role, "assistant"))
+            if (entry.Type != SessionEventTypes.Message)
+            {
+                continue;
+            }
+
+            // A user message starts a new turn: never attribute a later tool_result to the
+            // previous turn's assistant message.
+            if (IsRole(entry.Role, "user"))
+            {
+                return -1;
+            }
+
+            if (IsRole(entry.Role, "assistant"))
             {
                 return i;
             }

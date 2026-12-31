@@ -362,6 +362,62 @@ public sealed class InterruptedTurnRepairTests : IDisposable
     }
 
     [Fact]
+    public void DanglingToolExecutionStart_CheckFix_ConvergesToOkTrue()
+    {
+        var cwd = Cwd("dangling-start");
+        using (var store = SessionStore.Create(SessionsRoot, cwd, sessionId: "s-dangling", model: "fake/model"))
+        {
+            store.AppendUserMessage("hello");
+            store.AppendAssistantMessage("done");
+            store.AppendToolExecutionStart("call_orphan", "shell", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), command: "echo orphan");
+        }
+
+        var before = SessionAdmin.Check(SessionsRoot);
+        Assert.False(before.Ok);
+        Assert.Contains(before.Issues, i =>
+            i.SessionId == "s-dangling" && i.Message.Contains("has no tool_result", StringComparison.Ordinal));
+
+        var fixedResult = SessionAdmin.Check(SessionsRoot, fix: true);
+        Assert.Contains(fixedResult.Repaired, r => r.Contains("call_orphan", StringComparison.Ordinal));
+
+        var after = SessionAdmin.Check(SessionsRoot);
+        Assert.True(after.Ok, string.Join("; ", after.Issues.Select(static i => i.Message)));
+        Assert.Empty(after.Issues);
+
+        using var reopened = SessionStore.Open(SessionsRoot, "s-dangling");
+        Assert.NotNull(reopened);
+        ReductionReplayer.ValidateInvariants(reopened!.BuildRawMessages());
+
+        var path = SessionStore.FindSessionFile(SessionsRoot, "s-dangling")!;
+        var bytes = File.ReadAllBytes(path);
+        var secondFix = SessionAdmin.Check(SessionsRoot, fix: true);
+        Assert.True(secondFix.Ok);
+        Assert.Empty(secondFix.Repaired);
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public void Analyze_DetectsMissingToolResultInMiddleOfActiveHistory()
+    {
+        var cwd = Cwd("middle-missing");
+        using (var store = SessionStore.Create(SessionsRoot, cwd, sessionId: "s-middle", model: "fake/model"))
+        {
+            store.AppendUserMessage("run");
+            store.AppendAssistantMessage(
+                null,
+                toolCalls: [new SessionToolCall { CallId = "c_mid", Name = "shell", ArgumentsJson = "{}" }],
+                stopReason: "toolUse");
+            store.AppendAssistantMessage("next message without result");
+        }
+
+        using var opened = SessionStore.Open(SessionsRoot, "s-middle");
+        Assert.NotNull(opened);
+        var plan = SessionRepair.Analyze(opened!);
+        Assert.Contains(plan.Issues, i =>
+            i.Kind == "missing_tool_result" && i.ToolCallId == "c_mid");
+    }
+
+    [Fact]
     public void SessionCliCheck_ReportsUnfinishedTurn_AndFixRepairs()
     {
         var cwd = Cwd("cli-check");
