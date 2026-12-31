@@ -231,11 +231,11 @@ public sealed class CodeModeEngineTests
         var result = await Engine.ExecuteAsync(
             "while (true) { mcp.srv.noop({}); }",
             bindings,
-            Limits(timeoutMs: 150, maxStatements: 100_000_000),
+            Limits(timeoutMs: 150, memoryMb: 1024, maxStatements: 100_000_000),
             CancellationToken.None);
         sw.Stop();
 
-        Assert.True(result.TimedOut);
+        Assert.True(result.TimedOut, $"elapsed={sw.Elapsed.TotalMilliseconds}ms error={result.Error} statements={result.StatementsExecuted}");
         Assert.Contains("timed out", result.Error, StringComparison.OrdinalIgnoreCase);
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"took {sw.Elapsed.TotalMilliseconds} ms");
     }
