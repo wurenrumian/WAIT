@@ -35,7 +35,7 @@ tags: [feature-matrix, roadmap]
 | 流式 thinking/reasoning、tool call 增量、usage 采集 | ✅ | 四协议各自映射 | T-0003 |
 | Anthropic/Google 默认 baseUrl 自动补 `/v1/messages`、`/v1beta` | ✅ | | T-0003 |
 | provider 失败自动重试/退避 | ⬜ | 仅恢复路径（溢出/length）一次重试 | T-0026 |
-| provider/model/agents 配置形状对齐 OpenCode v2（compatibility、variants、hidden） | ⬜ | | T-0032 |
+| provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；variants/compatibility 不改协议 | T-0032 |
 
 ## 3. 工具
 
@@ -99,7 +99,7 @@ tags: [feature-matrix, roadmap]
 | 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030 |
 | 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
 | 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
-| commands/skills/agents/providers 配置形状对齐 OpenCode v2 | ⬜ | | T-0032 |
+| commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env:}`；旧数组形状保留 warning | T-0032 |
 
 ## 7. CLI / 运维 / 平台
 
