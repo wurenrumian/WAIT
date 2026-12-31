@@ -86,8 +86,8 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
         var registry = new ToolRegistry();
         BuiltinTools.RegisterAll(registry, config, processRunner, fileStore, imageCodec, searchEngine);
 
-        var skills = SkillLoader.Discover(config.Skills ?? []);
-        var commands = CommandLoader.Discover(config.Commands ?? []);
+        var skills = SkillLoader.DiscoverFromConfig(config);
+        var commands = CommandLoader.DiscoverFromConfig(config);
 
         router = new ModelRouter();
         var services = new SessionServices

@@ -275,7 +275,6 @@ public sealed class OpenCodeShapeSkillsCommandsTests : IDisposable
         var warnings = new List<string>();
         var prompt = SystemPromptBuilder.Build(
             result.Config,
-            new SessionLaunchContext([], [], null, null, null),
             e.Cwd,
             new ShellPlan("cmd", "cmd", [], 120000),
             [],
@@ -321,7 +320,6 @@ public sealed class OpenCodeShapeSkillsCommandsTests : IDisposable
         var warnings = new List<string>();
         var prompt = SystemPromptBuilder.Build(
             result.Config,
-            new SessionLaunchContext([], [], null, null, null),
             e.Cwd,
             new ShellPlan("cmd", "cmd", [], 120000),
             [],

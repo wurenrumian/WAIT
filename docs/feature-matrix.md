@@ -62,7 +62,7 @@ tags: [feature-matrix, roadmap]
 | L1 工具输出截断与溢出落盘（`local://N.log`、head/tail、行钳制、`max_lines`/`max_bytes`） | ✅ | `Context/ToolOutputTruncator.cs` | T-0011/T-0030 |
 | L2 图片缩放/转 JPEG/字节上限/逐出 | ✅ | WIC codec | T-0011 |
 | L3/L4 `CacheAwareGate` + `ReductionPlanner`（append-only reduction、thinking/tool 输出/图片/elide） | ✅ | | T-0011 |
-| Token 估算（ASCII/非 ASCII 启发式 + framing） | ✅ | 无 provider usage 锚定 | T-0011/T-0025 |
+| Token 估算（ASCII/非 ASCII 启发式 + framing + provider usage 锚定） | ✅ | `Context/ContextTokenEstimator.cs`；compaction/reduction/system 变化失效回退 | T-0011/T-0025 |
 | 自动阈值压缩 + 手动 `/compact [focus]` + `keepRecentTokens` | ✅ | | T-0014 |
 | 后台预摘要（80% 预警、下轮零模型接入） | ✅ | | T-0014 |
 | 压缩切点不拆 `tool_use`/`tool_result` + split-turn 双摘要 + 落盘前配对校验 | ✅ | `Context/CompactionPlanner.cs`；切点/配对/回退测试 | T-0022 |
