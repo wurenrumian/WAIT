@@ -140,6 +140,21 @@ public sealed class ManagedSearchEngineTests
     }
 
     [Fact]
+    public void Grep_Utf16BomFile_IsNotTreatedAsBinary()
+    {
+        using var temp = new TempDirectory("w8-utf16-");
+        var bytes = new byte[] { 0xFF, 0xFE }.Concat(Encoding.Unicode.GetBytes("needle here\nother\n")).ToArray();
+        WriteBytes(temp.Root, "utf16.txt", bytes);
+        var engine = new ManagedSearchEngine();
+
+        var matches = engine.Grep(temp.Root, "needle", null, isRegex: false, caseSensitive: true, contextLines: 0);
+
+        var match = Assert.Single(matches);
+        Assert.Equal("utf16.txt", match.Path);
+        Assert.Contains("needle", match.Line);
+    }
+
+    [Fact]
     public void Glob_IncludeHidden_IncludesDotEntriesButStillExcludesVcsDirectories()
     {
         using var temp = new TempDirectory("w8-hidden-");

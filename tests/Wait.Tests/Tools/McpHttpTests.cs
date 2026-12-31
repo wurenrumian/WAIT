@@ -218,6 +218,72 @@ public sealed class McpHttpTests
         Assert.Equal(0, await manager.ConnectedToolCountAsync());
     }
 
+    private sealed class OversizedContent : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+        {
+            var chunk = new byte[64 * 1024];
+            Array.Fill(chunk, (byte)'a');
+            for (var i = 0; i < 300; i++)
+            {
+                await stream.WriteAsync(chunk).ConfigureAwait(false);
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    [Fact]
+    public async Task HttpMcp_OversizedResponse_Rejected()
+    {
+        var handler = new FakeHttpHandler(request =>
+        {
+            if (request.Method == "DELETE")
+            {
+                Assert.Equal("big-session", request.Headers["Mcp-Session-Id"]);
+                return McpTestData.EmptyResponse(HttpStatusCode.Accepted);
+            }
+
+            var (method, id, _) = ParseBody(request);
+            return method switch
+            {
+                "initialize" => McpTestData.JsonResponse(TestStdioServer.Result(id, InitResult()), sessionId: "big-session"),
+                "notifications/initialized" => McpTestData.EmptyResponse(HttpStatusCode.Accepted),
+                "tools/list" => McpTestData.JsonResponse(
+                    TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"huge\"}]}")),
+                "tools/call" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new OversizedContent
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") },
+                    },
+                },
+                _ => throw new InvalidOperationException($"Unexpected method {method}"),
+            };
+        });
+
+        var registry = new ToolRegistry();
+        using var trace = new TraceLogger(null);
+        await using var manager = await McpManager.CreateAsync(
+            RemoteConfig(timeoutMs: 5000),
+            McpTestData.EmptyCompat(),
+            [],
+            registry,
+            new FakeProcessRunner((_, _) => Task.CompletedTask),
+            trace,
+            Options(handler));
+
+        Assert.True(registry.TryGet("remote/huge", out var tool));
+        var result = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Contains("exceeded", result.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task Http_ToolsCallTimeoutReturnsErrorResult()
     {

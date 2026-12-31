@@ -507,22 +507,22 @@ public sealed class ShellConfigJsonConverter : JsonConverter<ShellConfig>
             using var doc = JsonDocument.ParseValue(ref reader);
             var root = doc.RootElement;
             var cfg = new ShellConfig();
-            if (root.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String)
+            if (TryGetPropertyIgnoreCase(root, "kind", out var kind) && kind.ValueKind == JsonValueKind.String)
             {
                 cfg.Kind = kind.GetString();
             }
 
-            if (root.TryGetProperty("path", out var path) && path.ValueKind == JsonValueKind.String)
+            if (TryGetPropertyIgnoreCase(root, "path", out var path) && path.ValueKind == JsonValueKind.String)
             {
                 cfg.Path = path.GetString();
             }
 
-            if (root.TryGetProperty("args", out var args) && args.ValueKind == JsonValueKind.Array)
+            if (TryGetPropertyIgnoreCase(root, "args", out var args) && args.ValueKind == JsonValueKind.Array)
             {
                 cfg.Args = args.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.String).Select(a => a.GetString()!).ToList();
             }
 
-            if (root.TryGetProperty("timeoutMs", out var timeout) && timeout.TryGetInt32(out var ms))
+            if (TryGetPropertyIgnoreCase(root, "timeoutMs", out var timeout) && timeout.TryGetInt32(out var ms))
             {
                 cfg.TimeoutMs = ms;
             }
@@ -533,6 +533,26 @@ public sealed class ShellConfigJsonConverter : JsonConverter<ShellConfig>
         // Tolerate null/garbage: defaults.
         reader.Skip();
         return new ShellConfig();
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.TryGetProperty(name, out value))
+        {
+            return true;
+        }
+
+        foreach (var property in obj.EnumerateObject())
+        {
+            if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
     }
 
     public override void Write(Utf8JsonWriter writer, ShellConfig value, JsonSerializerOptions options)
@@ -579,6 +599,10 @@ public sealed class StringOrListJsonConverter : JsonConverter<List<string>>
                 if (reader.TokenType == JsonTokenType.String)
                 {
                     list.Add(reader.GetString() ?? "");
+                }
+                else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                {
+                    reader.Skip();
                 }
             }
 

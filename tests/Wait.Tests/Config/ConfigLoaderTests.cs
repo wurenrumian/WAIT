@@ -68,6 +68,101 @@ public sealed class ConfigLoaderTests
     }
 
     [Fact]
+    public void SingleBadFieldInProjectConfig_DoesNotWipeUserLayer()
+    {
+        using var t = new TempEnv();
+        t.WriteUser("""
+            { "model": "user/model", "compaction": { "keepRecentTokens": 4242 } }
+            """);
+        t.WriteProject("", """
+            { "model": "project/model", "tool_output": 123, "shell": "cmd" }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal("project/model", result.Config.Model);
+        Assert.Equal("cmd", result.Config.Shell!.Kind);
+        Assert.Equal(4242, result.Config.Compaction!.KeepRecentTokens);
+        Assert.Contains(result.Warnings, w => w.Contains("tool_output", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void StringOrListConverter_SkipsNonStringObject()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "mcp": {
+                "servers": {
+                  "one": {
+                    "type": "local",
+                    "command": ["node", { "bad": true }, ["nested", 1], "server.js"]
+                  }
+                }
+              }
+            }
+            """);
+
+        var result = t.Load();
+
+        var server = result.Config.Mcp!.Servers!["one"];
+        Assert.Equal(["node", "server.js"], server.Command);
+    }
+
+    [Fact]
+    public void ShellConfigConverter_IsCaseInsensitive()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            { "shell": { "KIND": "pwsh", "Path": "pwsh.exe", "timeoutMS": 4321 } }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal("pwsh", result.Config.Shell!.Kind);
+        Assert.Equal("pwsh.exe", result.Config.Shell.Path);
+        Assert.Equal(4321, result.Config.Shell.TimeoutMs);
+    }
+
+    [Fact]
+    public void TryGetLong_RangeChecksDoublesInsteadOfOverflowing()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            { "compaction": { "keepRecentTokens": 1e30 } }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal(20000, result.Config.Compaction!.KeepRecentTokens);
+    }
+
+    [Fact]
+    public void AgentPermissionRules_AreNotMutatedInPlace()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "default_agent": "build",
+              "agent": {
+                "build": {
+                  "permissions": [
+                    { "action": "read", "resource": "~/secret/*", "effect": "deny" }
+                  ]
+                }
+              }
+            }
+            """);
+
+        var result = t.Load();
+
+        var agentRule = result.Config.Agents!["build"].Permissions![0];
+        Assert.Equal("~/secret/*", agentRule.Resource);
+        Assert.Contains(result.Config.Permissions!, r =>
+            r.Action == "read" && r.Resource.EndsWith("/secret/*", StringComparison.Ordinal) && r.Effect == "deny");
+    }
+
+    [Fact]
     public void Jsonc_CommentsAndTrailingCommas_Parsed()
     {
         using var t = new TempEnv();

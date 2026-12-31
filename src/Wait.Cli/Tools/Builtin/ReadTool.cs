@@ -13,6 +13,7 @@ namespace Wait.Cli.Tools.Builtin;
 public sealed class ReadTool : ITool
 {
     private const int BinaryProbeBytes = 8192;
+    private const long MaxImageBytes = 32L * 1024 * 1024;
     private const string LineTruncatedSuffix = "… [line truncated]";
     private const int DefaultReadLimit = 2000;
     private const int DefaultMaxPageBytes = 51200;
@@ -143,7 +144,7 @@ public sealed class ReadTool : ITool
             return ToolArguments.Error($"Invalid skill URI: {rawPath}");
         }
 
-        var skills = _skills ??= SkillLoader.Discover(_config.Skills ?? []);
+        var skills = _skills ??= SkillLoader.DiscoverFromConfig(_config);
         SkillInfo? match = null;
         foreach (var skill in skills)
         {
@@ -313,6 +314,12 @@ public sealed class ReadTool : ITool
             byte[] bytes;
             try
             {
+                var length = new FileInfo(fullPath).Length;
+                if (length > MaxImageBytes)
+                {
+                    return ToolArguments.Error($"Image file is too large to load ({length} bytes; limit {MaxImageBytes} bytes): {rawPath}");
+                }
+
                 bytes = await File.ReadAllBytesAsync(fullPath, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -359,15 +366,18 @@ public sealed class ReadTool : ITool
                 return new ToolResult("(empty file)", IsError: false, Kind: "read", Locations: locations);
             }
 
-            for (var i = 0; i < probeLength; i++)
+            if (!HasUnicodeBom(probe, probeLength))
             {
-                if (probe[i] == 0)
+                for (var i = 0; i < probeLength; i++)
                 {
-                    return new ToolResult(
-                        $"Binary file (NUL byte detected): {rawPath} is not read as text.",
-                        IsError: true,
-                        Kind: "read",
-                        Locations: locations);
+                    if (probe[i] == 0)
+                    {
+                        return new ToolResult(
+                            $"Binary file (NUL byte detected): {rawPath} is not read as text.",
+                            IsError: true,
+                            Kind: "read",
+                            Locations: locations);
+                    }
                 }
             }
 
@@ -427,6 +437,17 @@ public sealed class ReadTool : ITool
         }
     }
 
+    private static bool HasUnicodeBom(byte[] probe, int length)
+    {
+        if (length >= 2 && ((probe[0] == 0xFF && probe[1] == 0xFE) || (probe[0] == 0xFE && probe[1] == 0xFF)))
+        {
+            return true;
+        }
+
+        // UTF-32 big-endian BOM: 00 00 FE FF
+        return length >= 4 && probe[0] == 0x00 && probe[1] == 0x00 && probe[2] == 0xFE && probe[3] == 0xFF;
+    }
+
     private static (string Output, string? Error) FormatLines(
         TextReader reader,
         int offset,
@@ -441,8 +462,7 @@ public sealed class ReadTool : ITool
         var lastShown = 0;
         var pageBytes = 0;
         var pageFull = false;
-        string? line;
-        while ((line = reader.ReadLine()) is not null)
+        foreach (var (line, truncatedLine) in ReadLinesBounded(reader, maxLineChars))
         {
             lineNumber++;
             if (lineNumber < offset || shown >= limit || pageFull)
@@ -450,8 +470,8 @@ public sealed class ReadTool : ITool
                 continue;
             }
 
-            var display = line.Length > maxLineChars
-                ? string.Concat(line.AsSpan(0, maxLineChars), LineTruncatedSuffix)
+            var display = truncatedLine
+                ? string.Concat(line.AsSpan(0, Math.Min(line.Length, maxLineChars)), LineTruncatedSuffix)
                 : line;
             var prefix = lineNumber.ToString("0", CultureInfo.InvariantCulture).PadLeft(4) + "| ";
             var separatorBytes = shown > 0 ? 1 : 0;
@@ -503,6 +523,75 @@ public sealed class ReadTool : ITool
         }
 
         return (builder.ToString(), null);
+    }
+
+    private static IEnumerable<(string Text, bool Truncated)> ReadLinesBounded(TextReader reader, int maxLineChars)
+    {
+        var buffer = new char[4096];
+        var line = new StringBuilder();
+        var truncated = false;
+        var sawLine = false;
+        var pendingCr = false;
+        while (true)
+        {
+            var read = reader.Read(buffer, 0, buffer.Length);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            for (var i = 0; i < read; i++)
+            {
+                var c = buffer[i];
+                if (pendingCr)
+                {
+                    pendingCr = false;
+                    yield return (line.ToString(), truncated);
+                    line.Clear();
+                    truncated = false;
+                    sawLine = false;
+                    if (c == '\n')
+                    {
+                        continue;
+                    }
+                }
+
+                if (c == '\r')
+                {
+                    pendingCr = true;
+                    sawLine = true;
+                    continue;
+                }
+
+                if (c == '\n')
+                {
+                    yield return (line.ToString(), truncated);
+                    line.Clear();
+                    truncated = false;
+                    sawLine = false;
+                    continue;
+                }
+
+                sawLine = true;
+                if (line.Length < maxLineChars)
+                {
+                    line.Append(c);
+                }
+                else
+                {
+                    truncated = true;
+                }
+            }
+        }
+
+        if (pendingCr)
+        {
+            yield return (line.ToString(), truncated);
+        }
+        else if (sawLine || line.Length > 0 || truncated)
+        {
+            yield return (line.ToString(), truncated);
+        }
     }
 
     private static bool TryGetImageMime(string path, out string mime)
