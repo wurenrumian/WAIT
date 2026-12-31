@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -6,8 +7,9 @@ using Wait.Cli.Providers;
 namespace Wait.Cli.Session;
 
 /// <summary>
-/// Append-only JSONL session log store. Raw entries are persisted once and never rewritten;
-/// context trimming is recorded as separate "reduction" entries and applied at replay time.
+/// Append-only JSONL session log store (v2 format: header line + envelope entries, content-addressed
+/// image blobs). Raw entries are persisted once and never rewritten; context trimming is recorded as
+/// separate "reduction" entries and applied at replay time. Legacy v1 logs are readable.
 /// </summary>
 public sealed class SessionStore : IDisposable
 {
@@ -15,12 +17,15 @@ public sealed class SessionStore : IDisposable
     private const string JsonlExtension = ".jsonl";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonElement EmptyArguments = JsonDocument.Parse("{}").RootElement.Clone();
 
     private readonly object _gate = new();
     private readonly string _nonce;
     private readonly List<SessionLogEntry> _entries;
     private readonly List<ReductionEntry> _reductions;
     private readonly List<string> _loadWarnings;
+    private readonly Dictionary<string, byte[]>? _legacyBlobs;
+    private string? _lastEntryId;
     private long _sequence;
     private bool _needsLineBreak;
     private bool _disposed;
@@ -28,25 +33,39 @@ public sealed class SessionStore : IDisposable
     private SessionStore(
         string sessionDirectory,
         string sessionId,
-        string cwd,
+        SessionHeader header,
         List<SessionLogEntry> entries,
         List<string> loadWarnings,
-        bool needsLineBreak)
+        bool needsLineBreak,
+        Dictionary<string, byte[]>? legacyBlobs)
     {
         SessionDirectory = sessionDirectory;
         LogsDirectory = Path.Combine(sessionDirectory, "logs");
+        Blobs = new SessionBlobStore(sessionDirectory);
         SessionId = sessionId;
         FilePath = Path.Combine(sessionDirectory, sessionId + JsonlExtension);
-        Cwd = cwd;
+        Header = header;
+        Cwd = header.Cwd;
         _nonce = Guid.NewGuid().ToString("N")[..6];
         _entries = entries;
         _loadWarnings = loadWarnings;
+        _legacyBlobs = legacyBlobs;
+        _lastEntryId = entries.Count > 0 ? entries[^1].Id : null;
         _reductions = [];
         foreach (var entry in entries)
         {
             if (entry.Type == SessionEventTypes.Reduction)
             {
                 _reductions.Add(entry.ToReductionEntry());
+            }
+            else if (entry.Type == SessionEventTypes.TitleChange && entry.Title is not null)
+            {
+                header.Title = entry.Title;
+                header.TitleSource = entry.Source;
+            }
+            else if (entry.Type == SessionEventTypes.ModelChange && !string.IsNullOrEmpty(entry.Model))
+            {
+                header.Model = entry.Model;
             }
         }
 
@@ -62,21 +81,27 @@ public sealed class SessionStore : IDisposable
     /// <summary>SessionDirectory/logs (local://N.log spill directory).</summary>
     public string LogsDirectory { get; }
 
+    /// <summary>SessionDirectory/blobs (content-addressed image storage).</summary>
+    public SessionBlobStore Blobs { get; }
+
     /// <summary>SessionDirectory/&lt;SessionId&gt;.jsonl</summary>
     public string FilePath { get; }
 
     public string Cwd { get; }
 
-    /// <summary>Loaded entries plus all entries appended in this process (malformed lines excluded).</summary>
+    /// <summary>Session header (first line for v2; synthesized from legacy meta for v1). Title/model track latest changes.</summary>
+    public SessionHeader Header { get; }
+
+    /// <summary>Loaded entries plus all entries appended in this process (malformed/unknown lines excluded).</summary>
     public IReadOnlyList<SessionLogEntry> Entries => _entries;
 
     /// <summary>Reduction entries derived from <see cref="Entries"/>, in log order.</summary>
     public IReadOnlyList<ReductionEntry> Reductions => _reductions;
 
-    /// <summary>Problems found while loading the log (bad JSON lines etc.).</summary>
+    /// <summary>Problems found while loading the log (bad JSON, unknown types, etc.).</summary>
     public IReadOnlyList<string> LoadWarnings => _loadWarnings;
 
-    /// <summary>Thread-safe copy of all entries (for exporters that must not race appends).</summary>
+    /// <summary>Thread-safe copy of all entries.</summary>
     public SessionLogEntry[] SnapshotEntries()
     {
         lock (_gate)
@@ -112,7 +137,8 @@ public sealed class SessionStore : IDisposable
         string rootDir,
         string cwd,
         string? sessionId = null,
-        IReadOnlyDictionary<string, string>? meta = null)
+        IReadOnlyDictionary<string, string>? meta = null,
+        string? model = null)
     {
         ArgumentNullException.ThrowIfNull(rootDir);
         ArgumentNullException.ThrowIfNull(cwd);
@@ -132,32 +158,36 @@ public sealed class SessionStore : IDisposable
             throw new IOException($"Session '{id}' already exists at '{filePath}'.");
         }
 
-        // Create the log file immediately (append-only; an empty file is a valid session).
+        // Create the log file immediately (append-only).
         using (var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
         {
             fs.Flush();
         }
 
-        var store = new SessionStore(sessionDir, id, fullCwd, [], [], needsLineBreak: false);
-        var createdAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
-        var metaDict = new Dictionary<string, string>
+        string? headerModel = model;
+        if (headerModel is null && meta is not null && meta.TryGetValue("model", out var metaModel) && !string.IsNullOrEmpty(metaModel))
         {
-            ["sessionId"] = id,
-            ["cwd"] = fullCwd,
-            ["createdAt"] = createdAt,
-        };
-        if (meta is not null)
-        {
-            foreach (var (key, value) in meta)
-            {
-                if (!string.IsNullOrEmpty(key))
-                {
-                    metaDict[key] = value;
-                }
-            }
+            headerModel = metaModel;
         }
 
-        store.AppendMeta(metaDict);
+        var header = new SessionHeader
+        {
+            Type = SessionEventTypes.Session,
+            Version = 2,
+            Id = id,
+            Timestamp = NowMs(),
+            Cwd = fullCwd,
+            Title = null,
+            TitleSource = null,
+            Model = headerModel,
+        };
+
+        var store = new SessionStore(sessionDir, id, header, [], [], needsLineBreak: false, legacyBlobs: null);
+        lock (store._gate)
+        {
+            store.WriteHeaderLineLocked();
+        }
+
         return store;
     }
 
@@ -257,26 +287,19 @@ public sealed class SessionStore : IDisposable
         return latest is null ? null : OpenFile(Path.Combine(dir, latest));
     }
 
-    public string AppendMeta(IReadOnlyDictionary<string, string> meta)
-    {
-        ArgumentNullException.ThrowIfNull(meta);
-        var entry = new SessionLogEntry
-        {
-            Type = SessionEventTypes.Meta,
-            Meta = new Dictionary<string, string>(meta),
-        };
-        return AppendEntry(entry);
-    }
-
     public string AppendUserMessage(string text, IReadOnlyList<SessionImage>? images = null)
     {
         ArgumentNullException.ThrowIfNull(text);
+        var content = new List<SessionPart>(1 + (images?.Count ?? 0))
+        {
+            new SessionPart { Type = "text", Text = text },
+        };
+        AppendImageParts(content, images);
         var entry = new SessionLogEntry
         {
             Type = SessionEventTypes.Message,
             Role = "user",
-            Text = text,
-            Images = images is { Count: > 0 } ? new List<SessionImage>(images) : null,
+            Content = content,
         };
         return AppendEntry(entry);
     }
@@ -286,17 +309,54 @@ public sealed class SessionStore : IDisposable
         string? thinking = null,
         string? thinkingSignature = null,
         string? encryptedReasoning = null,
-        IReadOnlyList<SessionToolCall>? toolCalls = null)
+        IReadOnlyList<SessionToolCall>? toolCalls = null,
+        SessionUsage? usage = null,
+        string? stopReason = null,
+        string? api = null,
+        string? provider = null,
+        string? model = null)
     {
+        var content = new List<SessionPart>(3);
+        if (!string.IsNullOrEmpty(thinking) || !string.IsNullOrEmpty(encryptedReasoning))
+        {
+            content.Add(new SessionPart
+            {
+                Type = "thinking",
+                Thinking = thinking ?? "",
+                Signature = thinkingSignature,
+                Encrypted = encryptedReasoning,
+            });
+        }
+
+        if (!string.IsNullOrEmpty(text))
+        {
+            content.Add(new SessionPart { Type = "text", Text = text });
+        }
+
+        if (toolCalls is { Count: > 0 })
+        {
+            foreach (var call in toolCalls)
+            {
+                content.Add(new SessionPart
+                {
+                    Type = "toolCall",
+                    Id = call.CallId,
+                    Name = call.Name,
+                    Arguments = ParseArguments(call.ArgumentsJson),
+                });
+            }
+        }
+
         var entry = new SessionLogEntry
         {
             Type = SessionEventTypes.Message,
             Role = "assistant",
-            Text = text,
-            Thinking = thinking,
-            ThinkingSignature = thinkingSignature,
-            EncryptedReasoning = encryptedReasoning,
-            ToolCalls = toolCalls is { Count: > 0 } ? new List<SessionToolCall>(toolCalls) : null,
+            Content = content,
+            Api = api,
+            Provider = provider,
+            Model = model,
+            Usage = usage ?? new SessionUsage(),
+            StopReason = string.IsNullOrEmpty(stopReason) ? "stop" : stopReason,
         };
         return AppendEntry(entry);
     }
@@ -311,14 +371,19 @@ public sealed class SessionStore : IDisposable
         ArgumentNullException.ThrowIfNull(callId);
         ArgumentNullException.ThrowIfNull(toolName);
         ArgumentNullException.ThrowIfNull(output);
+        var content = new List<SessionPart>(1 + (images?.Count ?? 0))
+        {
+            new SessionPart { Type = "text", Text = output },
+        };
+        AppendImageParts(content, images);
         var entry = new SessionLogEntry
         {
-            Type = SessionEventTypes.ToolResult,
-            CallId = callId,
+            Type = SessionEventTypes.Message,
+            Role = "toolResult",
+            ToolCallId = callId,
             ToolName = toolName,
-            Output = output,
             IsError = isError,
-            Images = images is { Count: > 0 } ? new List<SessionImage>(images) : null,
+            Content = content,
         };
         return AppendEntry(entry);
     }
@@ -333,10 +398,8 @@ public sealed class SessionStore : IDisposable
             var log = new SessionLogEntry
             {
                 Type = SessionEventTypes.Reduction,
-                Id = NextId(),
-                Timestamp = entry.CreatedAt != 0 ? entry.CreatedAt : NowMs(),
                 ReductionId = string.IsNullOrEmpty(entry.Id) ? null : entry.Id,
-                ReductionKind = string.IsNullOrEmpty(entry.Kind) ? "shake" : entry.Kind,
+                Kind = string.IsNullOrEmpty(entry.Kind) ? "shake" : entry.Kind,
                 TargetEventIds = entry.TargetEventIds is { Count: > 0 } ? new List<string>(entry.TargetEventIds) : null,
                 ReplacementText = entry.ReplacementText,
                 ReplacementRef = entry.ReplacementRef,
@@ -344,10 +407,10 @@ public sealed class SessionStore : IDisposable
                 TokensBefore = entry.TokensBefore,
                 TokensAfter = entry.TokensAfter,
             };
-            log.ReductionId ??= log.Id;
-
-            WriteLineLocked(log);
-            _entries.Add(log);
+            AppendEntryLocked(
+                log,
+                timestamp: entry.CreatedAt != 0 ? entry.CreatedAt : null,
+                prepare: static e => e.ReductionId ??= e.Id);
             _reductions.Add(log.ToReductionEntry());
             return log.Id;
         }
@@ -357,22 +420,91 @@ public sealed class SessionStore : IDisposable
         string summary,
         long tokensBefore,
         long tokensAfter,
-        IReadOnlyList<string>? targetEventIds = null)
+        IReadOnlyList<string>? targetEventIds = null,
+        string? firstKeptEntryId = null,
+        string method = "manual")
     {
         ArgumentNullException.ThrowIfNull(summary);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            var entry = new SessionLogEntry
+            {
+                Type = SessionEventTypes.Compaction,
+                Summary = summary,
+                TokensBefore = tokensBefore,
+                TokensAfter = tokensAfter,
+                TargetEventIds = targetEventIds is { Count: > 0 } ? new List<string>(targetEventIds) : null,
+                FirstKeptEntryId = string.IsNullOrEmpty(firstKeptEntryId) ? null : firstKeptEntryId,
+                Method = string.IsNullOrEmpty(method) ? "manual" : method,
+            };
+            if (entry.FirstKeptEntryId is null && entry.TargetEventIds is { Count: > 0 })
+            {
+                entry.FirstKeptEntryId = FindFirstKeptEntryId(entry.TargetEventIds);
+            }
+
+            AppendEntryLocked(entry);
+            return entry.Id;
+        }
+    }
+
+    public string AppendTitleChange(string title, string source = "auto")
+    {
+        ArgumentNullException.ThrowIfNull(title);
+        var normalizedSource = string.IsNullOrWhiteSpace(source) ? "auto" : source.Trim();
         var entry = new SessionLogEntry
         {
-            Type = SessionEventTypes.Compaction,
-            Text = summary,
-            TokensBefore = tokensBefore,
-            TokensAfter = tokensAfter,
-            TargetEventIds = targetEventIds is { Count: > 0 } ? new List<string>(targetEventIds) : null,
+            Type = SessionEventTypes.TitleChange,
+            Title = title,
+            Source = normalizedSource,
+        };
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            AppendEntryLocked(entry);
+            Header.Title = title;
+            Header.TitleSource = normalizedSource;
+            return entry.Id;
+        }
+    }
+
+    public string AppendModelChange(string model, string? effort = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(model);
+        var entry = new SessionLogEntry
+        {
+            Type = SessionEventTypes.ModelChange,
+            Model = model,
+            Effort = effort,
+        };
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            AppendEntryLocked(entry);
+            Header.Model = model;
+            return entry.Id;
+        }
+    }
+
+    public string AppendModelUsage(string purpose, string model, SessionUsage? usage, long durationMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(purpose);
+        ArgumentException.ThrowIfNullOrWhiteSpace(model);
+        var entry = new SessionLogEntry
+        {
+            Type = SessionEventTypes.ModelUsage,
+            Purpose = purpose,
+            Model = model,
+            Usage = usage ?? new SessionUsage(),
+            DurationMs = Math.Max(0, durationMs),
         };
         return AppendEntry(entry);
     }
 
     /// <summary>
-    /// Builds the raw (unreduced) model message list from the log. Reductions are not applied here.
+    /// Builds the raw model message list from the log, applying the latest compaction (summary +
+    /// entries from firstKeptEntryId onward). Reduction entries are not applied here.
     /// </summary>
     public IReadOnlyList<ChatMessage> BuildRawMessages(string? systemPrompt = null)
     {
@@ -384,13 +516,73 @@ public sealed class SessionStore : IDisposable
 
         lock (_gate)
         {
-            foreach (var entry in _entries)
+            SessionLogEntry? compaction = null;
+            for (var i = _entries.Count - 1; i >= 0; i--)
             {
-                var message = ToChatMessage(entry);
-                if (message is not null)
+                if (_entries[i].Type == SessionEventTypes.Compaction && !string.IsNullOrEmpty(_entries[i].Id))
                 {
-                    messages.Add(message);
+                    compaction = _entries[i];
+                    break;
                 }
+            }
+
+            var firstKeptIndex = -1;
+            HashSet<string>? targetIds = null;
+            if (compaction is not null)
+            {
+                if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
+                {
+                    for (var i = 0; i < _entries.Count; i++)
+                    {
+                        if (string.Equals(_entries[i].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
+                        {
+                            firstKeptIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (firstKeptIndex < 0 && compaction.TargetEventIds is { Count: > 0 })
+                {
+                    targetIds = new HashSet<string>(compaction.TargetEventIds, StringComparer.Ordinal);
+                }
+            }
+
+            var applyCompaction = compaction is not null && (firstKeptIndex >= 0 || targetIds is not null);
+            if (applyCompaction)
+            {
+                var summaryText = compaction!.Summary ?? "";
+                messages.Add(new ChatMessage(
+                    compaction.Id,
+                    ChatRole.User,
+                    [new TextPart($"[Conversation summary of earlier turns]\n{summaryText}")]));
+            }
+
+            for (var i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                var message = ToChatMessage(entry);
+                if (message is null)
+                {
+                    continue;
+                }
+
+                if (applyCompaction)
+                {
+                    if (firstKeptIndex >= 0)
+                    {
+                        if (i < firstKeptIndex)
+                        {
+                            continue;
+                        }
+                    }
+                    else if (targetIds is not null && targetIds.Contains(entry.Id))
+                    {
+                        continue;
+                    }
+                }
+
+                messages.Add(message);
             }
         }
 
@@ -453,7 +645,8 @@ public sealed class SessionStore : IDisposable
         var sessionId = Path.GetFileNameWithoutExtension(filePath);
         var entries = new List<SessionLogEntry>();
         var warnings = new List<string>();
-        string? cwd = null;
+        SessionHeader? header = null;
+        Dictionary<string, byte[]>? legacyBlobs = null;
 
         using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         using (var reader = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true))
@@ -473,10 +666,10 @@ public sealed class SessionStore : IDisposable
                     continue;
                 }
 
-                SessionLogEntry? entry;
+                JsonDocument doc;
                 try
                 {
-                    entry = JsonSerializer.Deserialize(line, SessionJsonContext.Default.SessionLogEntry);
+                    doc = JsonDocument.Parse(line);
                 }
                 catch (JsonException ex)
                 {
@@ -484,41 +677,367 @@ public sealed class SessionStore : IDisposable
                     continue;
                 }
 
-                if (entry is null || string.IsNullOrEmpty(entry.Type))
+                using (doc)
                 {
-                    warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
-                    continue;
-                }
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object
+                        || !root.TryGetProperty("type", out var typeProp)
+                        || typeProp.ValueKind != JsonValueKind.String)
+                    {
+                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                        continue;
+                    }
 
-                // Unknown event types are tolerated and skipped silently for forward compatibility.
-                if (entry.Type is not (SessionEventTypes.Meta
-                    or SessionEventTypes.Message
-                    or SessionEventTypes.ToolResult
-                    or SessionEventTypes.Reduction
-                    or SessionEventTypes.Compaction))
-                {
-                    continue;
-                }
+                    var type = typeProp.GetString() ?? "";
+                    if (type.Length == 0)
+                    {
+                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                        continue;
+                    }
 
-                entries.Add(entry);
-                if (cwd is null
-                    && entry.Type == SessionEventTypes.Meta
-                    && entry.Meta is not null
-                    && entry.Meta.TryGetValue("cwd", out var metaCwd)
-                    && !string.IsNullOrEmpty(metaCwd))
-                {
-                    cwd = metaCwd;
+                    if (header is null)
+                    {
+                        if (type == SessionEventTypes.Session)
+                        {
+                            try
+                            {
+                                header = root.Deserialize(SessionJsonContext.Default.SessionHeader);
+                            }
+                            catch (JsonException ex)
+                            {
+                                warnings.Add($"Line {lineNo}: invalid session header ({ex.Message}); line skipped.");
+                            }
+
+                            if (header is not null)
+                            {
+                                if (string.IsNullOrEmpty(header.Id))
+                                {
+                                    header.Id = sessionId;
+                                }
+
+                                continue;
+                            }
+
+                            header = SynthesizeHeader(sessionId);
+                            continue;
+                        }
+
+                        if (type == SessionEventTypes.Meta)
+                        {
+                            LegacySessionLogEntry? metaEntry = null;
+                            try
+                            {
+                                metaEntry = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
+                            }
+                            catch (JsonException ex)
+                            {
+                                warnings.Add($"Line {lineNo}: invalid legacy meta ({ex.Message}); line skipped.");
+                            }
+
+                            if (metaEntry?.Meta is not null)
+                            {
+                                header = BuildLegacyHeader(metaEntry, sessionId);
+                                continue;
+                            }
+
+                            header = SynthesizeHeader(sessionId);
+                            continue;
+                        }
+
+                        // No header line (truncated/legacy fragment): synthesize one from the file stem.
+                        header = SynthesizeHeader(sessionId);
+                    }
+
+                    SessionLogEntry? entry;
+                    try
+                    {
+                        if (type is SessionEventTypes.Message
+                            or SessionEventTypes.Reduction
+                            or SessionEventTypes.Compaction
+                            or SessionEventTypes.ModelChange
+                            or SessionEventTypes.TitleChange
+                            or SessionEventTypes.ModelUsage)
+                        {
+                            var isLegacyLine = type switch
+                            {
+                                SessionEventTypes.Message => !root.TryGetProperty("content", out _),
+                                SessionEventTypes.Reduction => root.TryGetProperty("reductionKind", out _) && !root.TryGetProperty("kind", out _),
+                                SessionEventTypes.Compaction => !root.TryGetProperty("summary", out _) && root.TryGetProperty("text", out _),
+                                _ => false,
+                            };
+
+                            if (isLegacyLine)
+                            {
+                                var legacy = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
+                                entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
+                            }
+                            else
+                            {
+                                entry = root.Deserialize(SessionJsonContext.Default.SessionLogEntry);
+                            }
+                        }
+                        else if (type is SessionEventTypes.ToolResult or SessionEventTypes.Meta)
+                        {
+                            var legacy = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
+                            entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
+                        }
+                        else
+                        {
+                            warnings.Add($"Line {lineNo}: unknown session entry type '{type}'; line skipped.");
+                            continue;
+                        }
+                    }
+                    catch (JsonException ex)
+                    {
+                        warnings.Add($"Line {lineNo}: invalid JSON ({ex.Message}); line skipped.");
+                        continue;
+                    }
+
+                    if (entry is null || string.IsNullOrEmpty(entry.Type))
+                    {
+                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                        continue;
+                    }
+
+                    if (string.IsNullOrEmpty(entry.Id))
+                    {
+                        entry.Id = $"evt-{lineNo.ToString(CultureInfo.InvariantCulture)}-legacy";
+                    }
+
+                    entries.Add(entry);
                 }
+            }
+        }
+
+        header ??= SynthesizeHeader(sessionId);
+        if (string.IsNullOrEmpty(header.Id))
+        {
+            header.Id = sessionId;
+        }
+
+        if (string.IsNullOrEmpty(header.Cwd))
+        {
+            header.Cwd = "";
+        }
+
+        // Legacy v1 compactions only carried targetEventIds; derive firstKeptEntryId for the new view.
+        foreach (var entry in entries)
+        {
+            if (entry.Type == SessionEventTypes.Compaction
+                && string.IsNullOrEmpty(entry.FirstKeptEntryId)
+                && entry.TargetEventIds is { Count: > 0 })
+            {
+                entry.FirstKeptEntryId = FindFirstKeptEntryId(entries, entry.TargetEventIds);
             }
         }
 
         return new SessionStore(
             sessionDirectory,
             sessionId,
-            cwd ?? "",
+            header,
             entries,
             warnings,
-            needsLineBreak: EndsWithoutLineBreak(filePath));
+            needsLineBreak: EndsWithoutLineBreak(filePath),
+            legacyBlobs);
+    }
+
+    private static SessionHeader SynthesizeHeader(string sessionId) => new()
+    {
+        Type = SessionEventTypes.Session,
+        Version = 2,
+        Id = sessionId,
+        Timestamp = 0,
+        Cwd = "",
+        Title = null,
+        TitleSource = null,
+        Model = null,
+    };
+
+    private static SessionHeader BuildLegacyHeader(LegacySessionLogEntry meta, string sessionId)
+    {
+        var dict = meta.Meta!;
+        var id = dict.TryGetValue("sessionId", out var metaId) && !string.IsNullOrEmpty(metaId) ? metaId : sessionId;
+        var cwd = dict.TryGetValue("cwd", out var metaCwd) && metaCwd is not null ? metaCwd : "";
+        var timestamp = meta.Timestamp;
+        if (dict.TryGetValue("createdAt", out var createdAt)
+            && !string.IsNullOrEmpty(createdAt)
+            && DateTimeOffset.TryParse(
+                createdAt,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var parsed))
+        {
+            timestamp = parsed.ToUnixTimeMilliseconds();
+        }
+
+        if (timestamp <= 0)
+        {
+            timestamp = NowMs();
+        }
+
+        var model = dict.TryGetValue("model", out var metaModel) && !string.IsNullOrEmpty(metaModel) ? metaModel : null;
+        return new SessionHeader
+        {
+            Type = SessionEventTypes.Session,
+            Version = 1,
+            Id = id,
+            Timestamp = timestamp,
+            Cwd = cwd,
+            Title = null,
+            TitleSource = null,
+            Model = model,
+        };
+    }
+
+    private static SessionLogEntry? ConvertLegacyEntry(
+        LegacySessionLogEntry legacy,
+        ref Dictionary<string, byte[]>? legacyBlobs)
+    {
+        var timestamp = legacy.Timestamp > 0 ? legacy.Timestamp : NowMs();
+        switch (legacy.Type)
+        {
+            case SessionEventTypes.Message:
+            {
+                var content = new List<SessionPart>();
+                if (string.Equals(legacy.Role, "assistant", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrEmpty(legacy.Thinking) || !string.IsNullOrEmpty(legacy.EncryptedReasoning))
+                    {
+                        content.Add(new SessionPart
+                        {
+                            Type = "thinking",
+                            Thinking = legacy.Thinking ?? "",
+                            Signature = legacy.ThinkingSignature,
+                            Encrypted = legacy.EncryptedReasoning,
+                        });
+                    }
+
+                    if (!string.IsNullOrEmpty(legacy.Text))
+                    {
+                        content.Add(new SessionPart { Type = "text", Text = legacy.Text });
+                    }
+
+                    if (legacy.ToolCalls is not null)
+                    {
+                        foreach (var call in legacy.ToolCalls)
+                        {
+                            content.Add(new SessionPart
+                            {
+                                Type = "toolCall",
+                                Id = call.CallId,
+                                Name = call.Name,
+                                Arguments = ParseArguments(call.ArgumentsJson),
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    content.Add(new SessionPart { Type = "text", Text = legacy.Text ?? "" });
+                }
+
+                AddLegacyImageParts(content, legacy.Images, ref legacyBlobs);
+                return new SessionLogEntry
+                {
+                    Type = SessionEventTypes.Message,
+                    Id = legacy.Id,
+                    Timestamp = timestamp,
+                    Role = legacy.Role,
+                    Content = content,
+                };
+            }
+
+            case SessionEventTypes.ToolResult:
+            {
+                var content = new List<SessionPart>
+                {
+                    new() { Type = "text", Text = legacy.Output ?? "" },
+                };
+                AddLegacyImageParts(content, legacy.Images, ref legacyBlobs);
+                return new SessionLogEntry
+                {
+                    Type = SessionEventTypes.Message,
+                    Id = legacy.Id,
+                    Timestamp = timestamp,
+                    Role = "toolResult",
+                    ToolCallId = legacy.CallId ?? "",
+                    ToolName = legacy.ToolName ?? "",
+                    IsError = legacy.IsError ?? false,
+                    Content = content,
+                };
+            }
+
+            case SessionEventTypes.Reduction:
+                return new SessionLogEntry
+                {
+                    Type = SessionEventTypes.Reduction,
+                    Id = legacy.Id,
+                    Timestamp = timestamp,
+                    ReductionId = string.IsNullOrEmpty(legacy.ReductionId) ? legacy.Id : legacy.ReductionId,
+                    Kind = string.IsNullOrEmpty(legacy.ReductionKind) ? "shake" : legacy.ReductionKind,
+                    TargetEventIds = legacy.TargetEventIds,
+                    ReplacementText = legacy.ReplacementText,
+                    ReplacementRef = legacy.ReplacementRef,
+                    DropPartKinds = legacy.DropPartKinds,
+                    TokensBefore = legacy.TokensBefore,
+                    TokensAfter = legacy.TokensAfter,
+                };
+
+            case SessionEventTypes.Compaction:
+                return new SessionLogEntry
+                {
+                    Type = SessionEventTypes.Compaction,
+                    Id = legacy.Id,
+                    Timestamp = timestamp,
+                    Summary = legacy.Text ?? "",
+                    TargetEventIds = legacy.TargetEventIds,
+                    TokensBefore = legacy.TokensBefore,
+                    TokensAfter = legacy.TokensAfter,
+                    Method = "manual",
+                };
+
+            default:
+                return null;
+        }
+    }
+
+    private static void AddLegacyImageParts(
+        List<SessionPart> content,
+        List<SessionImage>? images,
+        ref Dictionary<string, byte[]>? legacyBlobs)
+    {
+        if (images is null || images.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var image in images)
+        {
+            if (string.IsNullOrEmpty(image.DataBase64))
+            {
+                continue;
+            }
+
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromBase64String(image.DataBase64);
+            }
+            catch (FormatException)
+            {
+                continue;
+            }
+
+            var key = SessionBlobStore.ComputeSha256(bytes);
+            (legacyBlobs ??= new Dictionary<string, byte[]>(StringComparer.Ordinal))[key] = bytes;
+            content.Add(new SessionPart
+            {
+                Type = "image",
+                MimeType = string.IsNullOrEmpty(image.MimeType) ? "image/png" : image.MimeType,
+                Blob = key,
+                Bytes = bytes.Length,
+            });
+        }
     }
 
     private static bool EndsWithoutLineBreak(string filePath)
@@ -534,116 +1053,240 @@ public sealed class SessionStore : IDisposable
         return fs.ReadByte() != '\n';
     }
 
-    private static ChatMessage? ToChatMessage(SessionLogEntry entry)
+    private ChatMessage? ToChatMessage(SessionLogEntry entry)
     {
-        switch (entry.Type)
+        if (entry.Type != SessionEventTypes.Message)
         {
-            case SessionEventTypes.Message:
-                if (string.Equals(entry.Role, "user", StringComparison.OrdinalIgnoreCase))
+            return null;
+        }
+
+        if (string.Equals(entry.Role, "user", StringComparison.OrdinalIgnoreCase))
+        {
+            var parts = ConvertParts(entry.Content);
+            if (parts.Count == 0)
+            {
+                parts.Add(new TextPart(""));
+            }
+
+            return new ChatMessage(entry.Id, ChatRole.User, parts);
+        }
+
+        if (string.Equals(entry.Role, "assistant", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ChatMessage(entry.Id, ChatRole.Assistant, ConvertParts(entry.Content));
+        }
+
+        if (string.Equals(entry.Role, "toolResult", StringComparison.OrdinalIgnoreCase))
+        {
+            string? singleText = null;
+            List<string>? texts = null;
+            List<ImagePart>? images = null;
+            if (entry.Content is not null)
+            {
+                foreach (var part in entry.Content)
                 {
-                    var parts = new List<ContentPart> { new TextPart(entry.Text ?? "") };
-                    AddImages(parts, entry.Images);
-                    return new ChatMessage(entry.Id, ChatRole.User, parts);
-                }
-
-                if (string.Equals(entry.Role, "assistant", StringComparison.OrdinalIgnoreCase))
-                {
-                    var parts = new List<ContentPart>();
-                    if (!string.IsNullOrEmpty(entry.Thinking) || !string.IsNullOrEmpty(entry.EncryptedReasoning))
+                    if (part.Type == "text")
                     {
-                        parts.Add(new ThinkingPart(entry.Thinking ?? "", entry.ThinkingSignature, entry.EncryptedReasoning));
-                    }
-
-                    if (!string.IsNullOrEmpty(entry.Text))
-                    {
-                        parts.Add(new TextPart(entry.Text));
-                    }
-
-                    if (entry.ToolCalls is not null)
-                    {
-                        foreach (var call in entry.ToolCalls)
+                        var text = part.Text ?? "";
+                        if (singleText is null && texts is null)
                         {
-                            parts.Add(new ToolUsePart(
-                                call.CallId ?? "",
-                                call.Name ?? "",
-                                call.ArgumentsJson ?? "{}"));
+                            singleText = text;
+                        }
+                        else
+                        {
+                            texts ??= singleText is null ? [] : [singleText];
+                            singleText = null;
+                            texts.Add(text);
                         }
                     }
-
-                    return new ChatMessage(entry.Id, ChatRole.Assistant, parts);
+                    else if (part.Type == "image")
+                    {
+                        var image = ResolveImage(part);
+                        if (image is not null)
+                        {
+                            images ??= [];
+                            images.Add(image);
+                        }
+                    }
                 }
+            }
 
-                return null;
-
-            case SessionEventTypes.ToolResult:
-                var images = DecodeImages(entry.Images);
-                var resultPart = new ToolResultPart(
-                    entry.CallId ?? "",
-                    entry.Output ?? "",
-                    entry.IsError ?? false,
-                    images);
-                return new ChatMessage(entry.Id, ChatRole.Tool, [resultPart]);
-
-            default:
-                return null;
+            var content = texts is not null ? string.Join("\n", texts) : singleText ?? string.Empty;
+            var resultPart = new ToolResultPart(
+                entry.ToolCallId ?? "",
+                content,
+                entry.IsError ?? false,
+                images);
+            return new ChatMessage(entry.Id, ChatRole.Tool, [resultPart]);
         }
+
+        return null;
     }
 
-    private static void AddImages(List<ContentPart> parts, List<SessionImage>? images)
+    private List<ContentPart> ConvertParts(List<SessionPart>? content)
     {
-        if (images is null)
+        var parts = new List<ContentPart>();
+        if (content is null)
+        {
+            return parts;
+        }
+
+        foreach (var part in content)
+        {
+            switch (part.Type)
+            {
+                case "text":
+                    parts.Add(new TextPart(part.Text ?? ""));
+                    break;
+                case "thinking":
+                    parts.Add(new ThinkingPart(part.Thinking ?? "", part.Signature, part.Encrypted));
+                    break;
+                case "toolCall":
+                    parts.Add(new ToolUsePart(
+                        part.Id ?? "",
+                        part.Name ?? "",
+                        ArgumentsJson(part.Arguments)));
+                    break;
+                case "image":
+                    var image = ResolveImage(part);
+                    if (image is not null)
+                    {
+                        parts.Add(image);
+                    }
+
+                    break;
+            }
+        }
+
+        return parts;
+    }
+
+    private ImagePart? ResolveImage(SessionPart part)
+    {
+        if (string.IsNullOrEmpty(part.Blob))
+        {
+            return null;
+        }
+
+        byte[]? data = null;
+        if (_legacyBlobs is not null && _legacyBlobs.TryGetValue(part.Blob, out var legacy))
+        {
+            data = legacy;
+        }
+
+        data ??= Blobs.Read(part.Blob);
+        if (data is null)
+        {
+            return null;
+        }
+
+        var mime = string.IsNullOrEmpty(part.MimeType) ? "image/png" : part.MimeType;
+        return new ImagePart(mime, data);
+    }
+
+    private static string ArgumentsJson(JsonElement? arguments)
+    {
+        if (arguments is not { } element)
+        {
+            return "{}";
+        }
+
+        return element.ValueKind switch
+        {
+            JsonValueKind.Undefined or JsonValueKind.Null => "{}",
+            JsonValueKind.String => string.IsNullOrEmpty(element.GetString()) ? "{}" : element.GetString()!,
+            _ => element.GetRawText(),
+        };
+    }
+
+    private static JsonElement ParseArguments(string? argumentsJson)
+    {
+        if (string.IsNullOrWhiteSpace(argumentsJson))
+        {
+            return EmptyArguments;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(argumentsJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                return doc.RootElement.Clone();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return EmptyArguments;
+    }
+
+    private void AppendImageParts(List<SessionPart> parts, IReadOnlyList<SessionImage>? images)
+    {
+        if (images is null || images.Count == 0)
         {
             return;
         }
 
         foreach (var image in images)
         {
-            var part = TryDecodeImage(image);
-            if (part is not null)
+            if (string.IsNullOrEmpty(image.DataBase64))
             {
-                parts.Add(part);
+                continue;
             }
+
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromBase64String(image.DataBase64);
+            }
+            catch (FormatException)
+            {
+                continue;
+            }
+
+            var key = Blobs.Write(bytes);
+            if (key is null)
+            {
+                continue;
+            }
+
+            parts.Add(new SessionPart
+            {
+                Type = "image",
+                MimeType = string.IsNullOrEmpty(image.MimeType) ? "image/png" : image.MimeType,
+                Blob = key,
+                Bytes = bytes.Length,
+            });
         }
     }
 
-    private static List<ImagePart>? DecodeImages(List<SessionImage>? images)
+    private string? FindFirstKeptEntryId(IReadOnlyList<string> targetEventIds)
     {
-        if (images is null || images.Count == 0)
+        var targets = new HashSet<string>(targetEventIds, StringComparer.Ordinal);
+        foreach (var candidate in _entries)
         {
-            return null;
-        }
-
-        List<ImagePart>? result = null;
-        foreach (var image in images)
-        {
-            var part = TryDecodeImage(image);
-            if (part is not null)
+            if (candidate.Type == SessionEventTypes.Message && !targets.Contains(candidate.Id))
             {
-                result ??= [];
-                result.Add(part);
+                return candidate.Id;
             }
         }
 
-        return result;
+        return null;
     }
 
-    private static ImagePart? TryDecodeImage(SessionImage image)
+    private static string? FindFirstKeptEntryId(IReadOnlyList<SessionLogEntry> entries, IReadOnlyList<string> targetEventIds)
     {
-        if (string.IsNullOrEmpty(image.DataBase64))
+        var targets = new HashSet<string>(targetEventIds, StringComparer.Ordinal);
+        foreach (var candidate in entries)
         {
-            return null;
+            if (candidate.Type == SessionEventTypes.Message && !targets.Contains(candidate.Id))
+            {
+                return candidate.Id;
+            }
         }
 
-        try
-        {
-            var bytes = Convert.FromBase64String(image.DataBase64);
-            var mime = string.IsNullOrEmpty(image.MimeType) ? "image/png" : image.MimeType;
-            return new ImagePart(mime, bytes);
-        }
-        catch (FormatException)
-        {
-            return null;
-        }
+        return null;
     }
 
     private string AppendEntry(SessionLogEntry entry)
@@ -651,19 +1294,46 @@ public sealed class SessionStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            entry.Id = NextId();
-            entry.Timestamp = NowMs();
-            WriteLineLocked(entry);
-            _entries.Add(entry);
+            AppendEntryLocked(entry);
             return entry.Id;
         }
     }
 
-    private void WriteLineLocked(SessionLogEntry entry)
+    private void AppendEntryLocked(SessionLogEntry entry, long? timestamp = null, Action<SessionLogEntry>? prepare = null)
     {
-        var json = JsonSerializer.Serialize(entry, SessionJsonContext.Default.SessionLogEntry);
-        var lineBytes = Utf8NoBom.GetBytes(json);
+        entry.Id = NextId();
+        entry.Timestamp = timestamp is > 0 ? timestamp.Value : NowMs();
+        entry.ParentId = _lastEntryId;
+        prepare?.Invoke(entry);
+        WriteEntryLineLocked(entry);
+        _entries.Add(entry);
+        _lastEntryId = entry.Id;
+    }
 
+    private void WriteHeaderLineLocked()
+    {
+        var json = JsonSerializer.Serialize(Header, SessionJsonContext.Default.SessionHeader);
+        WriteJsonLineLocked(json);
+    }
+
+    private void WriteEntryLineLocked(SessionLogEntry entry)
+    {
+        var lineBytes = entry.Type switch
+        {
+            SessionEventTypes.ModelChange => SerializeModelChangeEntry(entry),
+            SessionEventTypes.Compaction => SerializeCompactionEntry(entry),
+            _ => Utf8NoBom.GetBytes(JsonSerializer.Serialize(entry, SessionJsonContext.Default.SessionLogEntry)),
+        };
+        WriteLineBytesLocked(lineBytes);
+    }
+
+    private void WriteJsonLineLocked(string json)
+    {
+        WriteLineBytesLocked(Utf8NoBom.GetBytes(json));
+    }
+
+    private void WriteLineBytesLocked(byte[] lineBytes)
+    {
         using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
         // Repair a missing trailing newline from a crash-truncated log before appending.
         if (_needsLineBreak)
@@ -676,6 +1346,97 @@ public sealed class SessionStore : IDisposable
         fs.Flush();
         _needsLineBreak = false;
     }
+
+    private static byte[] SerializeModelChangeEntry(SessionLogEntry entry)
+    {
+        var buffer = new ArrayBufferWriter<byte>(192);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", SessionEventTypes.ModelChange);
+            writer.WriteString("id", entry.Id);
+            WriteParentId(writer, entry.ParentId);
+            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+            writer.WriteString("model", entry.Model);
+            if (entry.Effort is null)
+            {
+                writer.WriteNull("effort");
+            }
+            else
+            {
+                writer.WriteString("effort", entry.Effort);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static byte[] SerializeCompactionEntry(SessionLogEntry entry)
+    {
+        var buffer = new ArrayBufferWriter<byte>(256);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", SessionEventTypes.Compaction);
+            writer.WriteString("id", entry.Id);
+            WriteParentId(writer, entry.ParentId);
+            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+            writer.WriteString("summary", entry.Summary ?? "");
+            if (entry.FirstKeptEntryId is null)
+            {
+                writer.WriteNull("firstKeptEntryId");
+            }
+            else
+            {
+                writer.WriteString("firstKeptEntryId", entry.FirstKeptEntryId);
+            }
+
+            if (entry.TargetEventIds is { Count: > 0 })
+            {
+                writer.WriteStartArray("targetEventIds");
+                foreach (var id in entry.TargetEventIds)
+                {
+                    writer.WriteStringValue(id);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (entry.TokensBefore is { } tokensBefore)
+            {
+                writer.WriteNumber("tokensBefore", tokensBefore);
+            }
+
+            if (entry.TokensAfter is { } tokensAfter)
+            {
+                writer.WriteNumber("tokensAfter", tokensAfter);
+            }
+
+            writer.WriteString("method", entry.Method ?? "manual");
+            writer.WriteEndObject();
+        }
+
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static void WriteParentId(Utf8JsonWriter writer, string? parentId)
+    {
+        if (parentId is null)
+        {
+            writer.WriteNull("parentId");
+        }
+        else
+        {
+            writer.WriteString("parentId", parentId);
+        }
+    }
+
+    private static string FormatIso(long timestampMs) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(timestampMs)
+            .ToUniversalTime()
+            .ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
     private string NextId()
     {

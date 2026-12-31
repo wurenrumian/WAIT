@@ -24,11 +24,9 @@ public sealed class SessionStoreTests : IDisposable
                 Directory.Delete(_root, recursive: true);
             }
         }
-        catch (IOException)
+        catch
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            // Best-effort cleanup.
         }
     }
 
@@ -38,6 +36,9 @@ public sealed class SessionStoreTests : IDisposable
         Directory.CreateDirectory(cwd);
         return cwd;
     }
+
+    private static string? EntryText(SessionLogEntry entry) =>
+        entry.Content?.Where(static p => p.Type == "text").Select(static p => p.Text ?? "").FirstOrDefault();
 
     [Fact]
     public void Create_Append_Reopen_RoundTripsEntriesAndRawMessages()
@@ -63,13 +64,30 @@ public sealed class SessionStoreTests : IDisposable
             Assert.True(File.Exists(store.FilePath));
             Assert.Empty(store.LoadWarnings);
             Assert.Empty(store.Reductions);
+            Assert.Empty(store.Entries);
 
-            var meta = Assert.Single(store.Entries);
-            Assert.Equal("meta", meta.Type);
-            Assert.Equal(sessionId, meta.Meta!["sessionId"]);
-            Assert.Equal(Path.GetFullPath(cwd), meta.Meta!["cwd"]);
-            Assert.True(meta.Meta!.ContainsKey("createdAt"));
-            Assert.Equal("magpie/test-a", meta.Meta!["model"]);
+            Assert.Equal("session", store.Header.Type);
+            Assert.Equal(2, store.Header.Version);
+            Assert.Equal(sessionId, store.Header.Id);
+            Assert.Equal(Path.GetFullPath(cwd), store.Header.Cwd);
+            Assert.Equal("magpie/test-a", store.Header.Model);
+            Assert.Null(store.Header.Title);
+            Assert.Null(store.Header.TitleSource);
+            Assert.True(store.Header.Timestamp > 0);
+
+            var firstLine = File.ReadLines(store.FilePath).First();
+            using (var headerDoc = JsonDocument.Parse(firstLine))
+            {
+                var root = headerDoc.RootElement;
+                Assert.Equal("session", root.GetProperty("type").GetString());
+                Assert.Equal(2, root.GetProperty("version").GetInt32());
+                Assert.Equal(sessionId, root.GetProperty("id").GetString());
+                Assert.Equal(Path.GetFullPath(cwd), root.GetProperty("cwd").GetString());
+                Assert.Equal("magpie/test-a", root.GetProperty("model").GetString());
+                Assert.Equal(JsonValueKind.Null, root.GetProperty("title").ValueKind);
+                Assert.Equal(JsonValueKind.Null, root.GetProperty("titleSource").ValueKind);
+                Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", root.GetProperty("timestamp").GetString());
+            }
 
             var imageBytes = new byte[] { 1, 2, 3, 4 };
             var userImage = new SessionImage { MimeType = "image/png", DataBase64 = Convert.ToBase64String(imageBytes) };
@@ -81,18 +99,27 @@ public sealed class SessionStoreTests : IDisposable
                 thinking: "thought",
                 thinkingSignature: "sig",
                 encryptedReasoning: "enc",
-                toolCalls: [new SessionToolCall { CallId = "call_1", Name = "read", ArgumentsJson = "{\"path\":\"a\"}" }]);
+                toolCalls: [new SessionToolCall { CallId = "call_1", Name = "read", ArgumentsJson = "{\"path\":\"a\"}" }],
+                usage: new SessionUsage { Input = 12, Output = 3, CacheRead = 1, CacheWrite = 0, TotalTokens = 16 },
+                stopReason: "toolUse");
             var toolId = store.AppendToolResult("call_1", "read", "file body", isError: false, images: [toolImage]);
             var encryptedOnlyId = store.AppendAssistantMessage(null, encryptedReasoning: "enc2");
             store.AppendCompaction("summary", 100, 40);
 
-            Assert.Equal(6, store.Entries.Count);
+            Assert.Equal(5, store.Entries.Count);
             Assert.StartsWith("evt-", userId);
             Assert.NotEqual(userId, assistantId);
             Assert.NotEqual(assistantId, toolId);
 
+            Assert.Null(store.Entries[0].ParentId);
+            Assert.Equal(userId, store.Entries[1].ParentId);
+            Assert.Equal(assistantId, store.Entries[2].ParentId);
+            Assert.Equal(toolId, store.Entries[3].ParentId);
+            Assert.Equal(encryptedOnlyId, store.Entries[4].ParentId);
+            Assert.All(store.Entries, e => Assert.True(e.Timestamp > 0));
+
             rawBefore = store.BuildRawMessages("sys");
-            Assert.Equal(5, rawBefore.Count); // system + 4 messages; compaction skipped
+            Assert.Equal(5, rawBefore.Count); // system + 4 messages; compaction without targets is not applied
             Assert.Equal("system", rawBefore[0].Id);
             Assert.Equal(ChatRole.System, rawBefore[0].Role);
             Assert.Equal("sys", Assert.IsType<TextPart>(Assert.Single(rawBefore[0].Parts)).Text);
@@ -145,7 +172,8 @@ public sealed class SessionStoreTests : IDisposable
         Assert.Equal(sessionId, reopened.SessionId);
         Assert.Equal(filePath, reopened.FilePath);
         Assert.Equal(Path.GetFullPath(cwd), reopened.Cwd);
-        Assert.Equal(6, reopened.Entries.Count);
+        Assert.Equal("magpie/test-a", reopened.Header.Model);
+        Assert.Equal(5, reopened.Entries.Count);
         Assert.Empty(reopened.Reductions);
 
         var rawAfter = reopened.BuildRawMessages("sys");
@@ -183,11 +211,11 @@ public sealed class SessionStoreTests : IDisposable
         using var latest = SessionStore.OpenLatest(sessionsRoot, cwd);
         Assert.NotNull(latest);
         Assert.Equal(newerId, latest!.SessionId);
-        Assert.Contains(latest.Entries, e => e.Text == "newer");
+        Assert.Contains(latest.Entries, e => EntryText(e) == "newer");
 
         using var byId = SessionStore.Open(sessionsRoot, "20240101-000000_aaaaaaaa");
         Assert.NotNull(byId);
-        Assert.Contains(byId!.Entries, e => e.Text == "older");
+        Assert.Contains(byId!.Entries, e => EntryText(e) == "older");
 
         using var byIdWithSuffix = SessionStore.Open(sessionsRoot, newerId + ".jsonl");
         Assert.NotNull(byIdWithSuffix);
@@ -215,7 +243,7 @@ public sealed class SessionStoreTests : IDisposable
         }
 
         // Simulate a crash that left a half-written JSON line without trailing newline.
-        const string truncated = "{\"type\":\"message\",\"id\":\"broken\",\"role\":\"user\",\"text\":\"tr";
+        const string truncated = "{\"type\":\"message\",\"id\":\"broken\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"tr";
         File.AppendAllText(path, truncated, Encoding.UTF8);
         var corruptSnapshot = File.ReadAllText(path);
 
@@ -223,10 +251,10 @@ public sealed class SessionStoreTests : IDisposable
         {
             Assert.NotNull(reopened);
             Assert.NotEmpty(reopened!.LoadWarnings);
-            Assert.Equal(2, reopened.Entries.Count); // meta + first
+            Assert.Single(reopened.Entries); // first
             Assert.DoesNotContain(reopened.Entries, e => e.Id == "broken");
-            Assert.Contains(reopened.Entries, e => e.Text == "first");
-            Assert.Contains(reopened.Entries, e => e.Text == "first" && e.Id.StartsWith("evt-", StringComparison.Ordinal));
+            Assert.Contains(reopened.Entries, e => EntryText(e) == "first");
+            Assert.Contains(reopened.Entries, e => EntryText(e) == "first" && e.Id.StartsWith("evt-", StringComparison.Ordinal));
 
             reopened.AppendUserMessage("after crash");
         }
@@ -238,9 +266,9 @@ public sealed class SessionStoreTests : IDisposable
         using var third = SessionStore.Open(sessionsRoot, sessionId);
         Assert.NotNull(third);
         Assert.NotEmpty(third!.LoadWarnings);
-        Assert.Equal(3, third.Entries.Count); // meta + first + after crash (bad line still skipped)
-        Assert.Equal("first", third.Entries[1].Text);
-        Assert.Equal("after crash", third.Entries[2].Text);
+        Assert.Equal(2, third.Entries.Count); // first + after crash (bad line still skipped)
+        Assert.Equal("first", EntryText(third.Entries[0]));
+        Assert.Equal("after crash", EntryText(third.Entries[1]));
         Assert.DoesNotContain(third.Entries, e => e.Id == "broken");
     }
 
@@ -268,7 +296,7 @@ public sealed class SessionStoreTests : IDisposable
         {
             Assert.NotNull(reopened);
             Assert.Empty(reopened!.LoadWarnings);
-            Assert.Equal(2, reopened.Entries.Count);
+            Assert.Single(reopened.Entries);
             reopened.AppendUserMessage("two");
         }
 
@@ -283,8 +311,8 @@ public sealed class SessionStoreTests : IDisposable
         using var third = SessionStore.Open(sessionsRoot, sessionId);
         Assert.NotNull(third);
         Assert.Empty(third!.LoadWarnings);
-        Assert.Equal(3, third.Entries.Count);
-        Assert.Equal("two", third.Entries[2].Text);
+        Assert.Equal(2, third.Entries.Count);
+        Assert.Equal("two", EntryText(third.Entries[1]));
     }
 
     [Fact]
@@ -361,6 +389,7 @@ public sealed class SessionStoreTests : IDisposable
         Assert.Contains("original assistant text", fileText);
         Assert.Contains("big output", fileText);
         Assert.Contains("\"type\":\"reduction\"", fileText);
+        Assert.Contains("\"kind\":\"prune\"", fileText);
 
         var rawAfter = reopened.BuildRawMessages();
         Assert.Contains(rawAfter, m => m.Id == userId && m.Parts.OfType<TextPart>().Single().Text == "original user text");
@@ -378,7 +407,7 @@ public sealed class SessionStoreTests : IDisposable
     }
 
     [Fact]
-    public void UnknownTypeLine_IsToleratedAndSkipped()
+    public void UnknownTypeLine_IsToleratedAndSkippedWithWarning()
     {
         var cwd = CreateCwd("proj-unknown");
         var sessionsRoot = Path.Combine(_root, "sessions");
@@ -399,10 +428,11 @@ public sealed class SessionStoreTests : IDisposable
 
         using var reopened = SessionStore.Open(sessionsRoot, sessionId);
         Assert.NotNull(reopened);
-        Assert.Empty(reopened!.LoadWarnings);
+        var warning = Assert.Single(reopened!.LoadWarnings);
+        Assert.Contains("unknown", warning, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(reopened.Entries, e => e.Type == "future_event");
-        Assert.Contains(reopened.Entries, e => e.Text == "known");
-        Assert.Equal(2, reopened.Entries.Count);
+        Assert.Contains(reopened.Entries, e => EntryText(e) == "known");
+        Assert.Single(reopened.Entries);
     }
 
     [Fact]
@@ -469,13 +499,13 @@ public sealed class SessionStoreTests : IDisposable
             }
         });
 
-        Assert.Equal(41, store.Entries.Count);
-        Assert.Equal(41, store.Entries.Select(e => e.Id).Distinct().Count());
+        Assert.Equal(40, store.Entries.Count);
+        Assert.Equal(40, store.Entries.Select(e => e.Id).Distinct().Count());
 
         using var reopened = SessionStore.Open(sessionsRoot, store.SessionId);
         Assert.NotNull(reopened);
-        Assert.Equal(41, reopened!.Entries.Count);
-        Assert.Equal(41, reopened.Entries.Select(e => e.Id).Distinct().Count());
+        Assert.Equal(40, reopened!.Entries.Count);
+        Assert.Equal(40, reopened.Entries.Select(e => e.Id).Distinct().Count());
         Assert.Empty(reopened.LoadWarnings);
     }
 
@@ -489,7 +519,9 @@ public sealed class SessionStoreTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => store.AppendUserMessage("nope"));
         Assert.Throws<ObjectDisposedException>(() => store.AppendAssistantMessage("nope"));
         Assert.Throws<ObjectDisposedException>(() => store.AppendToolResult("c", "t", "o"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendMeta(new Dictionary<string, string>()));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendTitleChange("nope"));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendModelChange("fake/test"));
+        Assert.Throws<ObjectDisposedException>(() => store.AppendModelUsage("title", "fake/test", null, 1));
         Assert.Throws<ObjectDisposedException>(() => store.AppendReduction(new ReductionEntry("r", "shake", ["x"], null, null, null, 0, 0, 0)));
         Assert.Throws<ObjectDisposedException>(() => store.AppendCompaction("s", 0, 0));
     }

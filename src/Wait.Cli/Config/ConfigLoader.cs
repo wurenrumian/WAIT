@@ -18,7 +18,7 @@ public static partial class ConfigLoader
     {
         "$schema", "model", "default_agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "commands", "shell", "tool_output", "images", "codeMode",
-        "providers", "models", "websearch", "sessionExport",
+        "providers", "models", "websearch",
     };
 
     // Known OpenCode/omp keys we tolerate silently (explicitly ignored).
@@ -697,7 +697,6 @@ public static partial class ConfigLoader
         NormalizeToolOutput(cfg.ToolOutput);
         cfg.Images ??= new ImagesConfig();
         cfg.CodeMode ??= new CodeModeConfig();
-        cfg.SessionExport ??= new SessionExportConfig();
     }
 
     private static void NormalizeToolOutput(ToolOutputConfig output)
@@ -1020,13 +1019,6 @@ public static partial class ConfigLoader
               "type": "object",
               "properties": {
                 "enabled": { "type": "boolean" }
-              }
-            },
-            "sessionExport": {
-              "type": "object",
-              "properties": {
-                "omp": { "type": "boolean", "default": false, "description": "Write an omp-compatible JSONL copy under ~/.omp/agent/sessions after each turn" },
-                "root": { "type": "string", "description": "Override the omp agent dir (default: OMP_AGENT_DIR / PI_CODING_AGENT_DIR / ~/.omp/agent)" }
               }
             }
           },

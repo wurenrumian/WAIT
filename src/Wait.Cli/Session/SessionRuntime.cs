@@ -61,17 +61,20 @@ public sealed class SessionRuntime : IAsyncDisposable
     private Task? _preSummaryTask;
     private PreSummaryCache? _preSummaryCache;
     private bool _disposed;
-    private OmpSessionExporter? _exporter;
 
     private sealed record CompactionPlan(
         List<ChatMessage> Prefix,
         List<string> SummarizedIds,
-        long TokensBefore);
+        long TokensBefore,
+        string? FirstKeptEntryId);
 
     private sealed record PreSummaryCache(
         string SummaryText,
         IReadOnlyList<string> TargetEventIds,
-        long TokensBefore);
+        long TokensBefore,
+        string ModelId,
+        SessionUsage Usage,
+        long DurationMs);
 
     public string SessionId => _store.SessionId;
     public string Cwd { get; }
@@ -80,6 +83,9 @@ public sealed class SessionRuntime : IAsyncDisposable
     public ModelCatalog Catalog => _svc.Catalog;
     public IReadOnlyList<ReductionEntry> Reductions => _reductions;
     public ResolvedModel? Model => _model;
+
+    /// <summary>Usage reported by the most recent assistant model request (zeros when absent).</summary>
+    public SessionUsage? LastAssistantUsage { get; private set; }
 
     public SessionRuntime(
         SessionServices services,
@@ -98,6 +104,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         _model = model;
         _modelId = model?.Id ?? string.Empty;
         _effort = effort;
+        _titleSet = !string.IsNullOrEmpty(store.Header.Title);
         Cwd = store.Cwd;
         _overflow = new OverflowStore(store.LogsDirectory);
         _permissions = new PermissionCoordinator(services.Permissions);
@@ -125,7 +132,8 @@ public sealed class SessionRuntime : IAsyncDisposable
             return false;
         }
 
-        if (!string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase))
+        var changed = !string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase);
+        if (changed)
         {
             _modelOrSystemChanged = true;
             CancelPreSummary(clearCache: true);
@@ -133,6 +141,11 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         _model = match;
         _modelId = match.Id;
+        if (changed || !string.Equals(_store.Header.Model, match.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            _store.AppendModelChange(match.Id, _effort);
+        }
+
         return true;
     }
 
@@ -147,6 +160,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         CancellationToken ct)
     {
         var root = SessionStore.ResolveRoot(services.SessionRootOverride);
+        var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
         SessionStore store;
         if (!string.IsNullOrEmpty(existingSessionId))
         {
@@ -160,7 +174,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
         else
         {
-            store = SessionStore.Create(root, cwd);
+            store = SessionStore.Create(root, cwd, model: initialModel?.Id);
         }
 
         // Session tool registry = builtin tools (shared instances) + per-session MCP proxy tools.
@@ -209,7 +223,6 @@ public sealed class SessionRuntime : IAsyncDisposable
             registry.Register(new CodeExecuteTool(registry, new JintCodeEngine(), codeMode));
         }
 
-        var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
         return new SessionRuntime(services, manager, store, registry, mcp, initialModel, effort: null);
     }
 
@@ -276,21 +289,15 @@ public sealed class SessionRuntime : IAsyncDisposable
 
     public void EndTurn(CancellationTokenSource cts)
     {
-        var wasActive = false;
         lock (_turnLock)
         {
             if (ReferenceEquals(_activeTurnCts, cts))
             {
                 _activeTurnCts = null;
-                wasActive = true;
             }
         }
 
         FinishSteering();
-        if (wasActive)
-        {
-            ExportSession();
-        }
         cts.Dispose();
     }
 
@@ -567,6 +574,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             string? signature = null;
             string? encrypted = null;
             var calls = new List<PendingToolCall>();
+            var turnUsage = new SessionUsage();
             string stopReason = "end_turn";
 
             _lastModelRequestAt = DateTimeOffset.UtcNow;
@@ -608,6 +616,16 @@ public sealed class SessionRuntime : IAsyncDisposable
                         case UsageEvent usage:
                             _lastInputTokens = usage.InputTokens;
                             _lastOutputTokens = usage.OutputTokens;
+                            var cacheRead = usage.CacheReadTokens ?? 0;
+                            var cacheWrite = usage.CacheWriteTokens ?? 0;
+                            turnUsage = new SessionUsage
+                            {
+                                Input = usage.InputTokens,
+                                Output = usage.OutputTokens,
+                                CacheRead = cacheRead,
+                                CacheWrite = cacheWrite,
+                                TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
+                            };
                             break;
                         case CompletedEvent done:
                             stopReason = done.StopReason;
@@ -639,12 +657,18 @@ public sealed class SessionRuntime : IAsyncDisposable
                 })
                 .ToList();
 
+            LastAssistantUsage = turnUsage;
             _store.AppendAssistantMessage(
                 string.IsNullOrEmpty(assistantText) ? null : assistantText,
                 assistantThinking,
                 signature,
                 encrypted,
-                toolCalls.Count > 0 ? toolCalls : null);
+                toolCalls.Count > 0 ? toolCalls : null,
+                usage: turnUsage,
+                stopReason: MapSessionStopReason(stopReason),
+                api: model.Api,
+                provider: model.Provider,
+                model: model.Id);
 
             _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
 
@@ -670,6 +694,29 @@ public sealed class SessionRuntime : IAsyncDisposable
         await SendTextAsync("\n[Stopped: maximum tool steps reached.]", ct).ConfigureAwait(false);
         return "max_turn_requests";
     }
+
+    private static SessionUsage ToSessionUsage(UsageEvent usage)
+    {
+        var cacheRead = usage.CacheReadTokens ?? 0;
+        var cacheWrite = usage.CacheWriteTokens ?? 0;
+        return new SessionUsage
+        {
+            Input = usage.InputTokens,
+            Output = usage.OutputTokens,
+            CacheRead = cacheRead,
+            CacheWrite = cacheWrite,
+            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
+        };
+    }
+
+    private static string MapSessionStopReason(string stopReason) => stopReason switch
+    {
+        "tool_use" or "toolUse" => "toolUse",
+        "max_tokens" or "length" => "length",
+        "cancelled" or "canceled" or "aborted" => "aborted",
+        "error" or "refusal" => "error",
+        _ => "stop",
+    };
 
     private static string NormalizeStopReason(string stopReason, ResolvedModel model) => stopReason switch
     {
@@ -958,22 +1005,8 @@ public sealed class SessionRuntime : IAsyncDisposable
 
     private List<ChatMessage> BuildRawMessages()
     {
-        List<ChatMessage> raw = [.. _store.BuildRawMessages()];
-        // Apply latest compaction: drop summarized ids and prepend summary message.
-        var compaction = _store.Entries.LastOrDefault(e => e.Type == SessionEventTypes.Compaction && e.Id != "");
-        if (compaction is not null && compaction.TargetEventIds is { Count: > 0 })
-        {
-            var summarized = compaction.TargetEventIds.ToHashSet(StringComparer.Ordinal);
-            var kept = raw.Where(m => !summarized.Contains(m.Id)).ToList();
-            var summaryText = compaction.Text ?? compaction.Meta?.GetValueOrDefault("summary") ?? string.Empty;
-            kept.Insert(0, new ChatMessage(
-                compaction.Id,
-                ChatRole.User,
-                [new TextPart($"[Conversation summary of earlier turns]\n{summaryText}")]));
-            raw = kept;
-        }
-
-        return raw;
+        // Compaction (summary + kept tail) is applied by the store while replaying the log.
+        return [.. _store.BuildRawMessages()];
     }
 
     private IReadOnlyList<ChatMessage> BuildViewMessages()
@@ -1138,8 +1171,32 @@ public sealed class SessionRuntime : IAsyncDisposable
             return null;
         }
 
+        string? firstKeptEntryId = null;
+        for (var i = cut; i < raw.Count; i++)
+        {
+            var id = raw[i].Id;
+            if (!IsCompactionEntryId(id))
+            {
+                firstKeptEntryId = id;
+                break;
+            }
+        }
+
         var beforeTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
-        return new CompactionPlan(prefix, summarizedIds, beforeTokens);
+        return new CompactionPlan(prefix, summarizedIds, beforeTokens, firstKeptEntryId);
+    }
+
+    private bool IsCompactionEntryId(string id)
+    {
+        foreach (var entry in _store.Entries)
+        {
+            if (entry.Type == SessionEventTypes.Compaction && string.Equals(entry.Id, id, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private ModelRequest BuildSummaryRequest(
@@ -1191,7 +1248,14 @@ public sealed class SessionRuntime : IAsyncDisposable
             return false;
         }
 
-        _store.AppendCompaction(cache.SummaryText, cache.TokensBefore, 0, cache.TargetEventIds);
+        _store.AppendCompaction(
+            cache.SummaryText,
+            cache.TokensBefore,
+            0,
+            cache.TargetEventIds,
+            plan.FirstKeptEntryId,
+            method: "pre-summary");
+        _store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
         var afterTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
         _estimatedTokens = afterTokens;
         _lastReductionAt = DateTimeOffset.UtcNow;
@@ -1232,6 +1296,8 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         var request = BuildSummaryRequest(model, provider, plan.Prefix, focus);
         var summary = new StringBuilder();
+        var callUsage = new SessionUsage();
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
@@ -1243,6 +1309,10 @@ public sealed class SessionRuntime : IAsyncDisposable
                         SessionUpdate: "compaction_summary_chunk",
                         CompactionId: compactionId,
                         Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
+                }
+                else if (ev is UsageEvent usage)
+                {
+                    callUsage = ToSessionUsage(usage);
                 }
                 else if (ev is ModelErrorEvent err)
                 {
@@ -1276,7 +1346,18 @@ public sealed class SessionRuntime : IAsyncDisposable
             return manual ? _svc.Dialect.FormatCompactionFailed("empty summary") : null;
         }
 
-        _store.AppendCompaction(summaryText, beforeTokens, 0, plan.SummarizedIds);
+        _store.AppendCompaction(
+            summaryText,
+            beforeTokens,
+            0,
+            plan.SummarizedIds,
+            plan.FirstKeptEntryId,
+            method: manual ? "manual" : "auto");
+        _store.AppendModelUsage(
+            manual ? "compaction:manual" : "compaction:auto",
+            model.Id,
+            callUsage,
+            stopwatch.ElapsedMilliseconds);
         var afterView = BuildViewMessages();
         var afterTokens = TokenEstimator.EstimateMessages(afterView, _systemPrompt);
         _estimatedTokens = afterTokens;
@@ -1385,11 +1466,17 @@ public sealed class SessionRuntime : IAsyncDisposable
             var ct = cts.Token;
             var request = BuildSummaryRequest(model, provider, plan.Prefix, focus: null);
             var summary = new StringBuilder();
+            var callUsage = new SessionUsage();
+            var stopwatch = Stopwatch.StartNew();
             await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
             {
                 if (ev is TextDeltaEvent td)
                 {
                     summary.Append(td.Text);
+                }
+                else if (ev is UsageEvent usage)
+                {
+                    callUsage = ToSessionUsage(usage);
                 }
                 else if (ev is ModelErrorEvent err)
                 {
@@ -1412,7 +1499,13 @@ public sealed class SessionRuntime : IAsyncDisposable
             {
                 if (!_disposed && _preSummaryGeneration == generation)
                 {
-                    _preSummaryCache = new PreSummaryCache(text, plan.SummarizedIds, plan.TokensBefore);
+                    _preSummaryCache = new PreSummaryCache(
+                        text,
+                        plan.SummarizedIds,
+                        plan.TokensBefore,
+                        model.Id,
+                        callUsage,
+                        stopwatch.ElapsedMilliseconds);
                 }
             }
         }
@@ -1466,32 +1559,6 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
     }
 
-    private void ExportSession()
-    {
-        if (_svc.Config.SessionExport is not { Omp: true })
-        {
-            return;
-        }
-
-        try
-        {
-            _exporter ??= OmpSessionExporter.Create(_svc.Config, _svc.FileStore, _svc.Trace);
-            if (_exporter is null)
-            {
-                return;
-            }
-
-            var model = _model;
-            _exporter.Export(
-                _store,
-                model is null ? null : new OmpModelInfo(model.Provider, model.Api, model.Id));
-        }
-        catch (Exception ex)
-        {
-            _svc.Trace.Log("context", $"session export failed: {ex.Message}");
-        }
-    }
-
     private async Task SendUsageUpdateAsync(CancellationToken ct)
     {
         var window = _model?.ContextWindow ?? 200_000;
@@ -1512,12 +1579,13 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
 
         _titleSet = true;
-        var title = TruncateText(userPrompt.Replace('\n', ' ').Trim(), 80);
+        var title = TruncateTitle(userPrompt.Replace('\n', ' ').Trim(), 80);
         if (title.Length == 0)
         {
             title = "New session";
         }
 
+        _store.AppendTitleChange(title, "auto");
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "session_info_update",
             Title: title,
@@ -1568,8 +1636,6 @@ public sealed class SessionRuntime : IAsyncDisposable
                 // Background pre-summary never throws, but never let dispose fail on it.
             }
         }
-
-        ExportSession();
 
         if (_mcp is not null)
         {
@@ -1633,5 +1699,15 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
 
         return text[..max] + "…";
+    }
+
+    private static string TruncateTitle(string text, int max)
+    {
+        if (text.Length <= max)
+        {
+            return text;
+        }
+
+        return max <= 1 ? text[..max] : text[..(max - 1)] + "…";
     }
 }

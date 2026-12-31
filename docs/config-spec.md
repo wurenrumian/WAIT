@@ -28,7 +28,6 @@
 | `providers` | object | 模型提供方（见下）；支持 `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、无鉴权（`auth: "none"`）与 `promptCacheSessionHeader` |
 | `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
 | `websearch` | object | 占位，v0 可不实现 |
-| `sessionExport` | object | `{ omp: false, root?: string }`：把 w8 会话额外导出为 omp 兼容 JSONL（见下；**已弃用**：Orca 自定义 ACP 不读该格式，计划随 T-0028 移除） |
 
 ### agents
 
@@ -132,20 +131,10 @@
 - `images.noAutoResize`: false；`maxDimension`: 1568；`maxBytes`: 524288；`evictionStep`: 0.25；`blockImages`: false
 - `tool_output`: 见上；`read` 默认读 300 行（`read.defaultLimit`）
 - `codeMode.enabled`: false
-- `sessionExport.omp`: false（默认不写 `~/.omp/agent`）；`sessionExport.root`: 无（依次取 `OMP_AGENT_DIR`、`PI_CODING_AGENT_DIR`、`~/.omp/agent`）
 
-### sessionExport（omp 兼容 JSONL，默认关闭；已弃用，待 T-0028 移除）
+## 会话存储
 
-```jsonc
-"sessionExport": {
-  "omp": true,                    // 默认 false：关闭时绝不写 omp 目录
-  "root": null                    // 可选覆盖 omp agent 根；null 时用 OMP_AGENT_DIR / PI_CODING_AGENT_DIR / ~/.omp/agent
-}
-```
-
-- 开启后每个 turn 结束（成功/取消/失败）及会话关闭时，把当前会话整文件原子重写到 `~/.omp/agent/sessions/<编码cwd>/<timestamp>_<sessionId>.jsonl`（编码规则同 omp：临时目录 `-tmp-…`、home 下 `-…`、其他绝对路径 `--D--path--`）。
-- 只重写本会话自己的导出文件；不覆盖/删除既有的其他 omp 会话文件。写失败只记 trace，不影响 turn。
-- 行结构对齐 omp：`title`、`session`（version 3 / id / timestamp / cwd）、`model_change`（model）、`message`（role: `user` / `assistant` / `toolResult`，content parts: `text` / `thinking` / `toolCall` / `image`，toolCall `arguments` 为对象）、`compaction`（summary）；每条事件带 `id`/`parentId` 链。
+会话 JSONL 为 w8 自有 v2 格式（首行 `session` header + 统一信封条目，图片外置到 `<sessionDir>/blobs/<sha256>`），详见 [上下文策略](./context-policy.md#会话存储格式jsonl-v2)。配置中不再有会话导出选项。
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 

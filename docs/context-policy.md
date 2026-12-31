@@ -71,16 +71,25 @@
 - **Stencil Spotlight**：云服务，不做。
 - **read.summarize / tree-sitter 结构摘要**：v0 不做；如以后做，只做读文件时的结构摘要（不引入 LSP）。
 
-## 会话存储格式（JSONL，草案）
+## 会话存储格式（JSONL v2）
 
 ```
-~/.config/wait/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl
+~/.config/wait/sessions/<encoded-cwd>/<sessionId>.jsonl
+~/.config/wait/sessions/<encoded-cwd>/blobs/<sha256>
+~/.config/wait/sessions/<encoded-cwd>/logs/N.log
 ```
 
-- 每行一条事件：`{type:"message"|"tool_call"|"tool_result"|"reduction"|"compaction"|"meta", ...}`。
-- `reduction` 条目：`{id, kind:"shake"|"prune"|"supersede"|"drop", targetEventId(s), replacement:{text|ref}, tokensBefore, tokensAfter, createdAt}`；回放时按序重写当前窗口。
-- 溢出日志：`~/.config/wait/sessions/<...>/logs/N.log`（`local://N.log` 对应），只增不改。`read` 工具解析 `local://` 时强制校验文件名匹配 `^\d+\.log$`（拒绝 `..` 与任何路径分隔符），仅限读当前会话目录，且默认免权限弹窗。
-- 与 omp 的会话文件**兼容性**：v0 不追求（Orca 搜索/导入会降级）；v1 可另存一份 omp JSONL 供 Orca 的 `sessionHistory`/`transcriptImport` 使用。
+- **首行 header**：`{"type":"session","version":2,"id","timestamp","cwd","title","titleSource","model"}`；`timestamp` 为 ISO-8601 UTC。
+- **后续条目统一信封**：`{ "type", "id", "parentId", "timestamp" }`，`parentId` 指向上一条条目（首条为 `null`）；每行 `utf8\n` 单次追加写入。
+- **条目类型**：
+  - `message`：`role` 为 `user` / `assistant` / `toolResult`；`content` 为 parts 数组（`text`、`thinking`、`toolCall`、`image`）。`toolResult` 是独立 message（带 `toolCallId`/`toolName`/`isError`），不是 part。assistant 额外带 `api`、`provider`、`model`、`usage`（`input`/`output`/`cacheRead`/`cacheWrite`/`totalTokens`）与 `stopReason`（`stop` / `toolUse` / `aborted` / `length` / `error`）。
+  - `model_change`：`{ "model", "effort" }`；`title_change`：`{ "title", "source":"auto"|"user" }`；`model_usage`：侧调用审计（`purpose`、`model`、`usage`、`durationMs`），重建对话时忽略。
+  - `compaction`：`{ "summary", "firstKeptEntryId", "targetEventIds", "tokensBefore", "tokensAfter", "method":"manual"|"auto"|"pre-summary"|"idle"|"overflow" }`；历史视图 = 摘要消息 + 从 `firstKeptEntryId` 起的保留尾部。
+  - `reduction`：`kind`/`targetEventIds`/`replacementText`/`replacementRef`/`dropPartKinds`/`tokensBefore`/`tokensAfter`；回放时按序重写当前窗口。
+- **图片外置**：`image` part 只存 `mimeType`/`blob`（sha256）/`bytes`，字节存于 `<sessionDir>/blobs/<sha256>`（内容寻址、写一次、同内容去重）；加载消息时按 sha256 读回。
+- **容错**：未知 `type`、坏 JSON / 半行跳过并记入 `LoadWarnings`；文末缺换行时追加前自动补 `\n`。
+- **向后兼容**：首行为旧 v1 `{"type":"meta",...}` 的会话仍可 `Open`/`session/load`，旧平铺 `message`/`tool_result` 在内存中转换为 v2 模型；新写入一律为 v2。
+- 溢出日志 `logs/N.log`（`local://N.log` 对应）只增不改；`read` 解析 `local://` 时强制校验文件名匹配 `^\d+\.log$`（拒绝 `..` 与任何路径分隔符），仅限读当前会话目录，且默认免权限弹窗。
 
 ## Token 估算
 

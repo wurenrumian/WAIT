@@ -475,10 +475,13 @@ public sealed class CodeModeSessionTests
         var toolResults = File.ReadAllLines(harness.FilePath)
             .Where(line => !string.IsNullOrWhiteSpace(line))
             .Select(line => JsonDocument.Parse(line).RootElement)
-            .Where(root => root.TryGetProperty("type", out var type) && type.GetString() == "tool_result")
+            .Where(root => root.TryGetProperty("type", out var type) &&
+                           type.GetString() == "message" &&
+                           root.TryGetProperty("role", out var role) &&
+                           role.GetString() == "toolResult")
             .ToList();
         var persisted = Assert.Single(toolResults);
-        Assert.Equal("call_outer", persisted.GetProperty("callId").GetString());
+        Assert.Equal("call_outer", persisted.GetProperty("toolCallId").GetString());
     }
 
     [Fact]

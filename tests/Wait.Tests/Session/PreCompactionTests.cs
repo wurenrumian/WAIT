@@ -130,22 +130,16 @@ public sealed class PreCompactionTests
             var defaults = ConfigLoader.Load(new ConfigLoadOptions(Cwd: work, OmpAgentDir: omp, Env: env));
             Assert.True(defaults.Config.Compaction!.PreSummary);
             Assert.Equal(0.8, defaults.Config.Compaction.PreSummaryAtPercent);
-            Assert.NotNull(defaults.Config.SessionExport);
-            Assert.False(defaults.Config.SessionExport!.Omp);
-            Assert.Null(defaults.Config.SessionExport.Root);
 
             var overlay = Path.Combine(root, "overlay.jsonc");
             File.WriteAllText(overlay, """
                 {
-                  "compaction": { "preSummary": false, "preSummaryAtPercent": 0.65 },
-                  "sessionExport": { "omp": true, "root": "/tmp/omp-export" }
+                  "compaction": { "preSummary": false, "preSummaryAtPercent": 0.65 }
                 }
                 """);
             var loaded = ConfigLoader.Load(new ConfigLoadOptions(Cwd: work, OverlayPath: overlay, OmpAgentDir: omp, Env: env));
             Assert.False(loaded.Config.Compaction!.PreSummary);
             Assert.Equal(0.65, loaded.Config.Compaction.PreSummaryAtPercent);
-            Assert.True(loaded.Config.SessionExport!.Omp);
-            Assert.Equal("/tmp/omp-export", loaded.Config.SessionExport.Root);
             Assert.Empty(loaded.Warnings);
 
             var sw = new StringWriter();
@@ -154,9 +148,6 @@ public sealed class PreCompactionTests
             var compaction = schema.RootElement.GetProperty("properties").GetProperty("compaction").GetProperty("properties");
             Assert.True(compaction.TryGetProperty("preSummary", out _));
             Assert.True(compaction.TryGetProperty("preSummaryAtPercent", out _));
-            var export = schema.RootElement.GetProperty("properties").GetProperty("sessionExport").GetProperty("properties");
-            Assert.True(export.TryGetProperty("omp", out _));
-            Assert.True(export.TryGetProperty("root", out _));
         }
         finally
         {
@@ -208,7 +199,9 @@ public sealed class PreCompactionTests
         var entries = ReadLogEntries(SessionLogPath(h, sid));
         var compaction = Assert.Single(entries, e => e.Type == "compaction");
         using var doc = JsonDocument.Parse(compaction.Raw);
-        Assert.Equal("CACHED-SUMMARY-1", doc.RootElement.GetProperty("text").GetString());
+        Assert.Equal("CACHED-SUMMARY-1", doc.RootElement.GetProperty("summary").GetString());
+        Assert.Equal("pre-summary", doc.RootElement.GetProperty("method").GetString());
+        Assert.True(doc.RootElement.TryGetProperty("firstKeptEntryId", out _));
     }
 
     [Fact]
@@ -280,7 +273,8 @@ public sealed class PreCompactionTests
         var entries = ReadLogEntries(SessionLogPath(h, sid));
         var compaction = Assert.Single(entries, e => e.Type == "compaction");
         using var doc = JsonDocument.Parse(compaction.Raw);
-        Assert.Equal("FRESH-SUMMARY", doc.RootElement.GetProperty("text").GetString());
+        Assert.Equal("FRESH-SUMMARY", doc.RootElement.GetProperty("summary").GetString());
+        Assert.Equal("auto", doc.RootElement.GetProperty("method").GetString());
     }
 
     [Fact]
