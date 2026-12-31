@@ -64,7 +64,7 @@ public sealed class StdioMcpClient : IMcpTransport
             process = runner.StartProcess(
                 spec.Args[0],
                 arguments,
-                workingDirectory: null,
+                workingDirectory: spec.Cwd,
                 environment: spec.Environment.Count == 0 ? null : spec.Environment);
         }
         catch (Exception ex)

@@ -86,6 +86,49 @@ public sealed class ToolLoopIntegrationTests
     }
 
     [Fact]
+    public async Task ToolLoop_EmitsMidTurnUsageUpdates_BeforeTurnEnds()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_usage", "shell", JsonSerializer.Serialize(new { command = "echo usage-mid-turn" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Done."));
+
+        await h.SendAsync(PromptJson(5, sid, "run echo and report usage"));
+        using var perm = await h.ReadUntilMethodAsync("session/request_permission");
+        await h.SendAsync(PermissionResponse(perm.RootElement.GetProperty("id").GetRawText(), "allow_once"));
+
+        var res = await h.ReadPromptResultAsync(5);
+        var usageIndices = res.Updates
+            .Select((u, i) => (Update: u, Index: i))
+            .Where(x => x.Update.GetProperty("sessionUpdate").GetString() == "usage_update")
+            .ToList();
+        var completedToolIndex = res.Updates
+            .Select((u, i) => (Update: u, Index: i))
+            .First(x =>
+                x.Update.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
+                x.Update.TryGetProperty("status", out var s) && s.GetString() == "completed")
+            .Index;
+
+        var answerIndex = res.Updates
+            .Select((u, i) => (Update: u, Index: i))
+            .First(x =>
+                x.Update.GetProperty("sessionUpdate").GetString() == "agent_message_chunk" &&
+                x.Update.GetProperty("content").GetProperty("text").GetString() == "Done.")
+            .Index;
+
+        Assert.True(usageIndices.Count >= 2, $"expected post-tool and post-step usage updates, got {usageIndices.Count}");
+        Assert.True(usageIndices[0].Index < completedToolIndex, "usage_update must arrive during the turn, before tool execution completes");
+        Assert.True(usageIndices[0].Index < answerIndex, "usage_update must arrive before the final answer of the turn");
+        foreach (var entry in usageIndices)
+        {
+            Assert.True(entry.Update.GetProperty("used").GetInt64() > 0);
+            Assert.True(entry.Update.GetProperty("size").GetInt64() > 0);
+        }
+    }
+
+    [Fact]
     public async Task ToolLoop_PermissionReject_ReturnsDeniedResultToModel()
     {
         await using var h = await RealAcpHarness.StartAsync();

@@ -1,0 +1,123 @@
+---
+tags: [feature-matrix, roadmap]
+---
+
+# 特性实现对照表（OpenCode v2 / omp / Orca ACP）
+
+状态标记：✅ 已实现并有测试/实测 · 🟡 部分实现（有已知缺口）· ⬜ 未实现（有计划）· ❌ 明确不做
+来源基线：配置/权限/工具 → OpenCode v2；上下文 → omp；协议 → ACP + Orca 自定义 ACP；会话 → 自定（omp v3 信封 + OpenCode Message/Part 分类）。草稿持续更新，最终状态以实测为准。
+
+## 1. 协议与交互入口
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| ACP over stdio（JSON-RPC 全双工 NDJSON，NativeAOT） | ✅ | `w8 acp` | T-0001 |
+| `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` | ✅ | Orca 方言已适配 | T-0001 |
+| `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always` | T-0010 |
+| Orca 自定义 ACP agent 注册（`customAcpAgents`，不再借壳 omp） | 🟡 | 服务端 schema 已确认；实机注册/黄金帧待验证 | T-0001 |
+| omp 借壳模式（argv `--plugin-dir` 等、`_session/steering`、`planEndsReply`） | ❌ | 退役，待清理残留代码/文档 | T-0028 |
+| 流式 `compaction_update` / `compaction_summary_chunk` | ✅ | 对应 omp `qwC` 回执 | T-0014 |
+| 实时 `usage_update`（回合中按模型 step/工具结果/compaction 推送，Orca 即时刷新 `context.usage`） | ✅ | 值不变去重；`used` 含 cache；窗口取 `ContextWindow` | T-0037 |
+| `_session/steering` live steering | ❌ | 仅 omp 方言需要；通用 ACP 用 `session/cancel` + 新 prompt | T-0028 |
+| `w8 serve`（HTTP/SSE 入口：`POST /rpc` + `GET /events`，loopback + bearer） | ⬜ | 已记入后续计划 | T-0020 |
+| `w8 mcp`（把 WAIT 套成 MCP server） | ❌ | 用户否决：agent 宿主已有 MCP | — |
+| ACP Registry 打包 / 跨平台入口 | ⬜ | v1 | T-0016 |
+
+## 2. 模型与 Provider
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| `openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai` SSE 客户端 | ✅ | `Providers/*` | T-0003 |
+| `ModelRouter` 多 provider/模型选择、`x-session-affinity`、`auth:none`、`{env:}` 替换 | ✅ | | T-0003 |
+| omp/Magpie 配置只读兼容层（Completions 路径） | ✅ | `AUTO` 别名、`{env:}` | T-0002 |
+| 请求 `max_tokens` 适配剩余窗口（下限 1024） | ✅ | `Providers/OutputBudget.cs` | T-0023 |
+| Provider 错误分类（认证/限流/上下文溢出/可重试） | ✅ | `Providers/ProviderErrors.cs` | T-0023 |
+| 流式 thinking/reasoning、tool call 增量、usage 采集 | ✅ | 四协议各自映射 | T-0003 |
+| Anthropic/Google 默认 baseUrl 自动补 `/v1/messages`、`/v1beta` | ✅ | | T-0003 |
+| provider 失败自动重试/退避 | ⬜ | 仅恢复路径（溢出/length）一次重试 | T-0026 |
+| provider/model/agents 配置形状对齐 OpenCode v2（compatibility、variants、hidden） | ⬜ | | T-0032 |
+
+## 3. 工具
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| `read`（2000 行 / 50 KiB 分页 / 单行 2000 字符截断 / 目录列表 / 图片 / `local://` 溢出日志） | ✅ | 对齐 OpenCode v2 参数与默认 | T-0031 |
+| `write` / `edit`（`oldString`/`newString`/`replaceAll`，保留 snake 别名） | ✅ | 精确字符串替换，无模糊匹配 | T-0031 |
+| `glob`（`pattern`/`path`/`hidden`/`limit`，独立权限 action） | ✅ | | T-0031 |
+| `grep`（`pattern`/`path`/`include`/`context`/`literal`/`caseSensitive`/`limit`，独立权限 action） | ✅ | | T-0031 |
+| `shell`（一次性命令、`timeout`、`workdir`、Job Object 杀进程树） | ✅ | 不提供持久 shell 会话 | T-0031/T-0007 |
+| hashline / hash 编辑（omp read/edit 行哈希锚点） | ❌ | 用户明确不做；`edit` 只做精确替换 | — |
+| MCP 客户端（stdio + Streamable HTTP、三源去重、lazy 启动、空闲回收、`<server>/<tool>`） | ✅ | 离线 mock 测试；Magpie hub 实机调用待补 | T-0009 |
+| MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
+| code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
+| `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
+| 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
+| `todo` 工具 / 后台 task 工具 / `web_search` / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉） | — |
+| `wait://session/*` 只读会话选择器 | ⬜ | 供 read/grep 读历史会话 | T-0029 |
+
+## 4. 上下文管理（对标 omp）
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| L1 工具输出截断与溢出落盘（`local://N.log`、head/tail、行钳制、`max_lines`/`max_bytes`） | ✅ | `Context/ToolOutputTruncator.cs` | T-0011/T-0030 |
+| L2 图片缩放/转 JPEG/字节上限/逐出 | ✅ | WIC codec | T-0011 |
+| L3/L4 `CacheAwareGate` + `ReductionPlanner`（append-only reduction、thinking/tool 输出/图片/elide） | ✅ | | T-0011 |
+| Token 估算（ASCII/非 ASCII 启发式 + framing） | ✅ | 无 provider usage 锚定 | T-0011/T-0025 |
+| 自动阈值压缩 + 手动 `/compact [focus]` + `keepRecentTokens` | ✅ | | T-0014 |
+| 后台预摘要（80% 预警、下轮零模型接入） | ✅ | | T-0014 |
+| 压缩切点不拆 `tool_use`/`tool_result` + split-turn 双摘要 + 落盘前配对校验 | ✅ | `Context/CompactionPlanner.cs`；切点/配对/回退测试 | T-0022 |
+| 溢出/length 恢复、压缩进度门与冷却、摘要分窗折叠/`<previous-summary>`/输出上限、`<files>` 段 | ✅ | `Context/SummaryBuilder.cs` + `SessionRuntime` 恢复路径 | T-0026 |
+| provider usage 锚定估算 + 逐轮 supersede/useless 缓存后缀守卫（≤8k）+ 空闲 30min flush | ⬜ | | T-0025 |
+| shake 增强（fence/大入参折叠、相关性评分、16k/4k 预设）、`skill://` 读保护、idle compaction（200k/300s） | ⬜ | | T-0027 |
+| omp 专有上下文机制（`context_notes`/`new_context`/`history://full`/snapcompact/spotlight/remote/tree） | ❌ | 只搬机制不搬工具/路由 | — |
+
+## 5. 会话
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| JSONL v2（header/version/id/timestamp/cwd/title/model；消息 parts+usage+stopReason；model_change/title_change/model_usage；compaction firstKeptEntryId；blob 外置 sha256） | ✅ | `SessionStore` + `SessionBlobStore` | T-0033 |
+| v1 既有会话读取兼容 | ✅ | `LegacySessionLogEntry` | T-0033 |
+| append-only reduction 重放 + 不变量校验 | ✅ | `ReductionReplayer` | T-0004 |
+| 压缩后视图重建（`BuildRawMessages` 应用最新 compaction） | ✅ | | T-0033 |
+| `w8 session list/show/export [--json]` 与 `wait://session/current` | ⬜ | | T-0029 |
+| 会话锁文件（防并行写冲突/stale 锁清理） | ⬜ | | T-0034/T-0035 |
+| `w8 session rename/rm/prune/check/search`（`.trash/` 软删、`--purge`/`--dry-run`/`--yes`、retention、孤儿 logs/blobs、`check --fix`→`.corrupt/`） | ⬜ | | T-0034 |
+| 崩溃/宿主退出韧性（`tool_execution_start`/`session_exit` 条目、未完成 turn 修复、有界优雅退出、stdout 断管不崩、后台服务不离线） | ⬜ | | T-0035 |
+| omp 会话 JSONL 导出 | ❌ | 已退役（v2 方案取代） | T-0033 |
+| 会话树/分支（branch/fork） | ❌ | v0 不提供 | — |
+
+## 6. 配置与权限
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| JSONC 配置分层合并、`{env:}` 替换、`config dump/schema`、只读兼容层 | ✅ | | T-0002 |
+| 权限 last-match-wins 合并顺序（base→user→project→overlay→agent→managed）、`*`/`?` 整值匹配、shell 尾随 ` *`、`~`/`$HOME` 展开 | ✅ | | T-0030 |
+| OpenCode 基础策略（`*/* allow`、`read *.env ask`、`*.env.example allow`） | ✅ | 默认行为由 ask 变为 allow；`max_lines` 已接入截断 | T-0030 |
+| MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | catalog timeout 接受但暂忽略；stdio cwd 已传 | T-0030 |
+| compaction 键映射（`auto`/`background`/`buffer`/`keep.tokens`/`reserved`）、tool_output（`max_lines`/`max_bytes`） | ✅ | | T-0030 |
+| 文件搜索顺序（直接文件远→近、`.wait` 目录远→近、用户级、managed） | ✅ | | T-0030 |
+| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030 |
+| 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
+| 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
+| commands/skills/agents/providers 配置形状对齐 OpenCode v2 | ⬜ | | T-0032 |
+
+## 7. CLI / 运维 / 平台
+
+| 特性 | 状态 | 说明 | 任务 |
+|---|---|---|---|
+| `w8 acp` / `w8 config dump|schema` / `w8 doctor` / `w8 memory [--json]` / `w8 bench` | ✅ | | T-0005/T-0015 |
+| `scripts/verify.ps1`（测试 + AOT 发布告警白名单 + 冒烟） | ✅ | | T-0019 |
+| NativeAOT win-x64 单文件发布（`out/win-x64/w8.exe`） | ✅ | 仅 Jint 内部 5 条 IL 告警（白名单），Wait.Cli 自身 0 告警 | T-0019 |
+| 内存基准四场景（idle/text/images/codemode，预算 40/200/120/30 MB） | ✅ | EXP-0001 实测全过 | T-0015 |
+| Win32 原语（Job Object 进程树、原子写、WIC 缩放、ManagedSearchEngine） | ✅ | `[DllImport]` + COM vtable；AOT 通过 | T-0007 |
+| 跨平台（Unix setsid/killpg/rename/图片编解码、X11/Wayland 无关） | ⬜ | v1 | T-0016 |
+| 按需 C++ 核心（C ABI，仅当基准超标） | ⬜ | 条件触发 | T-0008 |
+| `LICENSE` 定稿 | ⬜ | 待用户决定许可证 | T-0019 |
+
+## 8. 来源与任务索引
+
+- 对标基线：[benchmark-targets](./memory/benchmark-targets.md)（OpenCode v2 / omp / 会话格式）
+- omp 上下文对照：[omp-context-comparison](./research/omp-context-comparison.md)、[port-omp-context](./plans/port-omp-context.md)
+- 会话管理：[session-management](./plans/session-management.md)
+- 韧性与矩阵：[resilience-and-feature-matrix](./plans/resilience-and-feature-matrix.md)
+- 任务清单：`./tmp/TASKS.md`

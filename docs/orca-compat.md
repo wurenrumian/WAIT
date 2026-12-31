@@ -123,3 +123,4 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 2. `session/new` 返回的 `models` 在 Orca 模型下拉框的渲染与切换（自定义 ACP 走 `session/set_model`）。
 3. omp 回退路径：权限模式切换对 omp 壳的实际影响、`session/request_permission` 挂起期间 Cancel 的双工取消。
 4. 自定义 ACP agent 是否可用于子代理/automations（源码提示 non-bot automation 有限制）。
+- **`usage_update` 实时上下文用量**：w8 在 `session/new`/`session/load` 后、每个 prompt 开始、每次模型流结束（provider usage 锚定 `input + cacheRead + cacheWrite + output`）、每个工具结果落盘后（估算视图 + 工具 schema）、compaction 完成后主动发 `session/update` `{sessionUpdate:"usage_update", used, size}`（值不变不重复）；Orca 后端收到即翻成 `context.usage` 实时刷新，不依赖 `session/prompt` 返回。

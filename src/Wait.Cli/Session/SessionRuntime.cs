@@ -53,6 +53,11 @@ public sealed class SessionRuntime : IAsyncDisposable
     private DateTimeOffset? _lastReductionAt;
     private long _lastInputTokens;
     private long _lastOutputTokens;
+    private long _lastCacheReadTokens;
+    private long _lastCacheWriteTokens;
+    private long _lastSentUsageUsed = -1;
+    private long _lastSentUsageSize = -1;
+    private long _toolsEstimateTokens = -1;
     private long _estimatedTokens;
     private int _stepCounter;
     private int _subCallCounter;
@@ -265,6 +270,7 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         _store.AppendUserMessage(promptText, ToSessionImages(promptImages));
         _estimatedTokens += TokenEstimator.Estimate(promptText) + promptImages.Count * 1024;
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
         // Slash commands are handled locally and never reach the model.
         if (promptText.StartsWith('/'))
@@ -484,6 +490,11 @@ public sealed class SessionRuntime : IAsyncDisposable
                     ? "Nothing to shake."
                     : $"Shaken: saved {Math.Max(0, before - after)} tokens ({planned.Count} reductions). Estimated context: {after} tokens.",
                 ct).ConfigureAwait(false);
+            if (planned.Count > 0)
+            {
+                await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+            }
+
             return "end_turn";
         }
 
@@ -594,6 +605,10 @@ public sealed class SessionRuntime : IAsyncDisposable
                 calls.Clear();
                 turnUsage = new SessionUsage();
                 stopReason = "end_turn";
+                _lastInputTokens = 0;
+                _lastOutputTokens = 0;
+                _lastCacheReadTokens = 0;
+                _lastCacheWriteTokens = 0;
 
                 var view = BuildViewMessagesWithImages();
                 var request = new ModelRequest(
@@ -647,6 +662,8 @@ public sealed class SessionRuntime : IAsyncDisposable
                                 _lastOutputTokens = usage.OutputTokens;
                                 var cacheRead = usage.CacheReadTokens ?? 0;
                                 var cacheWrite = usage.CacheWriteTokens ?? 0;
+                                _lastCacheReadTokens = cacheRead;
+                                _lastCacheWriteTokens = cacheWrite;
                                 turnUsage = new SessionUsage
                                 {
                                     Input = usage.InputTokens,
@@ -763,6 +780,7 @@ public sealed class SessionRuntime : IAsyncDisposable
                 model: model.Id);
 
             _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+            await SendUsageUpdateAsync(ct, useEstimate: false).ConfigureAwait(false);
 
             if (toolCalls.Count == 0)
             {
@@ -869,7 +887,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
             "read" => "read",
             "edit" => "edit",
-            "shell" => "execute",
+            "shell" or "execute" => "execute",
             "mcp" => "other",
             _ => "other",
         };
@@ -891,17 +909,73 @@ public sealed class SessionRuntime : IAsyncDisposable
         var action = tool.PermissionAction;
         var resource = tool.PermissionResource(args, Cwd);
         var permissionCall = new AcpPermissionToolCall(call.CallId, title, kind, "pending", rawInput);
+        var permAction = action;
+        var permResource = resource;
 
         PermissionOutcomeKind outcome;
         try
         {
-            outcome = await _permissions.AuthorizeAsync(
-                action,
-                resource,
-                call.Name,
-                permissionCall,
-                (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
-                ct).ConfigureAwait(false);
+            if (action is "read" or "edit")
+            {
+                var external = _permissions.CheckExternalDirectory(resource, Cwd);
+                if (external != PermissionEffect.Allow)
+                {
+                    var fullPath = resource;
+                    if (!resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            fullPath = Path.GetFullPath(Path.Combine(Cwd, resource));
+                        }
+                        catch (Exception)
+                        {
+                            fullPath = resource;
+                        }
+                    }
+
+                    permAction = "external_directory";
+                    permResource = fullPath;
+                    outcome = await _permissions.AuthorizeAsync(
+                        permAction,
+                        permResource,
+                        call.Name,
+                        permissionCall,
+                        (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                        ct).ConfigureAwait(false);
+                    if (outcome == PermissionOutcomeKind.Allow)
+                    {
+                        permAction = action;
+                        permResource = resource;
+                        outcome = await _permissions.AuthorizeAsync(
+                            action,
+                            resource,
+                            call.Name,
+                            permissionCall,
+                            (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                            ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    outcome = await _permissions.AuthorizeAsync(
+                        action,
+                        resource,
+                        call.Name,
+                        permissionCall,
+                        (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                        ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                outcome = await _permissions.AuthorizeAsync(
+                    action,
+                    resource,
+                    call.Name,
+                    permissionCall,
+                    (req, token) => _manager.RequestPermissionAsync(SessionId, req, token),
+                    ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -917,7 +991,7 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         if (outcome == PermissionOutcomeKind.Deny)
         {
-            await CompleteToolCallAsync(call, $"Permission denied: {action} {resource}", isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
+            await CompleteToolCallAsync(call, $"Permission denied: {permAction} {permResource}", isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
             return;
         }
 
@@ -973,7 +1047,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             return new ToolResult($"Invalid arguments JSON for MCP tool '{fullName}': {ex.Message}", IsError: true);
         }
 
-        if (!_registry.TryGet(fullName, out var tool) || tool.PermissionAction != "mcp")
+        if (!_registry.TryGet(fullName, out var tool) || tool is not IMcpTool)
         {
             return new ToolResult($"Unknown MCP tool: {fullName}", IsError: true);
         }
@@ -981,6 +1055,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         var subCallId = $"call_{Interlocked.Increment(ref _subCallCounter)}";
         var title = $"mcp: {fullName}";
         var resource = tool.PermissionResource(args, Cwd);
+        var subAction = tool.PermissionAction;
 
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "tool_call",
@@ -995,7 +1070,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         try
         {
             outcome = await _permissions.AuthorizeAsync(
-                "mcp",
+                subAction,
                 resource,
                 fullName,
                 permissionCall,
@@ -1092,6 +1167,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         CancellationToken ct)
     {
         _store.AppendToolResult(call.CallId, call.Name, output, isError, ToSessionImages(images));
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "tool_call_update",
@@ -1205,6 +1281,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
             _lastReductionAt = DateTimeOffset.UtcNow;
             _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
+            await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
         }
 
         await Task.CompletedTask;
@@ -1748,6 +1825,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             CompactionId: compactionId,
             Status: "completed",
             Summary: [new AcpCompactionSummaryEntry("text", cache.SummaryText)]), ct).ConfigureAwait(false);
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
         return new CompactionOutcome(true, null, null);
     }
 
@@ -1888,6 +1966,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             CompactionId: compactionId,
             Status: "completed",
             Summary: [new AcpCompactionSummaryEntry("text", finalSummary)]), ct).ConfigureAwait(false);
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
         if (manual)
         {
@@ -2083,16 +2162,42 @@ public sealed class SessionRuntime : IAsyncDisposable
         }
     }
 
-    private async Task SendUsageUpdateAsync(CancellationToken ct)
+    /// <summary>Push the current context usage estimate (used by session/new and session/load snapshots).</summary>
+    public Task SendUsageSnapshotAsync(CancellationToken ct) =>
+        SendUsageUpdateAsync(ct, useEstimate: true);
+
+    private async Task SendUsageUpdateAsync(CancellationToken ct, bool useEstimate = false)
     {
         var window = _model?.ContextWindow ?? 200_000;
-        var used = _lastInputTokens > 0 || _lastOutputTokens > 0
-            ? _lastInputTokens + _lastOutputTokens
-            : TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
+        var hasReportedUsage = _lastInputTokens > 0 || _lastOutputTokens > 0 || _lastCacheReadTokens > 0 || _lastCacheWriteTokens > 0;
+        long used;
+        if (!useEstimate && hasReportedUsage)
+        {
+            used = _lastInputTokens + _lastOutputTokens + _lastCacheReadTokens + _lastCacheWriteTokens;
+        }
+        else
+        {
+            if (_toolsEstimateTokens < 0)
+            {
+                _toolsEstimateTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
+            }
+
+            used = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt) + _toolsEstimateTokens;
+        }
+
+        used = Math.Max(0, used);
+        var size = Math.Max(1, window);
+        if (used == _lastSentUsageUsed && size == _lastSentUsageSize)
+        {
+            return;
+        }
+
+        _lastSentUsageUsed = used;
+        _lastSentUsageSize = size;
         await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "usage_update",
-            Used: Math.Max(0, used),
-            Size: Math.Max(1, window)), ct).ConfigureAwait(false);
+            Used: used,
+            Size: size), ct).ConfigureAwait(false);
     }
 
     private async Task SendTitleIfNeededAsync(string userPrompt, CancellationToken ct)

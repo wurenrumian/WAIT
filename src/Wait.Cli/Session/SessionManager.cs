@@ -212,6 +212,14 @@ public sealed class SessionManager : IAsyncDisposable
             req?.McpServers ?? [],
             ct).ConfigureAwait(false);
         _runtimes[runtime.SessionId] = runtime;
+        try
+        {
+            await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _trace.Log("warn", $"usage_update failed: {ex.Message}");
+        }
 
         _trace.Log(
             "session",
@@ -259,6 +267,14 @@ public sealed class SessionManager : IAsyncDisposable
             req.McpServers ?? [],
             ct).ConfigureAwait(false);
         _runtimes[runtime.SessionId] = runtime;
+        try
+        {
+            await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _trace.Log("warn", $"usage_update failed: {ex.Message}");
+        }
 
         var available = BuildAvailableModels(runtime.Catalog);
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();

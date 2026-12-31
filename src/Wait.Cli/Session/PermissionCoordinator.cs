@@ -26,6 +26,10 @@ public sealed class PermissionCoordinator
         _engine = engine;
     }
 
+    /// <summary>OpenCode-style external_directory check for read/edit paths outside the session cwd.</summary>
+    public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null) =>
+        _engine.CheckExternalDirectory(path, cwd, worktreeRoot);
+
     private static string CacheKey(string action, string toolName) => action + "\u0000" + toolName;
 
     public async Task<PermissionOutcomeKind> AuthorizeAsync(

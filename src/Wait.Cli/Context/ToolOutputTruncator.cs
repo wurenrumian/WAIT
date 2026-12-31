@@ -20,6 +20,7 @@ public sealed class ToolOutputTruncator
 {
     private readonly int _maxLineChars;
     private readonly int _inlineMaxBytes;
+    private readonly int _maxLines;
     private readonly int _headBytes;
     private readonly int _tailBytes;
     private readonly int _tailLines;
@@ -32,6 +33,7 @@ public sealed class ToolOutputTruncator
 
         _maxLineChars = options.MaxLineChars > 0 ? options.MaxLineChars : int.MaxValue;
         _inlineMaxBytes = Math.Max(0, options.InlineMaxBytes);
+        _maxLines = options.MaxLines > 0 ? options.MaxLines : int.MaxValue;
         _headBytes = Math.Max(0, options.HeadBytes);
         _tailBytes = Math.Max(0, options.TailBytes);
         _tailLines = Math.Max(0, options.TailLines);
@@ -50,8 +52,8 @@ public sealed class ToolOutputTruncator
         var originalBytes = bytes.LongLength;
         var clamped = ClampLines(rawOutput, _maxLineChars);
 
-        // Fits inline: only per-line clamping applies.
-        if (bytes.Length <= _inlineMaxBytes)
+        // Fits inline: only per-line clamping applies (byte and line ceilings).
+        if (bytes.Length <= _inlineMaxBytes && CountLines(rawOutput) <= _maxLines)
         {
             return new TruncatedOutput(
                 clamped,
@@ -91,6 +93,20 @@ public sealed class ToolOutputTruncator
             originalBytes,
             tokensBefore,
             TokenEstimator.Estimate(inline));
+    }
+
+    private static int CountLines(string text)
+    {
+        var lines = 1;
+        foreach (var ch in text)
+        {
+            if (ch == '\n')
+            {
+                lines++;
+            }
+        }
+
+        return lines;
     }
 
     private static int ComputeHeadEnd(byte[] bytes, int headBytes)
