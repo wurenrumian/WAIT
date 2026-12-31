@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Wait.Cli.Dialect;
 using Xunit;
@@ -61,6 +62,33 @@ public sealed class OrcaAcpDialectTests
         Assert.True(match.Success, $"Reply failed qwC regex: {reply}");
         Assert.Equal("180000", match.Groups[1].Value);
         Assert.Equal("24000", match.Groups[2].Value);
+    }
+
+    [Fact]
+    public void FormatContextReport_UnderNonEnglishCulture_UsesInvariantDigits()
+    {
+        var original = CultureInfo.CurrentCulture;
+        var originalUi = CultureInfo.CurrentUICulture;
+        try
+        {
+            var weird = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+            weird.NumberFormat.NegativeSign = "~";
+            weird.NumberFormat.PositiveSign = "+";
+            CultureInfo.CurrentCulture = weird;
+            CultureInfo.CurrentUICulture = weird;
+
+            var report = _dialect.FormatContextReport(200_000, [new ContextCategory("Messages", 20_000)]);
+            Assert.Contains("Context window: 200000 tokens (10% used)", report, StringComparison.Ordinal);
+            Assert.Contains(" 10% 20000 tokens", report, StringComparison.Ordinal);
+
+            var compaction = _dialect.FormatCompactionComplete(-180_000, -24_000, "Compacted.");
+            Assert.Contains("Tokens: -180000 -> -24000 ", compaction, StringComparison.Ordinal);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+            CultureInfo.CurrentUICulture = originalUi;
+        }
     }
 
     [Fact]

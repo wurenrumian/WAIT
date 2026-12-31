@@ -440,4 +440,106 @@ public sealed class SessionCommandTests : IDisposable
 
         Assert.Equal(2, Run(["search", "--root", SessionsRoot]).Exit);
     }
+
+    [Fact]
+    public void PruneJson_WithoutYes_DoesNotPolluteStdoutWithPrompt()
+    {
+        var cwd = Cwd("prune-json");
+        var oldFile = CreateSession(cwd, "s-old-json");
+        File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddDays(-40));
+
+        var result = Run(
+            ["prune", "--json", "--root", SessionsRoot, "--retention-days", "30"],
+            stdin: new StringReader("n\n"),
+            interactive: true);
+
+        Assert.Equal(2, result.Exit);
+        Assert.Contains("--yes", result.Err);
+        Assert.DoesNotContain("[y/N]", result.Out);
+        using (var doc = JsonDocument.Parse(result.Out))
+        {
+            Assert.False(doc.RootElement.GetProperty("dryRun").GetBoolean());
+            Assert.Equal(1, doc.RootElement.GetProperty("actions").GetArrayLength());
+        }
+
+        Assert.True(File.Exists(oldFile));
+    }
+
+    [Fact]
+    public void PruneInteractivePrompt_WritesToStderrNotStdout()
+    {
+        var cwd = Cwd("prune-prompt");
+        var oldFile = CreateSession(cwd, "s-old-prompt");
+        File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddDays(-40));
+
+        var result = Run(
+            ["prune", "--root", SessionsRoot, "--retention-days", "30"],
+            stdin: new StringReader("n\n"),
+            interactive: true);
+
+        Assert.Equal(1, result.Exit);
+        Assert.Contains("[y/N]", result.Err);
+        Assert.DoesNotContain("[y/N]", result.Out);
+        Assert.True(File.Exists(oldFile));
+    }
+
+    [Fact]
+    public void Export_AtomicWrite_LeavesNoTempFiles_AndOverwritesAtomically()
+    {
+        var cwd = Cwd("export-atomic");
+        CreateSession(cwd, "s-atomic", store => store.AppendUserMessage("atomic content"));
+        var outDir = Path.Combine(_root, "atomic-out");
+        var outFile = Path.Combine(outDir, "export.json");
+
+        var first = Run(["export", "s-atomic", "--output", outFile, "--root", SessionsRoot]);
+        Assert.Equal(0, first.Exit);
+        Assert.True(File.Exists(outFile));
+        Assert.Empty(Directory.GetFiles(outDir, "*.tmp"));
+
+        File.WriteAllText(outFile, "stale");
+        var second = Run(["export", "s-atomic", "--output", outFile, "--root", SessionsRoot]);
+        Assert.Equal(0, second.Exit);
+        Assert.Contains("atomic content", File.ReadAllText(outFile));
+        Assert.Empty(Directory.GetFiles(outDir, "*.tmp"));
+
+        var destDir = Path.Combine(_root, "atomic-dir");
+        Directory.CreateDirectory(destDir);
+        var failed = Run(["export", "s-atomic", "--output", destDir, "--root", SessionsRoot]);
+        Assert.Equal(1, failed.Exit);
+        Assert.Contains("Failed to write export file", failed.Err);
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+    }
+
+    [Fact]
+    public void Search_SubcommandHelpFlag_IsNotHijackedByTopLevelHelp()
+    {
+        var cwd = Cwd("search-help");
+        CreateSession(cwd, "s-help", store => store.AppendUserMessage("hello"));
+
+        var result = Run(["search", "-h", "--json", "--root", SessionsRoot]);
+
+        Assert.Equal(0, result.Exit);
+        Assert.DoesNotContain("Usage:", result.Out);
+        using var doc = JsonDocument.Parse(result.Out);
+        Assert.Equal("-h", doc.RootElement.GetProperty("query").GetString());
+    }
+
+    [Fact]
+    public void Search_CwdFlag_DoesNotSwallowPositionalQuery()
+    {
+        var cwd = Directory.GetCurrentDirectory();
+        using (var store = SessionStore.Create(SessionsRoot, cwd, sessionId: "s-cwd-query", model: "fake/model"))
+        {
+            store.AppendUserMessage("needle in current cwd");
+        }
+
+        var result = Run(["search", "--cwd", "needle", "--json", "--root", SessionsRoot]);
+
+        Assert.Equal(0, result.Exit);
+        using var doc = JsonDocument.Parse(result.Out);
+        Assert.Equal("needle", doc.RootElement.GetProperty("query").GetString());
+        var hits = doc.RootElement.GetProperty("hits");
+        Assert.Equal(1, hits.GetArrayLength());
+        Assert.Equal("s-cwd-query", hits[0].GetProperty("id").GetString());
+    }
 }
