@@ -369,7 +369,7 @@ public sealed partial class SessionRuntime
         IReadOnlyList<ToolLocation>? locations = null,
         IReadOnlyList<ToolDiff>? diffs = null)
     {
-        _store.AppendToolResult(call.CallId, call.Name, output, isError, ToSessionImages(images));
+        _store.AppendToolResult(call.CallId, call.Name, output, isError, images);
         _pendingToolCalls.TryRemove(call.CallId, out _);
         MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);

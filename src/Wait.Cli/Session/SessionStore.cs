@@ -1,8 +1,8 @@
-using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Providers;
+using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
@@ -32,6 +32,9 @@ public sealed partial class SessionStore : IDisposable
     private long _version;
     private ChatMessage[]? _rawMessagesCache;
     private long _rawMessagesCacheVersion = -1;
+    private FileStream? _writeStream;
+    private PooledByteBufferWriter? _writeBuffer;
+    private Utf8JsonWriter? _writeWriter;
 
     private SessionStore(
         string sessionDirectory,
@@ -40,7 +43,8 @@ public sealed partial class SessionStore : IDisposable
         List<SessionLogEntry> entries,
         List<string> loadWarnings,
         bool needsLineBreak,
-        Dictionary<string, byte[]>? legacyBlobs)
+        Dictionary<string, byte[]>? legacyBlobs,
+        FileStream? writeStream)
     {
         SessionDirectory = sessionDirectory;
         LogsDirectory = Path.Combine(sessionDirectory, "logs");
@@ -73,6 +77,7 @@ public sealed partial class SessionStore : IDisposable
         }
 
         _needsLineBreak = needsLineBreak;
+        _writeStream = writeStream;
     }
 
     /// <summary>File stem: &lt;yyyyMMdd-HHmmss&gt;_&lt;8 hex&gt; (or the explicit id passed to Create).</summary>
@@ -127,6 +132,26 @@ public sealed partial class SessionStore : IDisposable
             new SessionPart { Type = "text", Text = text },
         };
         AppendImageParts(content, images);
+        return AppendUserEntry(text, content);
+    }
+
+    /// <summary>
+    /// Appends a user message from raw image parts, writing their bytes straight to the blob store
+    /// without a base64 round-trip.
+    /// </summary>
+    public string AppendUserMessage(string text, IReadOnlyList<ImagePart>? images)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var content = new List<SessionPart>(1 + (images?.Count ?? 0))
+        {
+            new SessionPart { Type = "text", Text = text },
+        };
+        AppendImageParts(content, images);
+        return AppendUserEntry(text, content);
+    }
+
+    private string AppendUserEntry(string text, List<SessionPart> content)
+    {
         var entry = new SessionLogEntry
         {
             Type = SessionEventTypes.Message,
@@ -208,6 +233,38 @@ public sealed partial class SessionStore : IDisposable
             new SessionPart { Type = "text", Text = output },
         };
         AppendImageParts(content, images);
+        return AppendToolResultEntry(callId, toolName, output, isError, content);
+    }
+
+    /// <summary>
+    /// Appends a tool result from raw image parts, writing their bytes straight to the blob store
+    /// without a base64 round-trip.
+    /// </summary>
+    public string AppendToolResult(
+        string callId,
+        string toolName,
+        string output,
+        bool isError,
+        IReadOnlyList<ImagePart>? images)
+    {
+        ArgumentNullException.ThrowIfNull(callId);
+        ArgumentNullException.ThrowIfNull(toolName);
+        ArgumentNullException.ThrowIfNull(output);
+        var content = new List<SessionPart>(1 + (images?.Count ?? 0))
+        {
+            new SessionPart { Type = "text", Text = output },
+        };
+        AppendImageParts(content, images);
+        return AppendToolResultEntry(callId, toolName, output, isError, content);
+    }
+
+    private string AppendToolResultEntry(
+        string callId,
+        string toolName,
+        string output,
+        bool isError,
+        List<SessionPart> content)
+    {
         var entry = new SessionLogEntry
         {
             Type = SessionEventTypes.Message,
@@ -425,8 +482,15 @@ public sealed partial class SessionStore : IDisposable
 
             try
             {
-                using var fs = new FileStream(FilePath, FileMode.Open, FileAccess.Write, FileShare.Read);
-                fs.Flush(flushToDisk: true);
+                if (_writeStream is { } stream)
+                {
+                    stream.Flush(flushToDisk: true);
+                }
+                else
+                {
+                    using var fs = new FileStream(FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    fs.Flush(flushToDisk: true);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -438,7 +502,17 @@ public sealed partial class SessionStore : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
+            _writeWriter?.Dispose();
+            _writeWriter = null;
+            _writeBuffer?.Dispose();
+            _writeBuffer = null;
+            CloseWriteStreamLocked();
         }
     }
 
@@ -474,31 +548,72 @@ public sealed partial class SessionStore : IDisposable
 
     private void WriteEntryLineLocked(SessionLogEntry entry, bool flushToDisk = false)
     {
-        var lineBytes = entry.Type switch
+        var buffer = _writeBuffer ??= new PooledByteBufferWriter(1024);
+        var writer = _writeWriter ??= new Utf8JsonWriter(buffer);
+        buffer.Clear();
+        writer.Reset(buffer);
+        switch (entry.Type)
         {
-            SessionEventTypes.ModelChange => SerializeModelChangeEntry(entry),
-            SessionEventTypes.Compaction => SerializeCompactionEntry(entry),
-            SessionEventTypes.ToolExecutionStart => SerializeToolExecutionStartEntry(entry),
-            SessionEventTypes.SessionExit => SerializeSessionExitEntry(entry),
-            _ => Utf8NoBom.GetBytes(JsonSerializer.Serialize(entry, SessionJsonContext.Default.SessionLogEntry)),
-        };
-        WriteLineBytesLocked(lineBytes, flushToDisk);
+            case SessionEventTypes.ModelChange:
+                WriteModelChangeEntry(writer, entry);
+                break;
+            case SessionEventTypes.Compaction:
+                WriteCompactionEntry(writer, entry);
+                break;
+            case SessionEventTypes.ToolExecutionStart:
+                WriteToolExecutionStartEntry(writer, entry);
+                break;
+            case SessionEventTypes.SessionExit:
+                WriteSessionExitEntry(writer, entry);
+                break;
+            default:
+                JsonSerializer.Serialize(writer, entry, SessionJsonContext.Default.SessionLogEntry);
+                break;
+        }
+
+        writer.Flush();
+        WriteLineBytesLocked(buffer.WrittenSpan, flushToDisk);
     }
 
-    private void WriteLineBytesLocked(byte[] lineBytes, bool flushToDisk = false)
+    private FileStream EnsureWriteStreamLocked()
+        => _writeStream ??= new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
+
+    private void CloseWriteStreamLocked()
+    {
+        var stream = _writeStream;
+        _writeStream = null;
+        if (stream is null)
+        {
+            return;
+        }
+
+        try
+        {
+            stream.Dispose();
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    private void WriteLineBytesLocked(ReadOnlySpan<byte> lineBytes, bool flushToDisk = false)
     {
         try
         {
-            using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+            var stream = EnsureWriteStreamLocked();
             // Repair a missing trailing newline from a crash-truncated log before appending.
             if (_needsLineBreak)
             {
-                fs.WriteByte((byte)'\n');
+                stream.WriteByte((byte)'\n');
             }
 
-            fs.Write(lineBytes, 0, lineBytes.Length);
-            fs.WriteByte((byte)'\n');
-            fs.Flush(flushToDisk);
+            stream.Write(lineBytes);
+            stream.WriteByte((byte)'\n');
+            if (flushToDisk)
+            {
+                stream.Flush(flushToDisk: true);
+            }
+
             _needsLineBreak = false;
         }
         catch (IOException)
@@ -506,147 +621,124 @@ public sealed partial class SessionStore : IDisposable
             // A partial write may have left a bad line tail: separate the next append with a
             // leading newline instead of gluing it onto the truncated line.
             _needsLineBreak = true;
+            CloseWriteStreamLocked();
             throw;
         }
     }
 
-    private static byte[] SerializeModelChangeEntry(SessionLogEntry entry)
+    private static void WriteModelChangeEntry(Utf8JsonWriter writer, SessionLogEntry entry)
     {
-        var buffer = new ArrayBufferWriter<byte>(192);
-        using (var writer = new Utf8JsonWriter(buffer))
+        writer.WriteStartObject();
+        writer.WriteString("type", SessionEventTypes.ModelChange);
+        writer.WriteString("id", entry.Id);
+        WriteParentId(writer, entry.ParentId);
+        writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+        writer.WriteString("model", entry.Model);
+        if (entry.Effort is null)
         {
-            writer.WriteStartObject();
-            writer.WriteString("type", SessionEventTypes.ModelChange);
-            writer.WriteString("id", entry.Id);
-            WriteParentId(writer, entry.ParentId);
-            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
-            writer.WriteString("model", entry.Model);
-            if (entry.Effort is null)
-            {
-                writer.WriteNull("effort");
-            }
-            else
-            {
-                writer.WriteString("effort", entry.Effort);
-            }
-
-            writer.WriteEndObject();
+            writer.WriteNull("effort");
+        }
+        else
+        {
+            writer.WriteString("effort", entry.Effort);
         }
 
-        return buffer.WrittenSpan.ToArray();
+        writer.WriteEndObject();
     }
 
-    private static byte[] SerializeCompactionEntry(SessionLogEntry entry)
+    private static void WriteCompactionEntry(Utf8JsonWriter writer, SessionLogEntry entry)
     {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
+        writer.WriteStartObject();
+        writer.WriteString("type", SessionEventTypes.Compaction);
+        writer.WriteString("id", entry.Id);
+        WriteParentId(writer, entry.ParentId);
+        writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+        writer.WriteString("summary", entry.Summary ?? "");
+        if (entry.FirstKeptEntryId is null)
         {
-            writer.WriteStartObject();
-            writer.WriteString("type", SessionEventTypes.Compaction);
-            writer.WriteString("id", entry.Id);
-            WriteParentId(writer, entry.ParentId);
-            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
-            writer.WriteString("summary", entry.Summary ?? "");
-            if (entry.FirstKeptEntryId is null)
-            {
-                writer.WriteNull("firstKeptEntryId");
-            }
-            else
-            {
-                writer.WriteString("firstKeptEntryId", entry.FirstKeptEntryId);
-            }
-
-            if (entry.TargetEventIds is { Count: > 0 })
-            {
-                writer.WriteStartArray("targetEventIds");
-                foreach (var id in entry.TargetEventIds)
-                {
-                    writer.WriteStringValue(id);
-                }
-
-                writer.WriteEndArray();
-            }
-
-            if (entry.TokensBefore is { } tokensBefore)
-            {
-                writer.WriteNumber("tokensBefore", tokensBefore);
-            }
-
-            if (entry.TokensAfter is { } tokensAfter)
-            {
-                writer.WriteNumber("tokensAfter", tokensAfter);
-            }
-
-            writer.WriteString("method", entry.Method ?? "manual");
-            writer.WriteEndObject();
+            writer.WriteNull("firstKeptEntryId");
+        }
+        else
+        {
+            writer.WriteString("firstKeptEntryId", entry.FirstKeptEntryId);
         }
 
-        return buffer.WrittenSpan.ToArray();
+        if (entry.TargetEventIds is { Count: > 0 })
+        {
+            writer.WriteStartArray("targetEventIds");
+            foreach (var id in entry.TargetEventIds)
+            {
+                writer.WriteStringValue(id);
+            }
+
+            writer.WriteEndArray();
+        }
+
+        if (entry.TokensBefore is { } tokensBefore)
+        {
+            writer.WriteNumber("tokensBefore", tokensBefore);
+        }
+
+        if (entry.TokensAfter is { } tokensAfter)
+        {
+            writer.WriteNumber("tokensAfter", tokensAfter);
+        }
+
+        writer.WriteString("method", entry.Method ?? "manual");
+        writer.WriteEndObject();
     }
 
-    private static byte[] SerializeToolExecutionStartEntry(SessionLogEntry entry)
+    private static void WriteToolExecutionStartEntry(Utf8JsonWriter writer, SessionLogEntry entry)
     {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
+        writer.WriteStartObject();
+        writer.WriteString("type", SessionEventTypes.ToolExecutionStart);
+        writer.WriteString("id", entry.Id);
+        WriteParentId(writer, entry.ParentId);
+        writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+        writer.WriteString("toolCallId", entry.ToolCallId ?? "");
+        writer.WriteString("toolName", entry.ToolName ?? "");
+        writer.WriteString("startedAt", FormatIso(entry.StartedAt > 0 ? entry.StartedAt : entry.Timestamp));
+        if (entry.Args is { } args && (!string.IsNullOrEmpty(args.Command) || !string.IsNullOrEmpty(args.Path)))
         {
-            writer.WriteStartObject();
-            writer.WriteString("type", SessionEventTypes.ToolExecutionStart);
-            writer.WriteString("id", entry.Id);
-            WriteParentId(writer, entry.ParentId);
-            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
-            writer.WriteString("toolCallId", entry.ToolCallId ?? "");
-            writer.WriteString("toolName", entry.ToolName ?? "");
-            writer.WriteString("startedAt", FormatIso(entry.StartedAt > 0 ? entry.StartedAt : entry.Timestamp));
-            if (entry.Args is { } args && (!string.IsNullOrEmpty(args.Command) || !string.IsNullOrEmpty(args.Path)))
+            writer.WriteStartObject("args");
+            if (!string.IsNullOrEmpty(args.Command))
             {
-                writer.WriteStartObject("args");
-                if (!string.IsNullOrEmpty(args.Command))
-                {
-                    writer.WriteString("command", args.Command);
-                }
+                writer.WriteString("command", args.Command);
+            }
 
-                if (!string.IsNullOrEmpty(args.Path))
-                {
-                    writer.WriteString("path", args.Path);
-                }
-
-                writer.WriteEndObject();
+            if (!string.IsNullOrEmpty(args.Path))
+            {
+                writer.WriteString("path", args.Path);
             }
 
             writer.WriteEndObject();
         }
 
-        return buffer.WrittenSpan.ToArray();
+        writer.WriteEndObject();
     }
 
-    private static byte[] SerializeSessionExitEntry(SessionLogEntry entry)
+    private static void WriteSessionExitEntry(Utf8JsonWriter writer, SessionLogEntry entry)
     {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
+        writer.WriteStartObject();
+        writer.WriteString("type", SessionEventTypes.SessionExit);
+        writer.WriteString("id", entry.Id);
+        WriteParentId(writer, entry.ParentId);
+        writer.WriteString("timestamp", FormatIso(entry.Timestamp));
+        writer.WriteString("reason", string.IsNullOrWhiteSpace(entry.Reason) ? "normal" : entry.Reason);
+        writer.WriteString("kind", string.IsNullOrWhiteSpace(entry.Kind) ? "normal" : entry.Kind);
+        writer.WriteString("recordedAt", FormatIso(entry.RecordedAt > 0 ? entry.RecordedAt : entry.Timestamp));
+        if (entry.PendingToolCalls is { Count: > 0 })
         {
-            writer.WriteStartObject();
-            writer.WriteString("type", SessionEventTypes.SessionExit);
-            writer.WriteString("id", entry.Id);
-            WriteParentId(writer, entry.ParentId);
-            writer.WriteString("timestamp", FormatIso(entry.Timestamp));
-            writer.WriteString("reason", string.IsNullOrWhiteSpace(entry.Reason) ? "normal" : entry.Reason);
-            writer.WriteString("kind", string.IsNullOrWhiteSpace(entry.Kind) ? "normal" : entry.Kind);
-            writer.WriteString("recordedAt", FormatIso(entry.RecordedAt > 0 ? entry.RecordedAt : entry.Timestamp));
-            if (entry.PendingToolCalls is { Count: > 0 })
+            writer.WriteStartArray("pendingToolCalls");
+            foreach (var callId in entry.PendingToolCalls)
             {
-                writer.WriteStartArray("pendingToolCalls");
-                foreach (var callId in entry.PendingToolCalls)
-                {
-                    writer.WriteStringValue(callId);
-                }
-
-                writer.WriteEndArray();
+                writer.WriteStringValue(callId);
             }
 
-            writer.WriteEndObject();
+            writer.WriteEndArray();
         }
 
-        return buffer.WrittenSpan.ToArray();
+        writer.WriteEndObject();
     }
 
     private static void WriteParentId(Utf8JsonWriter writer, string? parentId)

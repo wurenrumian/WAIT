@@ -43,7 +43,7 @@ public sealed class SessionFormatV2Tests : IDisposable
     private static List<JsonElement> ReadLines(string path)
     {
         var result = new List<JsonElement>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in SessionTestFile.ReadAllLines(path))
         {
             if (line.Length == 0)
             {
@@ -321,7 +321,7 @@ public sealed class SessionFormatV2Tests : IDisposable
         Assert.Single(allRaw);
         Assert.Equal(allId, allRaw[0].Id);
         Assert.Contains("ALL-SUMMARY", Assert.Single(allRaw[0].Parts).ToString());
-        var allLine = File.ReadLines(all.FilePath).Last();
+        var allLine = SessionTestFile.ReadLines(all.FilePath).Last();
         using (var allDoc = JsonDocument.Parse(allLine))
         {
             Assert.Equal(JsonValueKind.Null, allDoc.RootElement.GetProperty("firstKeptEntryId").ValueKind);
@@ -339,6 +339,7 @@ public sealed class SessionFormatV2Tests : IDisposable
 
         using (var created = SessionStore.Create(sessionsRoot, cwd, sessionId: sessionId))
         {
+            created.Dispose();
             var lines = new List<string>
             {
                 JsonSerializer.Serialize(new
@@ -446,7 +447,7 @@ public sealed class SessionFormatV2Tests : IDisposable
 
         // Appending to a loaded v1 session writes v2 entries chained from the last legacy entry.
         reopened.AppendUserMessage("new v2 message");
-        var lastLine = File.ReadLines(reopened.FilePath).Last();
+        var lastLine = SessionTestFile.ReadLines(reopened.FilePath).Last();
         using (var doc = JsonDocument.Parse(lastLine))
         {
             Assert.Equal("message", doc.RootElement.GetProperty("type").GetString());
@@ -465,6 +466,7 @@ public sealed class SessionFormatV2Tests : IDisposable
 
         using (var created = SessionStore.Create(sessionsRoot, cwd, sessionId: sessionId))
         {
+            created.Dispose();
             var lines = new[]
             {
                 JsonSerializer.Serialize(new

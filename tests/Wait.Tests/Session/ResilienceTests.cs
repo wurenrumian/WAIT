@@ -41,7 +41,7 @@ public sealed class ResilienceTests : IDisposable
     private static List<JsonElement> ReadLines(string path)
     {
         var result = new List<JsonElement>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in SessionTestFile.ReadAllLines(path))
         {
             if (line.Length == 0)
             {

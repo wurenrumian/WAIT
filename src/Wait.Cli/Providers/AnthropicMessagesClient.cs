@@ -54,12 +54,12 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(sse.Data))
+            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
             {
                 continue;
             }
 
-            using var document = ProviderHttp.ParseSseJson(sse.Data, providerLabel);
+            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
@@ -308,7 +308,7 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
     private static void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
     {
-        var (system, messages) = BuildMessages(request);
+        var system = BuildSystemText(request);
         var maxTokens = ResolveMaxTokens(request, out var thinkingBudget);
 
         writer.WriteStartObject();
@@ -322,11 +322,7 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
 
         writer.WritePropertyName("messages");
         writer.WriteStartArray();
-        foreach (var message in messages)
-        {
-            WriteMessage(writer, message);
-        }
-
+        WriteMessages(writer, request.Messages);
         writer.WriteEndArray();
 
         if (request.Tools is { Count: > 0 })
@@ -358,6 +354,34 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         writer.WriteEndObject();
     }
 
+    private static string? BuildSystemText(ModelRequest request)
+    {
+        List<string>? parts = null;
+        if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
+        {
+            parts = [request.SystemPrompt];
+        }
+
+        foreach (var message in request.Messages)
+        {
+            if (message.Role != ChatRole.System)
+            {
+                continue;
+            }
+
+            var text = ProviderHttp.JoinText(message.Parts);
+            if (string.IsNullOrEmpty(text))
+            {
+                continue;
+            }
+
+            parts ??= [];
+            parts.Add(text);
+        }
+
+        return parts is null ? null : parts.Count == 1 ? parts[0] : string.Join("\n\n", parts);
+    }
+
     private static long ResolveMaxTokens(ModelRequest request, out long? thinkingBudget)
     {
         var maxTokens = ProviderHttp.ResolveMaxTokens(request) ?? 4096;
@@ -387,190 +411,181 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         return maxTokens;
     }
 
-    private static (string? System, List<AnthropicMessage> Messages) BuildMessages(ModelRequest request)
+    /// <summary>
+    /// Streams the message array directly into the request writer, merging consecutive same-role
+    /// turns without materializing intermediate block lists.
+    /// </summary>
+    private static void WriteMessages(Utf8JsonWriter writer, IReadOnlyList<ChatMessage> messages)
     {
-        var systemParts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
+        string? openRole = null;
+        foreach (var message in messages)
         {
-            systemParts.Add(request.SystemPrompt);
+            var role = message.Role switch
+            {
+                ChatRole.User or ChatRole.Tool => "user",
+                ChatRole.Assistant => "assistant",
+                _ => null,
+            };
+            if (role is null || !HasContent(message))
+            {
+                continue;
+            }
+
+            if (!string.Equals(openRole, role, StringComparison.Ordinal))
+            {
+                if (openRole is not null)
+                {
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
+                }
+
+                writer.WriteStartObject();
+                writer.WriteString("role", role);
+                writer.WritePropertyName("content");
+                writer.WriteStartArray();
+                openRole = role;
+            }
+
+            WriteBlocks(writer, message);
         }
 
-        var messages = new List<AnthropicMessage>();
-        foreach (var message in request.Messages)
+        if (openRole is not null)
         {
-            switch (message.Role)
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+    }
+
+    private static bool HasContent(ChatMessage message)
+    {
+        var isUser = message.Role == ChatRole.User;
+        if (message.Role is ChatRole.User or ChatRole.Tool)
+        {
+            foreach (var part in message.Parts)
             {
-                case ChatRole.System:
+                switch (part)
                 {
-                    var text = ProviderHttp.JoinText(message.Parts);
-                    if (!string.IsNullOrEmpty(text))
-                    {
-                        systemParts.Add(text);
-                    }
-
-                    break;
+                    case TextPart text when isUser && text.Text.Length > 0:
+                    case ImagePart when isUser:
+                    case ToolResultPart:
+                        return true;
                 }
+            }
 
-                case ChatRole.User:
-                case ChatRole.Tool:
+            return false;
+        }
+
+        if (message.Role == ChatRole.Assistant)
+        {
+            foreach (var part in message.Parts)
+            {
+                switch (part)
                 {
-                    var blocks = new List<AnthropicBlock>();
-                    foreach (var part in message.Parts)
-                    {
-                        switch (part)
-                        {
-                            case TextPart text when message.Role == ChatRole.User && text.Text.Length > 0:
-                                blocks.Add(new TextBlock(text.Text));
-                                break;
-                            case ImagePart image when message.Role == ChatRole.User:
-                                blocks.Add(new ImageBlock(image.MimeType, image.Data));
-                                break;
-                            case ToolResultPart result:
-                                blocks.Add(new ToolResultBlock(result.CallId, result.Content ?? string.Empty, result.IsError, result.Images));
-                                break;
-                        }
-                    }
-
-                    AddMessage(messages, "user", blocks);
-                    break;
-                }
-
-                case ChatRole.Assistant:
-                {
-                    var blocks = new List<AnthropicBlock>();
-                    foreach (var part in message.Parts)
-                    {
-                        switch (part)
-                        {
-                            case ThinkingPart thinking when !string.IsNullOrEmpty(thinking.EncryptedData):
-                                blocks.Add(new RedactedThinkingBlock(thinking.EncryptedData!));
-                                break;
-                            case ThinkingPart thinking when !string.IsNullOrEmpty(thinking.Signature):
-                                blocks.Add(new ThinkingBlock(thinking.Text ?? string.Empty, thinking.Signature!));
-                                break;
-                            case TextPart text when text.Text.Length > 0:
-                                blocks.Add(new TextBlock(text.Text));
-                                break;
-                            case ToolUsePart toolUse:
-                                blocks.Add(new ToolUseBlock(toolUse.CallId, toolUse.Name, toolUse.ArgumentsJson));
-                                break;
-                        }
-                    }
-
-                    AddMessage(messages, "assistant", blocks);
-                    break;
+                    case ThinkingPart encrypted when !string.IsNullOrEmpty(encrypted.EncryptedData):
+                    case ThinkingPart signed when !string.IsNullOrEmpty(signed.Signature):
+                    case TextPart text when text.Text.Length > 0:
+                    case ToolUsePart:
+                        return true;
                 }
             }
         }
 
-        var system = systemParts.Count switch
-        {
-            0 => null,
-            1 => systemParts[0],
-            _ => string.Join("\n\n", systemParts),
-        };
-        return (system, messages);
+        return false;
     }
 
-    private static void AddMessage(List<AnthropicMessage> messages, string role, List<AnthropicBlock> blocks)
+    private static void WriteBlocks(Utf8JsonWriter writer, ChatMessage message)
     {
-        if (blocks.Count == 0)
+        if (message.Role is ChatRole.User or ChatRole.Tool)
         {
+            var isUser = message.Role == ChatRole.User;
+            foreach (var part in message.Parts)
+            {
+                switch (part)
+                {
+                    case TextPart text when isUser && text.Text.Length > 0:
+                        WriteTextBlock(writer, text.Text);
+                        break;
+                    case ImagePart image when isUser:
+                        WriteImageBlock(writer, image.MimeType, image.Data);
+                        break;
+                    case ToolResultPart result:
+                        WriteToolResultBlock(writer, result);
+                        break;
+                }
+            }
+
             return;
         }
 
-        if (messages.Count > 0 && messages[^1].Role == role)
+        foreach (var part in message.Parts)
         {
-            messages[^1].Blocks.AddRange(blocks);
-        }
-        else
-        {
-            messages.Add(new AnthropicMessage(role, blocks));
-        }
-    }
-
-    private static void WriteMessage(Utf8JsonWriter writer, AnthropicMessage message)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("role", message.Role);
-        writer.WritePropertyName("content");
-        writer.WriteStartArray();
-        foreach (var block in message.Blocks)
-        {
-            switch (block)
+            switch (part)
             {
-                case TextBlock text:
-                    writer.WriteStartObject();
-                    writer.WriteString("type", "text");
-                    writer.WriteString("text", text.Text);
-                    writer.WriteEndObject();
+                case ThinkingPart encrypted when !string.IsNullOrEmpty(encrypted.EncryptedData):
+                    WriteRedactedThinking(writer, encrypted.EncryptedData!);
                     break;
-
-                case ImageBlock image:
-                    WriteImageBlock(writer, image.MimeType, image.Data);
-                    break;
-
-                case ThinkingBlock thinking:
+                case ThinkingPart signed when !string.IsNullOrEmpty(signed.Signature):
                     writer.WriteStartObject();
                     writer.WriteString("type", "thinking");
-                    writer.WriteString("thinking", thinking.Thinking);
-                    writer.WriteString("signature", thinking.Signature);
+                    writer.WriteString("thinking", signed.Text ?? string.Empty);
+                    writer.WriteString("signature", signed.Signature);
                     writer.WriteEndObject();
                     break;
-
-                case RedactedThinkingBlock redacted:
-                    WriteRedactedThinking(writer, redacted.EncryptedData);
+                case TextPart text when text.Text.Length > 0:
+                    WriteTextBlock(writer, text.Text);
                     break;
-
-                case ToolUseBlock toolUse:
+                case ToolUsePart toolUse:
                     writer.WriteStartObject();
                     writer.WriteString("type", "tool_use");
-                    writer.WriteString("id", toolUse.Id);
+                    writer.WriteString("id", toolUse.CallId);
                     writer.WriteString("name", toolUse.Name);
                     writer.WritePropertyName("input");
                     ProviderHttp.WriteToolInputObject(writer, toolUse.ArgumentsJson);
                     writer.WriteEndObject();
                     break;
-
-                case ToolResultBlock result:
-                    writer.WriteStartObject();
-                    writer.WriteString("type", "tool_result");
-                    writer.WriteString("tool_use_id", result.ToolUseId);
-                    if (result.Images is { Count: > 0 })
-                    {
-                        writer.WritePropertyName("content");
-                        writer.WriteStartArray();
-                        if (!string.IsNullOrEmpty(result.Content))
-                        {
-                            writer.WriteStartObject();
-                            writer.WriteString("type", "text");
-                            writer.WriteString("text", result.Content);
-                            writer.WriteEndObject();
-                        }
-
-                        foreach (var image in result.Images)
-                        {
-                            WriteImageBlock(writer, image.MimeType, image.Data);
-                        }
-
-                        writer.WriteEndArray();
-                    }
-                    else
-                    {
-                        writer.WriteString("content", result.Content);
-                    }
-
-                    if (result.IsError)
-                    {
-                        writer.WriteBoolean("is_error", true);
-                    }
-
-                    writer.WriteEndObject();
-                    break;
             }
         }
+    }
 
-        writer.WriteEndArray();
+    private static void WriteTextBlock(Utf8JsonWriter writer, string text)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("type", "text");
+        writer.WriteString("text", text);
+        writer.WriteEndObject();
+    }
+
+    private static void WriteToolResultBlock(Utf8JsonWriter writer, ToolResultPart result)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("type", "tool_result");
+        writer.WriteString("tool_use_id", result.CallId);
+        if (result.Images is { Count: > 0 })
+        {
+            writer.WritePropertyName("content");
+            writer.WriteStartArray();
+            if (!string.IsNullOrEmpty(result.Content))
+            {
+                WriteTextBlock(writer, result.Content);
+            }
+
+            foreach (var image in result.Images)
+            {
+                WriteImageBlock(writer, image.MimeType, image.Data);
+            }
+
+            writer.WriteEndArray();
+        }
+        else
+        {
+            writer.WriteString("content", result.Content);
+        }
+
+        if (result.IsError)
+        {
+            writer.WriteBoolean("is_error", true);
+        }
+
         writer.WriteEndObject();
     }
 
@@ -619,24 +634,8 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         writer.WriteStartObject("source");
         writer.WriteString("type", "base64");
         writer.WriteString("media_type", mimeType);
-        writer.WriteString("data", Convert.ToBase64String(data));
+        writer.WriteBase64String("data", data);
         writer.WriteEndObject();
         writer.WriteEndObject();
     }
-
-    private abstract record AnthropicBlock;
-
-    private sealed record TextBlock(string Text) : AnthropicBlock;
-
-    private sealed record ImageBlock(string MimeType, byte[] Data) : AnthropicBlock;
-
-    private sealed record ThinkingBlock(string Thinking, string Signature) : AnthropicBlock;
-
-    private sealed record RedactedThinkingBlock(string EncryptedData) : AnthropicBlock;
-
-    private sealed record ToolUseBlock(string Id, string Name, string ArgumentsJson) : AnthropicBlock;
-
-    private sealed record ToolResultBlock(string ToolUseId, string Content, bool IsError, IReadOnlyList<ImagePart>? Images) : AnthropicBlock;
-
-    private sealed record AnthropicMessage(string Role, List<AnthropicBlock> Blocks);
 }

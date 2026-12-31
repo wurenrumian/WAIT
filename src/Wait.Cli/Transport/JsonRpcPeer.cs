@@ -156,8 +156,6 @@ public sealed class JsonRpcPeer : IDisposable
 
         var numericId = Interlocked.Increment(ref _nextOutboundId);
         var idString = $"w8-{numericId}";
-        var idElement = JsonSerializer.SerializeToElement(idString, AcpJsonContext.Default.String);
-        var paramsElement = JsonSerializer.SerializeToElement(parameters, paramsTypeInfo);
 
         var tcs = new TaskCompletionSource<JsonRpcInboundResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pendingOutbound.TryAdd(idString, tcs))
@@ -175,11 +173,10 @@ public sealed class JsonRpcPeer : IDisposable
                 throw new OperationCanceledException("JSON-RPC peer is closed.", _closedCts.Token);
             }
 
-            var envelope = new JsonRpcRequestEnvelope("2.0", idElement, method, paramsElement);
-            var json = JsonSerializer.Serialize(envelope, AcpJsonContext.Default.JsonRpcRequestEnvelope);
+            var frame = BuildRequestFrame(idString, method, parameters, paramsTypeInfo);
             try
             {
-                await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+                await _transport.SendUtf8FrameAsync(frame, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is TransportClosedException or IOException or ObjectDisposedException or System.Threading.Channels.ChannelClosedException)
             {
@@ -208,23 +205,36 @@ public sealed class JsonRpcPeer : IDisposable
         }
     }
 
-    public async ValueTask SendNotificationAsync<TParams>(
+    public ValueTask SendNotificationAsync<TParams>(
         string method,
         TParams parameters,
         JsonTypeInfo<TParams> paramsTypeInfo,
         CancellationToken ct = default)
     {
-        var paramsElement = JsonSerializer.SerializeToElement(parameters, paramsTypeInfo);
-        var envelope = new JsonRpcNotificationEnvelope("2.0", method, paramsElement);
-        var json = JsonSerializer.Serialize(envelope, AcpJsonContext.Default.JsonRpcNotificationEnvelope);
-        await SendJsonSafeAsync(json, ct).ConfigureAwait(false);
+        // Non-async wrapper so the closed fast path completes without allocating a state machine.
+        if (IsClosed)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        return SendNotificationCoreAsync(method, parameters, paramsTypeInfo, ct);
+    }
+
+    private async ValueTask SendNotificationCoreAsync<TParams>(
+        string method,
+        TParams parameters,
+        JsonTypeInfo<TParams> paramsTypeInfo,
+        CancellationToken ct)
+    {
+        var frame = BuildNotificationFrame(method, parameters, paramsTypeInfo);
+        await SendFrameSafeAsync(frame, ct).ConfigureAwait(false);
     }
 
     private async Task ReadLoopAsync(CancellationToken ct)
     {
         try
         {
-            await foreach (var line in _transport.ReadLinesAsync(ct).ConfigureAwait(false))
+            await foreach (var line in _transport.ReadUtf8LinesAsync(ct).ConfigureAwait(false))
             {
                 if (ct.IsCancellationRequested || IsClosed)
                 {
@@ -293,7 +303,7 @@ public sealed class JsonRpcPeer : IDisposable
         }
     }
 
-    private void DispatchLine(string line, CancellationToken peerCt)
+    private void DispatchLine(ReadOnlyMemory<byte> line, CancellationToken peerCt)
     {
         JsonDocument doc;
         try
@@ -321,10 +331,11 @@ public sealed class JsonRpcPeer : IDisposable
             if (hasMethod)
             {
                 var method = methodProp.GetString()!;
-                JsonElement? clonedParams = root.TryGetProperty("params", out var p) ? p.Clone() : null;
+                var hasParams = root.TryGetProperty("params", out var p);
 
                 if (hasId)
                 {
+                    JsonElement? clonedParams = hasParams ? p.Clone() : null;
                     var clonedId = idProp.Clone();
                     var key = Interlocked.Increment(ref _nextInboundKey);
                     // Reserve the slot before scheduling the handler: a fast handler removes the
@@ -354,7 +365,10 @@ public sealed class JsonRpcPeer : IDisposable
                     // without awaiting, so cancellation is instant.
                     try
                     {
-                        _onNotification(method, clonedParams);
+                        // Notifications run synchronously inside the parse scope, so passing the
+                        // element without Clone() is safe and avoids an allocation per frame.
+                        JsonElement? notificationParams = hasParams ? p : null;
+                        _onNotification(method, notificationParams);
                     }
                     catch (Exception ex)
                     {
@@ -414,9 +428,8 @@ public sealed class JsonRpcPeer : IDisposable
         try
         {
             var result = await _onRequest(method, parameters, ct).ConfigureAwait(false);
-            var response = new JsonRpcResponseEnvelope("2.0", id, Result: result);
-            var json = JsonSerializer.Serialize(response, AcpJsonContext.Default.JsonRpcResponseEnvelope);
-            await SendJsonSafeAsync(json, ct).ConfigureAwait(false);
+            var frame = BuildResponseFrame(id, result);
+            await SendFrameSafeAsync(frame, ct).ConfigureAwait(false);
         }
         catch (JsonRpcException ex)
         {
@@ -452,29 +465,147 @@ public sealed class JsonRpcPeer : IDisposable
         JsonElement? data,
         CancellationToken ct)
     {
-        var response = new JsonRpcResponseEnvelope("2.0", id, Error: new JsonRpcErrorObject(code, message, data));
-        var json = JsonSerializer.Serialize(response, AcpJsonContext.Default.JsonRpcResponseEnvelope);
-        return SendJsonSafeAsync(json, ct);
+        var frame = BuildErrorFrame(id, code, message, data);
+        return SendFrameSafeAsync(frame, ct);
     }
 
-    private async ValueTask SendJsonSafeAsync(string json, CancellationToken ct)
+    private async ValueTask SendFrameSafeAsync(PooledByteBufferWriter frame, CancellationToken ct)
     {
         if (IsClosed)
         {
+            frame.Dispose();
             return;
         }
 
         try
         {
-            await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+            await _transport.SendUtf8FrameAsync(frame, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Cancelled mid-send (turn cancellation / shutdown); frame dropped.
+            // Cancelled mid-send (turn cancellation / shutdown); frame dropped (transport disposes it).
         }
         catch (Exception ex) when (ex is TransportClosedException or IOException or ObjectDisposedException or System.Threading.Channels.ChannelClosedException)
         {
             MarkClosed(ex);
+        }
+    }
+
+    private static PooledByteBufferWriter BuildRequestFrame<TParams>(
+        string id,
+        string method,
+        TParams parameters,
+        JsonTypeInfo<TParams> paramsTypeInfo)
+    {
+        var frame = new PooledByteBufferWriter(512);
+        try
+        {
+            using (var writer = new Utf8JsonWriter(frame))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteString("id", id);
+                writer.WriteString("method", method);
+                writer.WritePropertyName("params");
+                JsonSerializer.Serialize(writer, parameters, paramsTypeInfo);
+                writer.WriteEndObject();
+            }
+
+            frame.WriteByte((byte)'\n');
+            return frame;
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+    }
+
+    private static PooledByteBufferWriter BuildNotificationFrame<TParams>(
+        string method,
+        TParams parameters,
+        JsonTypeInfo<TParams> paramsTypeInfo)
+    {
+        var frame = new PooledByteBufferWriter(512);
+        try
+        {
+            using (var writer = new Utf8JsonWriter(frame))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteString("method", method);
+                writer.WritePropertyName("params");
+                JsonSerializer.Serialize(writer, parameters, paramsTypeInfo);
+                writer.WriteEndObject();
+            }
+
+            frame.WriteByte((byte)'\n');
+            return frame;
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+    }
+
+    private static PooledByteBufferWriter BuildResponseFrame(JsonElement id, JsonElement result)
+    {
+        var frame = new PooledByteBufferWriter(512);
+        try
+        {
+            using (var writer = new Utf8JsonWriter(frame))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WritePropertyName("id");
+                id.WriteTo(writer);
+                writer.WritePropertyName("result");
+                result.WriteTo(writer);
+                writer.WriteEndObject();
+            }
+
+            frame.WriteByte((byte)'\n');
+            return frame;
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
+        }
+    }
+
+    private static PooledByteBufferWriter BuildErrorFrame(JsonElement id, int code, string message, JsonElement? data)
+    {
+        var frame = new PooledByteBufferWriter(512);
+        try
+        {
+            using (var writer = new Utf8JsonWriter(frame))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WritePropertyName("id");
+                id.WriteTo(writer);
+                writer.WriteStartObject("error");
+                writer.WriteNumber("code", code);
+                writer.WriteString("message", message);
+                if (data is { } errorData)
+                {
+                    writer.WritePropertyName("data");
+                    errorData.WriteTo(writer);
+                }
+
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+
+            frame.WriteByte((byte)'\n');
+            return frame;
+        }
+        catch
+        {
+            frame.Dispose();
+            throw;
         }
     }
 

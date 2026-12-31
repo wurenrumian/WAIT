@@ -4,11 +4,18 @@ using System.Text;
 
 namespace Wait.Cli.Providers;
 
-/// <summary>A single server-sent event: optional event name and the newline-joined data payload.</summary>
-public sealed record SseEvent(string? Event, string Data);
+/// <summary>
+/// A single server-sent event: optional event name and the newline-joined UTF-8 data payload.
+/// <see cref="DataUtf8"/> is parsed directly without an intermediate UTF-16 string; <see cref="Data"/>
+/// decodes on demand for diagnostics/tests.
+/// </summary>
+public readonly record struct SseEvent(string? Event, ReadOnlyMemory<byte> DataUtf8)
+{
+    public string Data => Encoding.UTF8.GetString(DataUtf8.Span);
+}
 
 /// <summary>
-/// Minimal text/event-stream reader. Decodes UTF-8 lines (stripping only a UTF-8 BOM), joins
+/// Minimal text/event-stream reader. Reads pooled UTF-8 bytes (stripping only a UTF-8 BOM), joins
 /// multi-line `data:` fields with '\n', dispatches on blank lines, ignores `:` comments/heartbeats,
 /// terminates on `data: [DONE]`, bounds line/event size, and treats a truncated final frame as a
 /// retryable provider failure.
@@ -24,33 +31,29 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
 
     public async IAsyncEnumerable<SseEvent> ReadEventsAsync([EnumeratorCancellation] CancellationToken ct = default)
     {
-        // Read the first three bytes up front so a UTF-8 BOM split across reads is stripped cleanly.
-        var prefix = new byte[3];
-        var prefixLength = 0;
-        ct.ThrowIfCancellationRequested();
-        while (prefixLength < prefix.Length)
-        {
-            var read = await _stream.ReadAsync(prefix.AsMemory(prefixLength, prefix.Length - prefixLength), ct).ConfigureAwait(false);
-            if (read == 0)
-            {
-                break;
-            }
-
-            prefixLength += read;
-        }
-
-        var prefixStart = prefixLength == 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF
-            ? 3
-            : 0;
-
         var buffer = ArrayPool<byte>.Shared.Rent(4096);
         var line = new ArrayBufferWriter<byte>(256);
         var accumulator = new SseAccumulator();
 
         try
         {
-            byte[] chunk = prefix;
-            var chunkStart = prefixStart;
+            // Read the first three bytes up front so a UTF-8 BOM split across reads is stripped cleanly.
+            var prefixLength = 0;
+            ct.ThrowIfCancellationRequested();
+            while (prefixLength < 3)
+            {
+                var read = await _stream.ReadAsync(buffer.AsMemory(prefixLength, 3 - prefixLength), ct).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                prefixLength += read;
+            }
+
+            var chunkStart = prefixLength == 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF
+                ? 3
+                : 0;
             var chunkEnd = prefixLength;
             var hasPrefixChunk = true;
 
@@ -69,7 +72,6 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                         break;
                     }
 
-                    chunk = buffer;
                     chunkStart = 0;
                     chunkEnd = read;
                 }
@@ -77,25 +79,40 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                 var position = chunkStart;
                 while (position < chunkEnd)
                 {
-                    var newline = Array.IndexOf(chunk, (byte)'\n', position, chunkEnd - position);
+                    var newline = Array.IndexOf(buffer, (byte)'\n', position, chunkEnd - position);
                     if (newline < 0)
                     {
-                        EnsureLineCapacity(line, chunkEnd - position);
-                        line.Write(new ReadOnlySpan<byte>(chunk, position, chunkEnd - position));
+                        var segment = chunkEnd - position;
+                        EnsureLineCapacity(line, segment);
+                        line.Write(buffer.AsSpan(position, segment));
                         position = chunkEnd;
                         break;
                     }
 
                     var segmentLength = newline - position;
-                    if (segmentLength > 0)
+                    ReadOnlySpan<byte> lineSpan;
+                    if (line.WrittenCount == 0)
                     {
-                        EnsureLineCapacity(line, segmentLength);
-                        line.Write(new ReadOnlySpan<byte>(chunk, position, segmentLength));
+                        // Fast path: the whole line sits inside the pooled read chunk.
+                        lineSpan = buffer.AsSpan(position, segmentLength);
+                    }
+                    else
+                    {
+                        if (segmentLength > 0)
+                        {
+                            EnsureLineCapacity(line, segmentLength);
+                            line.Write(buffer.AsSpan(position, segmentLength));
+                        }
+
+                        lineSpan = line.WrittenSpan;
                     }
 
                     position = newline + 1;
-                    var result = accumulator.ProcessLine(line.WrittenSpan, _maxEventBytes);
-                    line.Clear();
+                    var result = accumulator.ProcessLine(lineSpan, _maxEventBytes);
+                    if (line.WrittenCount > 0)
+                    {
+                        line.Clear();
+                    }
 
                     if (result.Kind == SseLineKind.Done)
                     {
@@ -104,7 +121,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
 
                     if (result.Kind == SseLineKind.Event)
                     {
-                        yield return new SseEvent(result.EventName, result.Payload!);
+                        yield return new SseEvent(result.EventName, result.Payload);
                     }
                 }
             }
@@ -120,7 +137,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
 
                 if (finalLine.Kind == SseLineKind.Event)
                 {
-                    yield return new SseEvent(finalLine.EventName, finalLine.Payload!);
+                    yield return new SseEvent(finalLine.EventName, finalLine.Payload);
                 }
             }
 
@@ -147,7 +164,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
         Done,
     }
 
-    private readonly record struct SseLineResult(SseLineKind Kind, string? EventName = null, string? Payload = null);
+    private readonly record struct SseLineResult(SseLineKind Kind, string? EventName = null, ReadOnlyMemory<byte> Payload = default);
 
     private sealed class SseAccumulator
     {
@@ -166,12 +183,12 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
             {
                 if (_hasData)
                 {
-                    var payload = Encoding.UTF8.GetString(_data.WrittenSpan);
+                    var payload = _data.WrittenSpan.ToArray();
                     var name = _eventName;
                     _data.Clear();
                     _hasData = false;
                     _eventName = null;
-                    if (IsDone(payload.AsSpan().Trim()))
+                    if (IsDoneBytes(TrimBytes(payload)))
                     {
                         return new SseLineResult(SseLineKind.Done);
                     }
@@ -248,8 +265,8 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                 return;
             }
 
-            var payload = Encoding.UTF8.GetString(_data.WrittenSpan);
-            if (payload.Length == 0 || IsDone(payload.AsSpan().Trim()))
+            var payload = TrimBytes(_data.WrittenSpan);
+            if (payload.Length == 0 || IsDoneBytes(payload))
             {
                 return;
             }
@@ -264,9 +281,6 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                 retryable: true);
         }
 
-        private static bool IsDone(ReadOnlySpan<char> value)
-            => value.SequenceEqual("[DONE]");
-
         private static bool IsDoneBytes(ReadOnlySpan<byte> value)
             => value.SequenceEqual("[DONE]"u8);
 
@@ -274,12 +288,12 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
         {
             var start = 0;
             var end = value.Length;
-            while (start < end && (value[start] == (byte)' ' || value[start] == (byte)'\t'))
+            while (start < end && (value[start] == (byte)' ' || value[start] == (byte)'\t' || value[start] == (byte)'\r' || value[start] == (byte)'\n'))
             {
                 start++;
             }
 
-            while (end > start && (value[end - 1] == (byte)' ' || value[end - 1] == (byte)'\t'))
+            while (end > start && (value[end - 1] == (byte)' ' || value[end - 1] == (byte)'\t' || value[end - 1] == (byte)'\r' || value[end - 1] == (byte)'\n'))
             {
                 end--;
             }

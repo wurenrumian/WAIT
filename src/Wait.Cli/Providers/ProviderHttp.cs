@@ -1,11 +1,14 @@
 using System.Buffers;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Wait.Cli.Config;
+using Wait.Cli.Transport;
 
 namespace Wait.Cli.Providers;
 
@@ -185,25 +188,19 @@ internal static partial class ProviderHttp
         return content.Length == 0 ? "Error" : "Error: " + content;
     }
 
-    public static byte[] CreateJsonBytes(Action<Utf8JsonWriter> writeBody)
+    public static HttpContent CreateJsonContent(Action<Utf8JsonWriter> writeBody)
     {
-        var buffer = new ArrayBufferWriter<byte>(1024);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writeBody(writer);
-        }
-
-        return buffer.WrittenSpan.ToArray();
+        var content = new PooledJsonHttpContent(writeBody);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        return content;
     }
 
     public static HttpRequestMessage CreateRequest(
         ModelRequest request,
         Uri uri,
-        byte[] body,
+        HttpContent content,
         Action<HttpRequestMessage, HttpContent>? applyAuth = null)
     {
-        var content = new ReadOnlyMemoryContent(body);
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         var message = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
         applyAuth?.Invoke(message, content);
 
@@ -248,12 +245,12 @@ internal static partial class ProviderHttp
         Action<HttpRequestMessage, HttpContent>? applyAuth,
         CancellationToken ct)
     {
-        var body = CreateJsonBytes(writeBody);
         var timeoutMs = request.Provider.TimeoutMs;
         for (var attempt = 1; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            using var message = CreateRequest(request, uri, body, applyAuth);
+            using var content = CreateJsonContent(writeBody);
+            using var message = CreateRequest(request, uri, content, applyAuth);
             using CancellationTokenSource? timeoutCts = timeoutMs is > 0
                 ? new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Min(timeoutMs.Value, int.MaxValue)))
                 : null;
@@ -592,16 +589,41 @@ internal static partial class ProviderHttp
             isAuthenticationFailure: authFailure);
     }
 
-    public static JsonDocument ParseSseJson(string data, string providerLabel)
+    public static JsonDocument ParseSseJson(ReadOnlyMemory<byte> dataUtf8, string providerLabel)
     {
         try
         {
-            return JsonDocument.Parse(data);
+            return JsonDocument.Parse(dataUtf8);
         }
         catch (JsonException ex)
         {
             throw new ProviderRequestException($"Invalid JSON in {providerLabel} stream: {ex.Message}", inner: ex);
         }
+    }
+
+    /// <summary>UTF-8 byte equivalent of <see cref="string.IsNullOrWhiteSpace(string)"/> for SSE payloads.</summary>
+    public static bool IsNullOrWhiteSpaceUtf8(ReadOnlyMemory<byte> dataUtf8)
+    {
+        var span = dataUtf8.Span;
+        if (span.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (var b in span)
+        {
+            if (b > 0x7F)
+            {
+                return string.IsNullOrWhiteSpace(Encoding.UTF8.GetString(span));
+            }
+
+            if (b != (byte)' ' && b != (byte)'\t' && b != (byte)'\r' && b != (byte)'\n' && b != 0x0B && b != 0x0C)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static string? TryGetString(JsonElement element, string name)
@@ -695,8 +717,39 @@ internal static partial class ProviderHttp
         return builder?.ToString() ?? single;
     }
 
-    public static string DataUrl(ImagePart image)
-        => $"data:{image.MimeType};base64,{Convert.ToBase64String(image.Data)}";
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// Writes <c>"propertyName":"data:&lt;mime&gt;;base64,&lt;base64&gt;"</c> by encoding the data URL
+    /// straight into a pooled UTF-8 buffer, avoiding megabyte UTF-16 base64 strings.
+    /// </summary>
+    public static void WriteDataUrlProperty(Utf8JsonWriter writer, string propertyName, ImagePart image)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(image);
+        writer.WritePropertyName(propertyName);
+
+        var mime = image.MimeType ?? string.Empty;
+        var data = image.Data;
+        var prefixCapacity = 5 + Utf8NoBom.GetMaxByteCount(mime.Length) + 8;
+        var base64Length = ((data.Length + 2) / 3) * 4;
+        var rented = ArrayPool<byte>.Shared.Rent(prefixCapacity + base64Length);
+        try
+        {
+            var span = rented.AsSpan();
+            "data:"u8.CopyTo(span);
+            var written = 5;
+            written += Utf8NoBom.GetBytes(mime, span[written..]);
+            ";base64,"u8.CopyTo(span[written..]);
+            written += 8;
+            Base64.EncodeToUtf8(data, span[written..], out _, out var base64Written);
+            writer.WriteStringValue(span[..(written + base64Written)]);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 
     public static bool TryWriteJsonObject(Utf8JsonWriter writer, string? json)
     {
@@ -722,12 +775,28 @@ internal static partial class ProviderHttp
         }
     }
 
+    private static readonly ConditionalWeakTable<string, CachedSchema> SchemaCache = new();
+
+    private sealed class CachedSchema(byte[]? utf8)
+    {
+        public byte[]? Utf8 { get; } = utf8;
+    }
+
     /// <summary>Writes a JSON schema object, falling back to <c>{"type":"object","properties":{}}</c>.</summary>
     public static void WriteJsonSchema(Utf8JsonWriter writer, string? schema)
     {
-        if (TryWriteJsonObject(writer, schema))
+        if (!string.IsNullOrWhiteSpace(schema))
         {
-            return;
+            if (!SchemaCache.TryGetValue(schema, out var cached))
+            {
+                cached = SchemaCache.GetValue(schema, static s => new CachedSchema(ValidateSchemaUtf8(s)));
+            }
+
+            if (cached.Utf8 is { } utf8)
+            {
+                writer.WriteRawValue(utf8, skipInputValidation: true);
+                return;
+            }
         }
 
         writer.WriteStartObject();
@@ -735,6 +804,24 @@ internal static partial class ProviderHttp
         writer.WriteStartObject("properties");
         writer.WriteEndObject();
         writer.WriteEndObject();
+    }
+
+    private static byte[]? ValidateSchemaUtf8(string schema)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(schema);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        return Encoding.UTF8.GetBytes(schema);
     }
 
     /// <summary>Writes tool-call arguments as an object, falling back to <c>{"_raw": args}</c>.</summary>
@@ -757,27 +844,59 @@ internal static partial class ProviderHttp
         writer.WriteEndObject();
     }
 
-    public static bool TryWriteRawJsonElement(Utf8JsonWriter writer, string? json)
-    {
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            return false;
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            document.RootElement.WriteTo(writer);
-            return true;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
     private static string? NonEmpty(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    private sealed class PooledJsonHttpContent : HttpContent
+    {
+        private PooledByteBufferWriter? _buffer;
+        private readonly int _length;
+
+        public PooledJsonHttpContent(Action<Utf8JsonWriter> writeBody)
+        {
+            var buffer = new PooledByteBufferWriter(1024);
+            try
+            {
+                using (var writer = new Utf8JsonWriter(buffer))
+                {
+                    writeBody(writer);
+                }
+
+                _length = buffer.WrittenCount;
+                _buffer = buffer;
+            }
+            catch
+            {
+                buffer.Dispose();
+                throw;
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _length;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            var buffer = Volatile.Read(ref _buffer) ?? throw new ObjectDisposedException(nameof(PooledJsonHttpContent));
+            await stream.WriteAsync(buffer.WrittenMemory, cancellationToken).ConfigureAwait(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Interlocked.Exchange(ref _buffer, null)?.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 
     private sealed class RetryableStream(Stream inner) : Stream
     {

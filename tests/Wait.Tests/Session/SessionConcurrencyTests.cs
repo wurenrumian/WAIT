@@ -90,7 +90,7 @@ public sealed class SessionConcurrencyTests
         }
 
         var sessionDir = Path.GetDirectoryName(SessionLogPath(h, sid))!;
-        var logBeforeRelease = File.ReadAllLines(SessionLogPath(h, sid));
+        var logBeforeRelease = SessionTestFile.ReadAllLines(SessionLogPath(h, sid));
         Assert.DoesNotContain(logBeforeRelease, line => line.Contains("second-prompt", StringComparison.Ordinal));
         Assert.Equal(1, server.RegularRequests);
 
@@ -149,7 +149,7 @@ public sealed class SessionConcurrencyTests
     private static List<(string Type, JsonElement Root)> ReadLogEntries(string path)
     {
         var result = new List<(string, JsonElement)>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in SessionTestFile.ReadAllLines(path))
         {
             if (line.Length == 0)
             {

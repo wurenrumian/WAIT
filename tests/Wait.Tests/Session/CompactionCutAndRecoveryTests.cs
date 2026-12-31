@@ -51,7 +51,7 @@ public sealed class CompactionCutAndRecoveryTests
     private static List<(string Type, JsonElement Root)> ReadLogEntries(string path)
     {
         var result = new List<(string, JsonElement)>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in SessionTestFile.ReadAllLines(path))
         {
             if (line.Length == 0)
             {

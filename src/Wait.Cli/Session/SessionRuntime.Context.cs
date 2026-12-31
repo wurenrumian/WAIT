@@ -344,20 +344,6 @@ public sealed partial class SessionRuntime
         return prepared?.ToList() ?? [];
     }
 
-    private static List<SessionImage>? ToSessionImages(IReadOnlyList<ImagePart>? images)
-    {
-        if (images is null || images.Count == 0)
-        {
-            return null;
-        }
-
-        return images.Select(i => new SessionImage
-        {
-            MimeType = i.MimeType,
-            DataBase64 = Convert.ToBase64String(i.Data),
-        }).ToList();
-    }
-
     private string BuildContextReport()
     {
         var view = BuildViewMessages();

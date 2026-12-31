@@ -55,12 +55,12 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
         await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(sse.Data))
+            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
             {
                 continue;
             }
 
-            using var document = ProviderHttp.ParseSseJson(sse.Data, providerLabel);
+            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
@@ -190,7 +190,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
 
     private static void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
     {
-        var (systemText, contents) = BuildContents(request);
+        var systemText = BuildSystemText(request, out var callNames);
 
         writer.WriteStartObject();
         if (!string.IsNullOrEmpty(systemText))
@@ -207,11 +207,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
 
         writer.WritePropertyName("contents");
         writer.WriteStartArray();
-        foreach (var content in contents)
-        {
-            WriteContent(writer, content);
-        }
-
+        WriteContents(writer, request.Messages, callNames);
         writer.WriteEndArray();
 
         if (request.Tools is { Count: > 0 })
@@ -285,17 +281,31 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
         writer.WriteEndObject();
     }
 
-    private static (string? System, List<GoogleContent> Contents) BuildContents(ModelRequest request)
+    private static string? BuildSystemText(
+        ModelRequest request,
+        out Dictionary<string, string>? callNames)
     {
-        var systemParts = new List<string>();
+        List<string>? systemParts = null;
         if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
         {
-            systemParts.Add(request.SystemPrompt);
+            systemParts = [request.SystemPrompt];
         }
 
-        var callNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        callNames = null;
         foreach (var message in request.Messages)
         {
+            if (message.Role == ChatRole.System)
+            {
+                var systemText = ProviderHttp.JoinText(message.Parts);
+                if (!string.IsNullOrEmpty(systemText))
+                {
+                    systemParts ??= [];
+                    systemParts.Add(systemText);
+                }
+
+                continue;
+            }
+
             if (message.Role != ChatRole.Assistant)
             {
                 continue;
@@ -305,166 +315,176 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
             {
                 if (part is ToolUsePart toolUse && !string.IsNullOrEmpty(toolUse.CallId))
                 {
+                    callNames ??= new Dictionary<string, string>(StringComparer.Ordinal);
                     callNames[toolUse.CallId] = toolUse.Name;
                 }
             }
         }
 
-        var contents = new List<GoogleContent>();
-        foreach (var message in request.Messages)
+        return systemParts is null ? null : systemParts.Count == 1 ? systemParts[0] : string.Join("\n\n", systemParts);
+    }
+
+    /// <summary>
+    /// Streams contents directly into the request writer, merging consecutive same-role turns
+    /// without materializing intermediate part lists.
+    /// </summary>
+    private static void WriteContents(
+        Utf8JsonWriter writer,
+        IReadOnlyList<ChatMessage> messages,
+        Dictionary<string, string>? callNames)
+    {
+        string? openRole = null;
+        foreach (var message in messages)
         {
-            switch (message.Role)
+            var role = message.Role switch
             {
-                case ChatRole.System:
-                {
-                    var systemText = ProviderHttp.JoinText(message.Parts);
-                    if (!string.IsNullOrEmpty(systemText))
-                    {
-                        systemParts.Add(systemText);
-                    }
+                ChatRole.User or ChatRole.Tool => "user",
+                ChatRole.Assistant => "model",
+                _ => null,
+            };
+            if (role is null || !HasContent(message))
+            {
+                continue;
+            }
 
-                    break;
+            if (!string.Equals(openRole, role, StringComparison.Ordinal))
+            {
+                if (openRole is not null)
+                {
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
                 }
 
-                case ChatRole.User:
-                case ChatRole.Tool:
+                writer.WriteStartObject();
+                writer.WriteString("role", role);
+                writer.WritePropertyName("parts");
+                writer.WriteStartArray();
+                openRole = role;
+            }
+
+            WriteParts(writer, message, callNames);
+        }
+
+        if (openRole is not null)
+        {
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+    }
+
+    private static bool HasContent(ChatMessage message)
+    {
+        var isUser = message.Role == ChatRole.User;
+        if (message.Role is ChatRole.User or ChatRole.Tool)
+        {
+            foreach (var part in message.Parts)
+            {
+                switch (part)
                 {
-                    var parts = new List<GooglePart>();
-                    foreach (var part in message.Parts)
-                    {
-                        switch (part)
-                        {
-                            case TextPart text when message.Role == ChatRole.User && text.Text.Length > 0:
-                                parts.Add(new GoogleTextPart(text.Text));
-                                break;
-                            case ImagePart image when message.Role == ChatRole.User:
-                                parts.Add(new GoogleInlineDataPart(image.MimeType, image.Data));
-                                break;
-                            case ToolResultPart result:
-                            {
-                                var name = callNames.TryGetValue(result.CallId, out var found) ? found : result.CallId;
-                                parts.Add(new GoogleFunctionResponsePart(name, result.Content ?? string.Empty, result.IsError));
-                                if (result.Images is { Count: > 0 })
-                                {
-                                    foreach (var image in result.Images)
-                                    {
-                                        parts.Add(new GoogleInlineDataPart(image.MimeType, image.Data));
-                                    }
-                                }
-
-                                break;
-                            }
-                        }
-                    }
-
-                    AddContent(contents, "user", parts);
-                    break;
+                    case TextPart text when isUser && text.Text.Length > 0:
+                    case ImagePart when isUser:
+                    case ToolResultPart:
+                        return true;
                 }
+            }
 
-                case ChatRole.Assistant:
+            return false;
+        }
+
+        if (message.Role == ChatRole.Assistant)
+        {
+            foreach (var part in message.Parts)
+            {
+                switch (part)
                 {
-                    var parts = new List<GooglePart>();
-                    foreach (var part in message.Parts)
-                    {
-                        switch (part)
-                        {
-                            case TextPart text when text.Text.Length > 0:
-                                parts.Add(new GoogleTextPart(text.Text));
-                                break;
-                            case ToolUsePart toolUse:
-                                parts.Add(new GoogleFunctionCallPart(toolUse.Name, toolUse.ArgumentsJson));
-                                break;
-                        }
-                    }
-
-                    AddContent(contents, "model", parts);
-                    break;
+                    case TextPart text when text.Text.Length > 0:
+                    case ToolUsePart:
+                        return true;
                 }
             }
         }
 
-        var system = systemParts.Count switch
-        {
-            0 => null,
-            1 => systemParts[0],
-            _ => string.Join("\n\n", systemParts),
-        };
-        return (system, contents);
+        return false;
     }
 
-    private static void AddContent(List<GoogleContent> contents, string role, List<GooglePart> parts)
+    private static void WriteParts(Utf8JsonWriter writer, ChatMessage message, Dictionary<string, string>? callNames)
     {
-        if (parts.Count == 0)
+        if (message.Role is ChatRole.User or ChatRole.Tool)
         {
+            var isUser = message.Role == ChatRole.User;
+            foreach (var part in message.Parts)
+            {
+                switch (part)
+                {
+                    case TextPart text when isUser && text.Text.Length > 0:
+                        WriteTextPart(writer, text.Text);
+                        break;
+                    case ImagePart image when isUser:
+                        WriteInlineDataPart(writer, image.MimeType, image.Data);
+                        break;
+                    case ToolResultPart result:
+                    {
+                        var name = callNames is not null && callNames.TryGetValue(result.CallId, out var found)
+                            ? found
+                            : result.CallId;
+                        writer.WriteStartObject();
+                        writer.WriteStartObject("functionResponse");
+                        writer.WriteString("name", name);
+                        writer.WriteStartObject("response");
+                        writer.WriteString(result.IsError ? "error" : "result", result.Content ?? string.Empty);
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                        if (result.Images is { Count: > 0 })
+                        {
+                            foreach (var image in result.Images)
+                            {
+                                WriteInlineDataPart(writer, image.MimeType, image.Data);
+                            }
+                        }
+
+                        break;
+                    }
+                }
+            }
+
             return;
         }
 
-        if (contents.Count > 0 && contents[^1].Role == role)
+        foreach (var part in message.Parts)
         {
-            contents[^1].Parts.AddRange(parts);
-        }
-        else
-        {
-            contents.Add(new GoogleContent(role, parts));
-        }
-    }
-
-    private static void WriteContent(Utf8JsonWriter writer, GoogleContent content)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("role", content.Role);
-        writer.WritePropertyName("parts");
-        writer.WriteStartArray();
-        foreach (var part in content.Parts)
-        {
-            writer.WriteStartObject();
             switch (part)
             {
-                case GoogleTextPart text:
-                    writer.WriteString("text", text.Text);
+                case TextPart text when text.Text.Length > 0:
+                    WriteTextPart(writer, text.Text);
                     break;
-
-                case GoogleInlineDataPart inline:
-                    writer.WriteStartObject("inlineData");
-                    writer.WriteString("mimeType", inline.MimeType);
-                    writer.WriteString("data", Convert.ToBase64String(inline.Data));
-                    writer.WriteEndObject();
-                    break;
-
-                case GoogleFunctionCallPart call:
+                case ToolUsePart toolUse:
+                    writer.WriteStartObject();
                     writer.WriteStartObject("functionCall");
-                    writer.WriteString("name", call.Name);
+                    writer.WriteString("name", toolUse.Name);
                     writer.WritePropertyName("args");
-                    ProviderHttp.WriteToolInputObject(writer, call.ArgumentsJson);
-                    writer.WriteEndObject();
-                    break;
-
-                case GoogleFunctionResponsePart response:
-                    writer.WriteStartObject("functionResponse");
-                    writer.WriteString("name", response.Name);
-                    writer.WriteStartObject("response");
-                    writer.WriteString(response.IsError ? "error" : "result", response.Content);
+                    ProviderHttp.WriteToolInputObject(writer, toolUse.ArgumentsJson);
                     writer.WriteEndObject();
                     writer.WriteEndObject();
                     break;
             }
-
-            writer.WriteEndObject();
         }
+    }
 
-        writer.WriteEndArray();
+    private static void WriteTextPart(Utf8JsonWriter writer, string text)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("text", text);
         writer.WriteEndObject();
     }
 
-    private abstract record GooglePart;
-
-    private sealed record GoogleTextPart(string Text) : GooglePart;
-
-    private sealed record GoogleInlineDataPart(string MimeType, byte[] Data) : GooglePart;
-
-    private sealed record GoogleFunctionCallPart(string Name, string ArgumentsJson) : GooglePart;
-
-    private sealed record GoogleFunctionResponsePart(string Name, string Content, bool IsError) : GooglePart;
-
-    private sealed record GoogleContent(string Role, List<GooglePart> Parts);
+    private static void WriteInlineDataPart(Utf8JsonWriter writer, string mimeType, byte[] data)
+    {
+        writer.WriteStartObject();
+        writer.WriteStartObject("inlineData");
+        writer.WriteString("mimeType", mimeType);
+        writer.WriteBase64String("data", data);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+    }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -73,19 +74,21 @@ public sealed partial class SessionStore : IDisposable
             Model = headerModel,
         };
 
-        var store = new SessionStore(sessionDir, id, header, [], [], needsLineBreak: false, legacyBlobs: null);
         var headerBytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(header, SessionJsonContext.Default.SessionHeader));
         var created = false;
         FileStream? stream = null;
         try
         {
             // Write the header into the same newly-created handle and flush to disk: a crash can
-            // never leave a zero-byte session file behind.
-            stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+            // never leave a zero-byte session file behind. The handle stays open for appends.
+            stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
             created = true;
             stream.Write(headerBytes, 0, headerBytes.Length);
             stream.WriteByte((byte)'\n');
             stream.Flush(flushToDisk: true);
+            var store = new SessionStore(sessionDir, id, header, [], [], needsLineBreak: false, legacyBlobs: null, writeStream: stream);
+            stream = null; // ownership transferred to the store
+            return store;
         }
         catch
         {
@@ -107,8 +110,6 @@ public sealed partial class SessionStore : IDisposable
         {
             stream?.Dispose();
         }
-
-        return store;
     }
 
     /// <summary>
@@ -405,168 +406,310 @@ public sealed partial class SessionStore : IDisposable
         var warnings = new List<string>();
         SessionHeader? header = null;
         Dictionary<string, byte[]>? legacyBlobs = null;
+        var needsLineBreak = false;
 
-        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-        using (var reader = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true))
+        void HandleLine(ReadOnlySpan<byte> rawLine, int lineNo)
         {
-            var lineNo = 0;
-            while (true)
+            if (lineNo == 1 && rawLine.Length >= 3 && rawLine[0] == 0xEF && rawLine[1] == 0xBB && rawLine[2] == 0xBF)
             {
-                var line = reader.ReadLine();
-                if (line is null)
+                rawLine = rawLine[3..];
+            }
+
+            if (rawLine.Length > 0 && rawLine[^1] == (byte)'\r')
+            {
+                rawLine = rawLine[..^1];
+            }
+
+            if (rawLine.Length == 0)
+            {
+                return;
+            }
+
+            // Peek the top-level "type" field with a stack-only reader, then deserialize the same
+            // UTF-8 bytes once via the source-generated type info.
+            string type;
+            bool hasContent = false;
+            bool hasReductionKind = false;
+            bool hasKind = false;
+            bool hasSummary = false;
+            bool hasText = false;
+            try
+            {
+                var reader = new Utf8JsonReader(rawLine);
+                if (!reader.Read())
                 {
-                    break;
+                    warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                    return;
                 }
 
-                lineNo++;
-                if (line.Length == 0)
+                if (reader.TokenType != JsonTokenType.StartObject)
                 {
-                    continue;
+                    warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                    return;
                 }
 
-                JsonDocument doc;
-                try
+                string? parsedType = null;
+                var closed = false;
+                while (reader.Read())
                 {
-                    doc = JsonDocument.Parse(line);
-                }
-                catch (JsonException ex)
-                {
-                    warnings.Add($"Line {lineNo}: invalid JSON ({ex.Message}); line skipped.");
-                    continue;
-                }
-
-                using (doc)
-                {
-                    var root = doc.RootElement;
-                    if (root.ValueKind != JsonValueKind.Object
-                        || !root.TryGetProperty("type", out var typeProp)
-                        || typeProp.ValueKind != JsonValueKind.String)
+                    if (reader.TokenType == JsonTokenType.EndObject)
                     {
-                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
-                        continue;
+                        closed = true;
+                        break;
                     }
 
-                    var type = typeProp.GetString() ?? "";
-                    if (type.Length == 0)
+                    if (reader.TokenType != JsonTokenType.PropertyName)
                     {
-                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
-                        continue;
+                        warnings.Add($"Line {lineNo}: invalid JSON (unexpected token); line skipped.");
+                        return;
                     }
 
-                    if (header is null)
+                    var isType = reader.ValueTextEquals("type"u8);
+                    var isContent = reader.ValueTextEquals("content"u8);
+                    var isReductionKind = reader.ValueTextEquals("reductionKind"u8);
+                    var isKind = reader.ValueTextEquals("kind"u8);
+                    var isSummary = reader.ValueTextEquals("summary"u8);
+                    var isText = reader.ValueTextEquals("text"u8);
+
+                    if (!reader.Read())
                     {
-                        if (type == SessionEventTypes.Session)
+                        warnings.Add($"Line {lineNo}: invalid JSON (truncated entry); line skipped.");
+                        return;
+                    }
+
+                    if (isType)
+                    {
+                        parsedType = reader.TokenType == JsonTokenType.String ? reader.GetString() : "";
+                        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                         {
-                            try
-                            {
-                                header = root.Deserialize(SessionJsonContext.Default.SessionHeader);
-                            }
-                            catch (JsonException ex)
-                            {
-                                warnings.Add($"Line {lineNo}: invalid session header ({ex.Message}); line skipped.");
-                            }
-
-                            if (header is not null)
-                            {
-                                if (string.IsNullOrEmpty(header.Id))
-                                {
-                                    header.Id = sessionId;
-                                }
-
-                                continue;
-                            }
-
-                            header = SynthesizeHeader(sessionId);
-                            continue;
+                            reader.Skip();
+                        }
+                    }
+                    else
+                    {
+                        if (isContent)
+                        {
+                            hasContent = true;
+                        }
+                        else if (isReductionKind)
+                        {
+                            hasReductionKind = true;
+                        }
+                        else if (isKind)
+                        {
+                            hasKind = true;
+                        }
+                        else if (isSummary)
+                        {
+                            hasSummary = true;
+                        }
+                        else if (isText)
+                        {
+                            hasText = true;
                         }
 
-                        if (type == SessionEventTypes.Meta)
-                        {
-                            LegacySessionLogEntry? metaEntry = null;
-                            try
-                            {
-                                metaEntry = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
-                            }
-                            catch (JsonException ex)
-                            {
-                                warnings.Add($"Line {lineNo}: invalid legacy meta ({ex.Message}); line skipped.");
-                            }
-
-                            if (metaEntry?.Meta is not null)
-                            {
-                                header = BuildLegacyHeader(metaEntry, sessionId);
-                                continue;
-                            }
-
-                            header = SynthesizeHeader(sessionId);
-                            continue;
-                        }
-
-                        // No header line (truncated/legacy fragment): synthesize one from the file stem.
-                        header = SynthesizeHeader(sessionId);
+                        reader.Skip();
                     }
+                }
 
-                    SessionLogEntry? entry;
+                if (!closed)
+                {
+                    warnings.Add($"Line {lineNo}: invalid JSON (unterminated object); line skipped.");
+                    return;
+                }
+
+                if (reader.Read())
+                {
+                    warnings.Add($"Line {lineNo}: invalid JSON (trailing content); line skipped.");
+                    return;
+                }
+
+                type = parsedType ?? "";
+            }
+            catch (JsonException ex)
+            {
+                warnings.Add($"Line {lineNo}: invalid JSON ({ex.Message}); line skipped.");
+                return;
+            }
+
+            if (type.Length == 0)
+            {
+                warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                return;
+            }
+
+            if (header is null)
+            {
+                if (type == SessionEventTypes.Session)
+                {
                     try
                     {
-                        if (type is SessionEventTypes.Message
-                            or SessionEventTypes.Reduction
-                            or SessionEventTypes.Compaction
-                            or SessionEventTypes.ModelChange
-                            or SessionEventTypes.TitleChange
-                            or SessionEventTypes.ModelUsage
-                            or SessionEventTypes.ToolExecutionStart
-                            or SessionEventTypes.SessionExit)
-                        {
-                            var isLegacyLine = type switch
-                            {
-                                SessionEventTypes.Message => !root.TryGetProperty("content", out _),
-                                SessionEventTypes.Reduction => root.TryGetProperty("reductionKind", out _) && !root.TryGetProperty("kind", out _),
-                                SessionEventTypes.Compaction => !root.TryGetProperty("summary", out _) && root.TryGetProperty("text", out _),
-                                _ => false,
-                            };
-
-                            if (isLegacyLine)
-                            {
-                                var legacy = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
-                                entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
-                            }
-                            else
-                            {
-                                entry = root.Deserialize(SessionJsonContext.Default.SessionLogEntry);
-                            }
-                        }
-                        else if (type is SessionEventTypes.ToolResult or SessionEventTypes.Meta)
-                        {
-                            var legacy = root.Deserialize(SessionJsonContext.Default.LegacySessionLogEntry);
-                            entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
-                        }
-                        else
-                        {
-                            warnings.Add($"Line {lineNo}: unknown session entry type '{type}'; line skipped.");
-                            continue;
-                        }
+                        header = JsonSerializer.Deserialize(rawLine, SessionJsonContext.Default.SessionHeader);
                     }
                     catch (JsonException ex)
                     {
-                        warnings.Add($"Line {lineNo}: invalid JSON ({ex.Message}); line skipped.");
-                        continue;
+                        warnings.Add($"Line {lineNo}: invalid session header ({ex.Message}); line skipped.");
                     }
 
-                    if (entry is null || string.IsNullOrEmpty(entry.Type))
+                    if (header is not null)
                     {
-                        warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
-                        continue;
+                        if (string.IsNullOrEmpty(header.Id))
+                        {
+                            header.Id = sessionId;
+                        }
+
+                        return;
                     }
 
-                    if (string.IsNullOrEmpty(entry.Id))
+                    header = SynthesizeHeader(sessionId);
+                    return;
+                }
+
+                if (type == SessionEventTypes.Meta)
+                {
+                    LegacySessionLogEntry? metaEntry = null;
+                    try
                     {
-                        entry.Id = $"evt-{lineNo.ToString(CultureInfo.InvariantCulture)}-legacy";
+                        metaEntry = JsonSerializer.Deserialize(rawLine, SessionJsonContext.Default.LegacySessionLogEntry);
+                    }
+                    catch (JsonException ex)
+                    {
+                        warnings.Add($"Line {lineNo}: invalid legacy meta ({ex.Message}); line skipped.");
                     }
 
-                    entries.Add(entry);
+                    if (metaEntry?.Meta is not null)
+                    {
+                        header = BuildLegacyHeader(metaEntry, sessionId);
+                        return;
+                    }
+
+                    header = SynthesizeHeader(sessionId);
+                    return;
+                }
+
+                // No header line (truncated/legacy fragment): synthesize one from the file stem.
+                header = SynthesizeHeader(sessionId);
+            }
+
+            SessionLogEntry? entry;
+            try
+            {
+                if (type is SessionEventTypes.Message
+                    or SessionEventTypes.Reduction
+                    or SessionEventTypes.Compaction
+                    or SessionEventTypes.ModelChange
+                    or SessionEventTypes.TitleChange
+                    or SessionEventTypes.ModelUsage
+                    or SessionEventTypes.ToolExecutionStart
+                    or SessionEventTypes.SessionExit)
+                {
+                    var isLegacyLine = type switch
+                    {
+                        SessionEventTypes.Message => !hasContent,
+                        SessionEventTypes.Reduction => hasReductionKind && !hasKind,
+                        SessionEventTypes.Compaction => !hasSummary && hasText,
+                        _ => false,
+                    };
+
+                    if (isLegacyLine)
+                    {
+                        var legacy = JsonSerializer.Deserialize(rawLine, SessionJsonContext.Default.LegacySessionLogEntry);
+                        entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
+                    }
+                    else
+                    {
+                        entry = JsonSerializer.Deserialize(rawLine, SessionJsonContext.Default.SessionLogEntry);
+                    }
+                }
+                else if (type is SessionEventTypes.ToolResult or SessionEventTypes.Meta)
+                {
+                    var legacy = JsonSerializer.Deserialize(rawLine, SessionJsonContext.Default.LegacySessionLogEntry);
+                    entry = legacy is null ? null : ConvertLegacyEntry(legacy, ref legacyBlobs);
+                }
+                else
+                {
+                    warnings.Add($"Line {lineNo}: unknown session entry type '{type}'; line skipped.");
+                    return;
                 }
             }
+            catch (JsonException ex)
+            {
+                warnings.Add($"Line {lineNo}: invalid JSON ({ex.Message}); line skipped.");
+                return;
+            }
+
+            if (entry is null || string.IsNullOrEmpty(entry.Type))
+            {
+                warnings.Add($"Line {lineNo}: empty session entry; line skipped.");
+                return;
+            }
+
+            if (string.IsNullOrEmpty(entry.Id))
+            {
+                entry.Id = $"evt-{lineNo.ToString(CultureInfo.InvariantCulture)}-legacy";
+            }
+
+            entries.Add(entry);
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var lineBytes = new ArrayBufferWriter<byte>(1024);
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var lineNo = 0;
+            var anyByte = false;
+            byte lastByte = 0;
+            while (true)
+            {
+                var read = fs.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    if (lineBytes.WrittenCount > 0)
+                    {
+                        lineNo++;
+                        HandleLine(lineBytes.WrittenSpan, lineNo);
+                    }
+
+                    break;
+                }
+
+                anyByte = true;
+                lastByte = buffer[read - 1];
+                var offset = 0;
+                while (offset < read)
+                {
+                    var remaining = buffer.AsSpan(offset, read - offset);
+                    var newlineIndex = remaining.IndexOf((byte)'\n');
+                    var segmentLength = newlineIndex < 0 ? remaining.Length : newlineIndex;
+                    if (newlineIndex >= 0 && lineBytes.WrittenCount == 0)
+                    {
+                        lineNo++;
+                        HandleLine(buffer.AsSpan(offset, segmentLength), lineNo);
+                        offset += segmentLength + 1;
+                        continue;
+                    }
+
+                    lineBytes.Write(buffer.AsSpan(offset, segmentLength));
+                    if (newlineIndex < 0)
+                    {
+                        break;
+                    }
+
+                    offset += segmentLength + 1;
+                    lineNo++;
+                    HandleLine(lineBytes.WrittenSpan, lineNo);
+                    lineBytes.Clear();
+                }
+            }
+
+            // Decide whether the next append must first repair a missing trailing newline while the
+            // file is still open, instead of reopening the file a second time.
+            needsLineBreak = anyByte && lastByte != (byte)'\n';
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         header ??= SynthesizeHeader(sessionId);
@@ -597,8 +740,9 @@ public sealed partial class SessionStore : IDisposable
             header,
             entries,
             warnings,
-            needsLineBreak: EndsWithoutLineBreak(filePath),
-            legacyBlobs);
+            needsLineBreak,
+            legacyBlobs,
+            writeStream: null);
     }
 
     private static SessionHeader SynthesizeHeader(string sessionId) => new()
@@ -798,18 +942,5 @@ public sealed partial class SessionStore : IDisposable
                 Bytes = bytes.Length,
             });
         }
-    }
-
-    private static bool EndsWithoutLineBreak(string filePath)
-    {
-        var info = new FileInfo(filePath);
-        if (!info.Exists || info.Length == 0)
-        {
-            return false;
-        }
-
-        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        fs.Seek(-1, SeekOrigin.End);
-        return fs.ReadByte() != '\n';
     }
 }
