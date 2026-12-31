@@ -5,6 +5,9 @@ namespace Wait.Cli.Tools;
 
 public sealed record ToolLocation(string Path, int? Line = null);
 
+/// <summary>Full-file before/after content for an edit; <paramref name="OldText"/> is null for a new file.</summary>
+public sealed record ToolDiff(string Path, string? OldText, string NewText);
+
 public sealed record ToolResult(
     string Output,
     bool IsError = false,
@@ -12,7 +15,8 @@ public sealed record ToolResult(
     string? Title = null,
     string? Kind = null,
     IReadOnlyList<ToolLocation>? Locations = null,
-    JsonElement? RawOutput = null);
+    JsonElement? RawOutput = null,
+    IReadOnlyList<ToolDiff>? Diffs = null);
 
 public sealed class ToolInvocation
 {
@@ -28,6 +32,12 @@ public sealed class ToolInvocation
     /// name ("&lt;server&gt;/&lt;tool&gt;"), arguments JSON, cancellation token.
     /// </summary>
     public Func<string, string, CancellationToken, Task<ToolResult>>? SubToolCaller { get; init; }
+}
+
+/// <summary>Optional tool capability: compute edit diffs without touching disk, for ACP previews.</summary>
+public interface IToolDiffPreview
+{
+    IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd);
 }
 
 public interface ITool

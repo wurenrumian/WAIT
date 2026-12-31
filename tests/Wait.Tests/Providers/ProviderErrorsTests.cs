@@ -80,7 +80,6 @@ public sealed class ProviderErrorsTests
     }
 
     [Theory]
-    [InlineData(500)]
     [InlineData(502)]
     [InlineData(503)]
     [InlineData(529)]
@@ -96,6 +95,36 @@ public sealed class ProviderErrorsTests
     }
 
     [Fact]
+    public void ServerError_500_IsServerErrorAndRetryable()
+    {
+        var info = ProviderErrors.Classify(new ProviderRequestException("HTTP 500: internal error", statusCode: 500));
+
+        Assert.Equal(ProviderErrorKind.ServerError, info.Kind);
+        Assert.True(info.Retryable);
+    }
+
+    [Theory]
+    [InlineData(408)]
+    [InlineData(504)]
+    public void TimeoutStatuses_AreRetryableServerErrors(int status)
+    {
+        var info = ProviderErrors.Classify(new ProviderRequestException($"HTTP {status}: timeout", statusCode: status));
+
+        Assert.Equal(ProviderErrorKind.ServerError, info.Kind);
+        Assert.True(info.Retryable);
+    }
+
+    [Fact]
+    public void RetryableFlag_IsRespected_ForUnknownAndBadRequest()
+    {
+        var unknown = ProviderErrors.Classify(new ProviderRequestException("transient glitch", retryable: true));
+        var badRequest = ProviderErrors.Classify(new ProviderRequestException("HTTP 409: conflict", statusCode: 409, retryable: true));
+
+        Assert.True(unknown.Retryable);
+        Assert.True(badRequest.Retryable);
+    }
+
+    [Fact]
     public void Overloaded_MessageOnly()
     {
         var info = ProviderErrors.Classify(new ProviderRequestException("Service unavailable: overloaded"));
@@ -108,9 +137,17 @@ public sealed class ProviderErrorsTests
     public void ServerError_Other5xx_IsRetryable()
     {
         var info = ProviderErrors.Classify(new ProviderRequestException("HTTP 504: gateway timeout", statusCode: 504));
-
         Assert.Equal(ProviderErrorKind.ServerError, info.Kind);
         Assert.True(info.Retryable);
+    }
+
+    [Fact]
+    public void Conflict409_WithoutRetryableFlag_IsNotRetryable()
+    {
+        var info = ProviderErrors.Classify(new ProviderRequestException("HTTP 409: conflict", statusCode: 409));
+
+        Assert.Equal(ProviderErrorKind.BadRequest, info.Kind);
+        Assert.False(info.Retryable);
     }
 
     [Fact]

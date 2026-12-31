@@ -92,7 +92,12 @@ public static class ProviderErrors
             return new ProviderErrorInfo(ProviderErrorKind.AuthMissing, false, null, message);
         }
 
-        if (status is 500 or 502 or 503 or 529 || ContainsAny(text, OverloadedMarkers))
+        if (status is 408 or 504 or 500)
+        {
+            return new ProviderErrorInfo(ProviderErrorKind.ServerError, true, ex.RetryAfterMs, message);
+        }
+
+        if (status is 502 or 503 or 529 || ContainsAny(text, OverloadedMarkers))
         {
             return new ProviderErrorInfo(ProviderErrorKind.Overloaded, true, ex.RetryAfterMs, message);
         }
@@ -104,10 +109,10 @@ public static class ProviderErrors
 
         if (status is >= 400 and <= 499)
         {
-            return new ProviderErrorInfo(ProviderErrorKind.BadRequest, false, null, message);
+            return new ProviderErrorInfo(ProviderErrorKind.BadRequest, ex.Retryable, ex.Retryable ? ex.RetryAfterMs : null, message);
         }
 
-        return new ProviderErrorInfo(ProviderErrorKind.Unknown, false, null, message);
+        return new ProviderErrorInfo(ProviderErrorKind.Unknown, ex.Retryable, ex.Retryable ? ex.RetryAfterMs : null, message);
     }
 
     public static bool IsContextOverflow(ProviderRequestException ex)

@@ -79,14 +79,15 @@ public sealed class Win32AtomicFileStore : IAtomicFileStore
 
     private static bool IsTransientShareConflict(Exception ex)
     {
-        if (ex is not IOException)
+        if (ex is not (IOException or UnauthorizedAccessException))
         {
             return false;
         }
 
         var code = ex.HResult & 0xFFFF;
+        // ERROR_ACCESS_DENIED (5, replace racing an open destination on Windows),
         // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
-        return code is 32 or 33;
+        return code is 5 or 32 or 33;
     }
 
     public string? ReadAllTextOrNull(string path)

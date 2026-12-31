@@ -189,6 +189,51 @@ public sealed class ToolLoopIntegrationTests
     }
 
     [Fact]
+    public async Task ToolLoop_EditAndWrite_ExposeFullDiffAndLocations()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        var fullPath = Path.Combine(h.WorkDirectory, "note.txt");
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_w", "write", JsonSerializer.Serialize(new { path = "note.txt", content = "hello write" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_e", "edit", JsonSerializer.Serialize(new { path = "note.txt", oldString = "hello", newString = "bye" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Done."));
+
+        await h.SendAsync(PromptJson(7, sid, "write then edit"));
+        var res = await h.ReadPromptResultAsync(7);
+
+        var writeUpdate = res.Updates.Single(u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
+            u.GetProperty("toolCallId").GetString() == "call_w" &&
+            u.GetProperty("status").GetString() == "completed");
+        var writeDiff = writeUpdate.GetProperty("content").EnumerateArray()
+            .Single(c => c.GetProperty("type").GetString() == "diff");
+        Assert.Equal(fullPath, writeDiff.GetProperty("path").GetString());
+        Assert.False(writeDiff.TryGetProperty("oldText", out _));
+        Assert.Equal("hello write", writeDiff.GetProperty("newText").GetString());
+        Assert.Equal(fullPath, writeUpdate.GetProperty("locations")[0].GetProperty("path").GetString());
+
+        var editUpdate = res.Updates.Single(u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
+            u.GetProperty("toolCallId").GetString() == "call_e" &&
+            u.GetProperty("status").GetString() == "completed");
+        var editDiff = editUpdate.GetProperty("content").EnumerateArray()
+            .Single(c => c.GetProperty("type").GetString() == "diff");
+        Assert.Equal(fullPath, editDiff.GetProperty("path").GetString());
+        Assert.Equal("hello write", editDiff.GetProperty("oldText").GetString());
+        Assert.Equal("bye write", editDiff.GetProperty("newText").GetString());
+        Assert.Equal(fullPath, editUpdate.GetProperty("locations")[0].GetProperty("path").GetString());
+        Assert.Equal(1, editUpdate.GetProperty("locations")[0].GetProperty("line").GetInt32());
+
+        var editCall = res.Updates.Single(u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call" &&
+            u.GetProperty("toolCallId").GetString() == "call_e");
+        Assert.Equal(fullPath, editCall.GetProperty("locations")[0].GetProperty("path").GetString());
+    }
+
+    [Fact]
     public async Task SlashContext_ReportsWindow_AndShakeReplies()
     {
         await using var h = await RealAcpHarness.StartAsync();

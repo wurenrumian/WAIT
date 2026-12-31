@@ -215,6 +215,11 @@ internal static partial class WebTools
         int maxBytes,
         CancellationToken ct)
     {
+        if (!ValidateTargetUri(uri))
+        {
+            throw new HttpRequestException($"Blocked unsafe URL: {uri}");
+        }
+
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
         using var request = new HttpRequestMessage(HttpMethod.Post, uri);
