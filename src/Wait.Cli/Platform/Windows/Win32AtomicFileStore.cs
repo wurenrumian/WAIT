@@ -69,21 +69,44 @@ public sealed class Win32AtomicFileStore : IAtomicFileStore
                 File.Move(tempPath, destinationPath, overwrite: true);
                 return;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < maxAttempts)
+            catch (Exception ex) when (IsTransientShareConflict(ex) && attempt < maxAttempts)
             {
-                // A concurrent writer may briefly hold the destination; retry the atomic replace.
+                // A concurrent writer may briefly hold the destination; retry only real sharing conflicts.
                 Thread.Sleep(10);
             }
         }
     }
 
+    private static bool IsTransientShareConflict(Exception ex)
+    {
+        if (ex is not (IOException or UnauthorizedAccessException))
+        {
+            return false;
+        }
+
+        var code = ex.HResult & 0xFFFF;
+        // ERROR_ACCESS_DENIED (5, replace racing an open destination on Windows),
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
+        return code is 5 or 32 or 33;
+    }
+
     public string? ReadAllTextOrNull(string path)
     {
-        if (!File.Exists(path))
+        try
+        {
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
         }
-
-        return File.ReadAllText(path, Encoding.UTF8);
     }
 }

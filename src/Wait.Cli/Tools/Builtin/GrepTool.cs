@@ -133,23 +133,45 @@ public sealed class GrepTool : ITool
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        if (!Directory.Exists(root))
-        {
-            return Task.FromResult(ToolArguments.Error($"Directory not found: {rawPath ?? root}"));
-        }
-
         var maxResults = limit == int.MaxValue ? limit : limit + 1;
         IReadOnlyList<GrepMatch> matches;
         try
         {
-            matches = _searchEngine.Grep(
-                root,
-                pattern,
-                include,
-                isRegex: !literal,
-                caseSensitive: caseSensitiveOpt ?? true,
-                context,
-                maxResults);
+            if (File.Exists(root))
+            {
+                if (!string.IsNullOrWhiteSpace(include) &&
+                    !PermissionEngine.WildcardMatch(include, Path.GetFileName(root)))
+                {
+                    matches = [];
+                }
+                else
+                {
+                    matches = GrepSingleFile(
+                        root,
+                        rawPath ?? root,
+                        pattern,
+                        literal,
+                        caseSensitiveOpt ?? true,
+                        context,
+                        maxResults);
+                }
+            }
+            else
+            {
+                if (!Directory.Exists(root))
+                {
+                    return Task.FromResult(ToolArguments.Error($"Directory not found: {rawPath ?? root}"));
+                }
+
+                matches = _searchEngine.Grep(
+                    root,
+                    pattern,
+                    include,
+                    isRegex: !literal,
+                    caseSensitive: caseSensitiveOpt ?? true,
+                    context,
+                    maxResults);
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)
         {
@@ -187,6 +209,56 @@ public sealed class GrepTool : ITool
         }
 
         return Task.FromResult(new ToolResult(builder.ToString(), IsError: false, Kind: "search"));
+    }
+
+    private static List<GrepMatch> GrepSingleFile(
+        string fullPath,
+        string displayPath,
+        string pattern,
+        bool literal,
+        bool caseSensitive,
+        int contextLines,
+        int maxResults)
+    {
+        string[] lines;
+        try
+        {
+            lines = File.ReadAllLines(fullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Failed to read '{displayPath}': {ex.Message}", ex);
+        }
+
+        var regexPattern = literal ? Regex.Escape(pattern) : pattern;
+        var options = RegexOptions.CultureInvariant |
+                      (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
+        var matcher = new Regex(regexPattern, options, TimeSpan.FromSeconds(2));
+        var matches = new List<GrepMatch>();
+        var lastEmitted = 0;
+        for (var i = 0; i < lines.Length && matches.Count < maxResults; i++)
+        {
+            if (!matcher.IsMatch(lines[i]))
+            {
+                continue;
+            }
+
+            var start = Math.Max(0, i - contextLines);
+            var end = Math.Min(lines.Length - 1, i + contextLines);
+            for (var k = start; k <= end && matches.Count < maxResults; k++)
+            {
+                var lineNumber = k + 1;
+                if (lineNumber <= lastEmitted)
+                {
+                    continue;
+                }
+
+                matches.Add(new GrepMatch(displayPath, lineNumber, lines[k]));
+                lastEmitted = lineNumber;
+            }
+        }
+
+        return matches;
     }
 
     private ToolResult GrepWaitSession(

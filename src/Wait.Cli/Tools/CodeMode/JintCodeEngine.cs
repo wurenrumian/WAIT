@@ -22,7 +22,7 @@ public sealed class JintCodeEngine : ICodeEngine
 {
     private const int MaxLineChars = 768;
     private const int MaxConsoleChars = 64 * 1024;
-    private const int MaxJsonDepth = 64;
+    private const int MaxJsonDepth = 32;
 
     public Task<CodeExecutionResult> ExecuteAsync(
         string script,
@@ -40,12 +40,13 @@ public sealed class JintCodeEngine : ICodeEngine
         var maxStatements = limits.MaxStatements > 0 ? limits.MaxStatements : 1_000_000;
 
         var console = new ConsoleBuffer();
-        var budget = new BudgetConstraint(timeoutMs, maxStatements, ct);
         using var execCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (timeoutMs > 0)
         {
             execCts.CancelAfter(timeoutMs);
         }
+
+        var budget = new BudgetConstraint(timeoutMs, maxStatements, ct, execCts.Token);
 
         Prepared<Acornima.Ast.Script> prepared;
         try
@@ -110,7 +111,7 @@ public sealed class JintCodeEngine : ICodeEngine
 
         var log = new ClrFunction(engine, "log", (_, args) =>
         {
-            console.WriteLine(FormatConsoleArgs(engine, args));
+            console.WriteLine(FormatConsoleArgs(engine, args, execCts.Token));
             return JsValue.Undefined;
         });
         var consoleObject = JsObject.CreateFromEntries(engine,
@@ -136,13 +137,15 @@ public sealed class JintCodeEngine : ICodeEngine
                 throw new OperationCanceledException("Script execution cancelled.", ex, ct);
             }
 
-            if (ex is TimeoutException || ex is StatementsCountOverflowException ||
-                (execCts.IsCancellationRequested && !ct.IsCancellationRequested))
+            if (ex is StatementsCountOverflowException)
+            {
+                timedOut = false;
+                error = $"Execution exceeded statement limit ({maxStatements}).";
+            }
+            else if (ex is TimeoutException || (execCts.IsCancellationRequested && !ct.IsCancellationRequested))
             {
                 timedOut = true;
-                error = ex is StatementsCountOverflowException
-                    ? $"Execution exceeded statement limit ({maxStatements})."
-                    : $"Execution timed out after {timeoutMs} ms.";
+                error = $"Execution timed out after {timeoutMs} ms.";
             }
             else if (ex is MemoryLimitExceededException)
             {
@@ -164,7 +167,6 @@ public sealed class JintCodeEngine : ICodeEngine
         }
         finally
         {
-            budget.End();
         }
 
         return Task.FromResult(new CodeExecutionResult(
@@ -185,7 +187,7 @@ public sealed class JintCodeEngine : ICodeEngine
         {
             var argsJson = args.Length == 0 || args[0].IsUndefined()
                 ? "{}"
-                : SerializeJson(engine, args[0]);
+                : SerializeJson(engine, args[0], execToken);
 
             var result = binding.Invoke(argsJson, execToken).GetAwaiter().GetResult();
             if (result.IsError)
@@ -221,13 +223,14 @@ public sealed class JintCodeEngine : ICodeEngine
         }
     }
 
-    private static string FormatConsoleArgs(Engine engine, JsValue[] args)
+    private static string FormatConsoleArgs(Engine engine, JsValue[] args, CancellationToken ct)
     {
         if (args.Length == 0)
         {
             return string.Empty;
         }
 
+        var budget = new JsonWriteBudget(ct);
         var sb = new StringBuilder();
         for (var i = 0; i < args.Length; i++)
         {
@@ -236,13 +239,13 @@ public sealed class JintCodeEngine : ICodeEngine
                 sb.Append(' ');
             }
 
-            sb.Append(FormatConsoleValue(engine, args[i]));
+            sb.Append(FormatConsoleValue(engine, args[i], budget));
         }
 
         return sb.ToString();
     }
 
-    private static string FormatConsoleValue(Engine engine, JsValue value)
+    private static string FormatConsoleValue(Engine engine, JsValue value, JsonWriteBudget budget)
     {
         switch (value.Type)
         {
@@ -263,7 +266,7 @@ public sealed class JintCodeEngine : ICodeEngine
 
         try
         {
-            return SerializeJson(engine, value);
+            return SerializeJson(engine, value, budget);
         }
         catch (JavaScriptException)
         {
@@ -271,10 +274,13 @@ public sealed class JintCodeEngine : ICodeEngine
         }
     }
 
-    private static string SerializeJson(Engine engine, JsValue value)
+    private static string SerializeJson(Engine engine, JsValue value, CancellationToken ct = default) =>
+        SerializeJson(engine, value, new JsonWriteBudget(ct));
+
+    private static string SerializeJson(Engine engine, JsValue value, JsonWriteBudget budget)
     {
         var sb = new StringBuilder();
-        WriteJson(engine, sb, value, new HashSet<ObjectInstance>(ReferenceEqualityComparer.Instance), 0);
+        WriteJson(engine, sb, value, new HashSet<ObjectInstance>(ReferenceEqualityComparer.Instance), 0, budget);
         return sb.ToString();
     }
 
@@ -283,8 +289,10 @@ public sealed class JintCodeEngine : ICodeEngine
         StringBuilder sb,
         JsValue value,
         HashSet<ObjectInstance> visiting,
-        int depth)
+        int depth,
+        JsonWriteBudget budget)
     {
+        budget.EnterNode(engine, sb, depth);
         if (depth > MaxJsonDepth)
         {
             throw new JavaScriptException(engine.Intrinsics.TypeError, "Converting object to JSON exceeded maximum depth.");
@@ -319,6 +327,14 @@ public sealed class JintCodeEngine : ICodeEngine
 
         if (value is JsArray array)
         {
+            var length = array.Length;
+            if (length > JsonWriteBudget.MaxNodes)
+            {
+                throw new JavaScriptException(
+                    engine.Intrinsics.TypeError,
+                    "Converting object to JSON exceeded maximum node count.");
+            }
+
             if (!visiting.Add(array))
             {
                 throw new JavaScriptException(engine.Intrinsics.TypeError, "Converting circular structure to JSON.");
@@ -326,24 +342,56 @@ public sealed class JintCodeEngine : ICodeEngine
 
             try
             {
-                sb.Append('[');
-                var length = array.Length;
-                for (uint i = 0; i < length; i++)
+                // Enumerate own index properties rather than scanning 0..Length blindly; holes
+                // become null without touching nonexistent elements.
+                var indices = new List<uint>();
+                foreach (var key in array.GetOwnPropertyKeys(Types.String))
                 {
-                    if (i > 0)
+                    if (key.Type != Types.String)
+                    {
+                        continue;
+                    }
+
+                    if (uint.TryParse(key.AsString(), NumberStyles.None, CultureInfo.InvariantCulture, out var index) &&
+                        index < length)
+                    {
+                        indices.Add(index);
+                    }
+                }
+
+                indices.Sort();
+                sb.Append('[');
+                uint position = 0;
+                var nextIndex = 0;
+                while (position < length)
+                {
+                    if (position > 0)
                     {
                         sb.Append(',');
                     }
 
-                    var element = array[i];
-                    if (element.Type is Types.Undefined or Types.Symbol || element.IsCallable())
+                    budget.EnterNode(engine, sb, depth + 1);
+                    if (nextIndex < indices.Count && indices[nextIndex] == position)
                     {
-                        sb.Append("null");
+                        var keyValue = JsString.Create(position.ToString(CultureInfo.InvariantCulture));
+                        var element = array.Get(keyValue, array);
+                        if (element.Type is Types.Undefined or Types.Symbol || element.IsCallable())
+                        {
+                            sb.Append("null");
+                        }
+                        else
+                        {
+                            WriteJson(engine, sb, element, visiting, depth + 1, budget);
+                        }
+
+                        nextIndex++;
                     }
                     else
                     {
-                        WriteJson(engine, sb, element, visiting, depth + 1);
+                        sb.Append("null");
                     }
+
+                    position++;
                 }
 
                 sb.Append(']');
@@ -366,14 +414,21 @@ public sealed class JintCodeEngine : ICodeEngine
         {
             sb.Append('{');
             var first = true;
-            foreach (var (key, descriptor) in obj.GetOwnProperties())
+            foreach (var (key, _) in obj.GetOwnProperties())
             {
-                if (!descriptor.Enumerable || key.Type != Types.String)
+                if (key.Type != Types.String)
                 {
                     continue;
                 }
 
-                var propertyValue = descriptor.Value ?? JsValue.Undefined;
+                var descriptor = obj.GetOwnProperty(key);
+                if (descriptor is null || !descriptor.Enumerable)
+                {
+                    continue;
+                }
+
+                // obj.Get invokes getters, matching JSON.stringify semantics.
+                var propertyValue = obj.Get(key, obj);
                 if (propertyValue.Type is Types.Undefined or Types.Symbol || propertyValue.IsCallable())
                 {
                     continue;
@@ -387,7 +442,7 @@ public sealed class JintCodeEngine : ICodeEngine
                 first = false;
                 AppendJsonString(sb, key.AsString());
                 sb.Append(':');
-                WriteJson(engine, sb, propertyValue, visiting, depth + 1);
+                WriteJson(engine, sb, propertyValue, visiting, depth + 1, budget);
             }
 
             sb.Append('}');
@@ -395,6 +450,42 @@ public sealed class JintCodeEngine : ICodeEngine
         finally
         {
             visiting.Remove(obj);
+        }
+    }
+
+    private sealed class JsonWriteBudget
+    {
+        public const int MaxNodes = 10_000;
+        public const int MaxChars = 256 * 1024;
+        private readonly CancellationToken _ct;
+        private int _nodes;
+
+        public JsonWriteBudget(CancellationToken ct) => _ct = ct;
+
+        public void EnterNode(Engine engine, StringBuilder sb, int depth)
+        {
+            _ct.ThrowIfCancellationRequested();
+
+            if (++_nodes > MaxNodes)
+            {
+                throw new JavaScriptException(
+                    engine.Intrinsics.TypeError,
+                    "Converting object to JSON exceeded maximum node count.");
+            }
+
+            if (depth > MaxJsonDepth)
+            {
+                throw new JavaScriptException(
+                    engine.Intrinsics.TypeError,
+                    "Converting object to JSON exceeded maximum depth.");
+            }
+
+            if (sb.Length > MaxChars)
+            {
+                throw new JavaScriptException(
+                    engine.Intrinsics.TypeError,
+                    "Converting object to JSON exceeded maximum output size.");
+            }
         }
     }
 
@@ -436,7 +527,13 @@ public sealed class JintCodeEngine : ICodeEngine
 
             if (line.Length > MaxLineChars)
             {
-                line = line[..MaxLineChars] + "…";
+                var cut = MaxLineChars;
+                if (char.IsHighSurrogate(line[cut - 1]))
+                {
+                    cut--;
+                }
+
+                line = line[..cut] + "…";
             }
 
             const string marker = "\n[console output truncated]\n";
@@ -485,34 +582,35 @@ public sealed class JintCodeEngine : ICodeEngine
         private readonly int _timeoutMs;
         private readonly long _maxStatements;
         private readonly CancellationToken _outerToken;
-        private readonly Stopwatch _watch = new();
+        private readonly CancellationToken _execToken;
+        private readonly long _deadlineTicks;
         private long _statements;
 
-        public BudgetConstraint(int timeoutMs, long maxStatements, CancellationToken outerToken)
+        public BudgetConstraint(int timeoutMs, long maxStatements, CancellationToken outerToken, CancellationToken execToken)
         {
             _timeoutMs = timeoutMs;
             _maxStatements = maxStatements;
             _outerToken = outerToken;
+            _execToken = execToken;
+            _deadlineTicks = Stopwatch.GetTimestamp() +
+                             (long)(Math.Max(1, timeoutMs) * (double)Stopwatch.Frequency / 1000.0);
         }
 
         public long Statements => _statements;
 
         public int TimeoutMs => _timeoutMs;
 
-        public bool TimedOut => !_outerToken.IsCancellationRequested && _watch.ElapsedMilliseconds >= _timeoutMs;
+        public bool TimedOut => !_outerToken.IsCancellationRequested && Stopwatch.GetTimestamp() >= _deadlineTicks;
 
         public void Begin()
         {
             _statements = 0;
-            _watch.Restart();
         }
-
-        public void End() => _watch.Stop();
 
         public override void Reset()
         {
-            // Jint calls Reset before and after each host entry; keep the statement count for reporting.
-            _watch.Restart();
+            // Jint calls Reset before and after each host entry; the wall-clock deadline and
+            // statement count must never be reset by host re-entry.
         }
 
         public override void Check()
@@ -522,7 +620,7 @@ public sealed class JintCodeEngine : ICodeEngine
                 throw new OperationCanceledException("Script execution cancelled.", _outerToken);
             }
 
-            if (_watch.ElapsedMilliseconds >= _timeoutMs)
+            if (_execToken.IsCancellationRequested || Stopwatch.GetTimestamp() >= _deadlineTicks)
             {
                 throw new TimeoutException($"Execution timed out after {_timeoutMs} ms.");
             }

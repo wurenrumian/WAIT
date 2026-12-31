@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
 
@@ -88,7 +89,7 @@ public sealed class GlobTool : ITool
         {
             matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false);
         }
-        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)
         {
             return Task.FromResult(ToolArguments.Error($"Glob failed: {ex.Message}"));
         }

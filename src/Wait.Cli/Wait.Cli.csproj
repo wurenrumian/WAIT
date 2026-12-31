@@ -3,6 +3,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>w8</AssemblyName>
     <RootNamespace>Wait.Cli</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PublishAot>true</PublishAot>
     <TrimMode>full</TrimMode>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>

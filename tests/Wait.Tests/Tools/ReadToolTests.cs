@@ -314,4 +314,92 @@ public sealed class ReadToolTests
         using var doc = JsonDocument.Parse("{\"path\":\"src/a.cs\"}");
         Assert.Equal("src/a.cs", tool.PermissionResource(doc.RootElement, h.Cwd));
     }
+
+    [Fact]
+    public async Task ReadSkill_RespectsSkillsDisableConfig()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-read-skill-disabled-" + Guid.NewGuid().ToString("N"));
+        var skillDir = Path.Combine(root, "alpha");
+        Directory.CreateDirectory(skillDir);
+        File.WriteAllText(
+            Path.Combine(skillDir, "SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha skill\n---\nALPHA-BODY\n");
+        try
+        {
+            using var h = new ToolHarness(new WaitConfig
+            {
+                Skills = [root],
+                SkillsOptions = new SkillsOptionsConfig { Disable = true },
+                Shell = new ShellConfig { Kind = "auto", TimeoutMs = 15000 },
+                ToolOutput = new ToolOutputConfig(),
+                Images = new ImagesConfig(),
+            });
+
+            var result = await h.RunAsync("read", h.Args(("path", "skill://alpha")));
+
+            Assert.True(result.IsError);
+            Assert.Contains("Skill not found", result.Output);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ReadTool_Utf16BomTextFile_NotRejectedAsBinary()
+    {
+        using var h = new ToolHarness();
+        var bytes = new byte[] { 0xFF, 0xFE }.Concat(Encoding.Unicode.GetBytes("hello utf16\n")).ToArray();
+        File.WriteAllBytes(h.PathInCwd("utf16.txt"), bytes);
+
+        var result = await h.RunAsync("read", h.Args(("path", "utf16.txt")));
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("hello utf16", result.Output);
+    }
+
+    [Fact]
+    public void ResolvePath_DriveRelativeWindowsPath_UsesCwdDrive()
+    {
+        var type = typeof(Wait.Cli.Tools.Builtin.ReadTool).Assembly.GetType("Wait.Cli.Tools.Builtin.ToolArguments", throwOnError: true)!;
+        var method = type.GetMethod("TryResolvePath", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.NotNull(method);
+            return;
+        }
+
+        var cwd = @"R:\work\proj";
+        var args = new object?[] { cwd, @"\foo\bar.txt", null, null };
+        var ok = (bool)method.Invoke(null, args)!;
+        Assert.True(ok);
+        Assert.Equal(@"R:\foo\bar.txt", args[2]);
+
+        var nulArgs = new object?[] { cwd, "bad\0name", null, null };
+        Assert.False((bool)method.Invoke(null, nulArgs)!);
+
+        var reservedArgs = new object?[] { cwd, "CON.txt", null, null };
+        Assert.False((bool)method.Invoke(null, reservedArgs)!);
+    }
+
+    [Fact]
+    public async Task Read_VeryLongLine_IsTruncatedWithoutReadingWholeLineIntoMemory()
+    {
+        using var h = new ToolHarness();
+        var line = new string('x', 300_000);
+        File.WriteAllText(h.PathInCwd("huge-line.txt"), line);
+
+        var result = await h.RunAsync("read", h.Args(("path", "huge-line.txt")));
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Contains("… [line truncated]", result.Output);
+        Assert.True(result.Output.Length < 5000, $"output length {result.Output.Length}");
+    }
 }

@@ -9,6 +9,7 @@ public enum CliCommandKind
     Acp,
     Memory,
     Doctor,
+    Unknown,
 }
 
 public sealed record ParsedCli(
@@ -16,7 +17,8 @@ public sealed record ParsedCli(
     SessionLaunchContext Launch,
     string? TraceFile,
     bool TraceStderr,
-    bool MemoryJson = false);
+    bool MemoryJson = false,
+    string? Error = null);
 
 public static class ArgParser
 {
@@ -37,7 +39,8 @@ public static class ArgParser
         }
 
         var kind = CliCommandKind.Help;
-        var startIndex = 0;
+        var startIndex = 1;
+        string? error = null;
 
         switch (args[0])
         {
@@ -45,39 +48,49 @@ public static class ArgParser
             case "-v":
             case "version":
                 kind = CliCommandKind.Version;
-                startIndex = 1;
                 break;
             case "acp":
                 kind = CliCommandKind.Acp;
-                startIndex = 1;
                 break;
             case "memory":
                 kind = CliCommandKind.Memory;
-                startIndex = 1;
                 break;
             case "doctor":
                 kind = CliCommandKind.Doctor;
-                startIndex = 1;
                 break;
             case "--help":
             case "-h":
             case "help":
                 kind = CliCommandKind.Help;
-                startIndex = 1;
                 break;
+            default:
+                kind = CliCommandKind.Unknown;
+                error = $"Unknown command: {args[0]}";
+                return new ParsedCli(
+                    kind,
+                    new SessionLaunchContext(args),
+                    traceFile,
+                    traceStderr,
+                    memoryJson,
+                    error);
         }
 
         for (var i = startIndex; i < args.Length; i++)
         {
             var arg = args[i];
-            if (arg == "--version" || arg == "-v")
-            {
-                kind = CliCommandKind.Version;
-                continue;
-            }
-
             if (TryConsumeOption(args, ref i, "--trace-file", out var tf))
             {
+                if (string.IsNullOrWhiteSpace(tf))
+                {
+                    return new ParsedCli(
+                        kind,
+                        new SessionLaunchContext(args),
+                        traceFile,
+                        traceStderr,
+                        memoryJson,
+                        "Option --trace-file requires a value.");
+                }
+
                 traceFile = tf;
                 continue;
             }
@@ -118,7 +131,7 @@ public static class ArgParser
             }
 
             value = string.Empty;
-            return false;
+            return true;
         }
 
         var prefix = optionName + "=";

@@ -85,7 +85,7 @@ public static class OmpCompatReader
 
         foreach (var rawLine in yamlText.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
+            var line = StripTrailingComment(rawLine.TrimEnd('\r'));
             if (IsBlankOrComment(line))
             {
                 continue;
@@ -190,7 +190,7 @@ public static class OmpCompatReader
 
         foreach (var rawLine in yamlText.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
+            var line = StripTrailingComment(rawLine.TrimEnd('\r'));
             if (IsBlankOrComment(line))
             {
                 continue;
@@ -358,10 +358,23 @@ public static class OmpCompatReader
 
             if (inThinking)
             {
-                if (TrySplitKeyValue(trimmed, out var tk, out _) && tk.Equals("efforts", StringComparison.Ordinal))
+                if (TrySplitKeyValue(trimmed, out var tk, out var tv) && tk.Equals("efforts", StringComparison.Ordinal))
                 {
-                    inEfforts = true;
-                    effortsIndent = indent;
+                    if (tv.StartsWith('[') && tv.EndsWith(']'))
+                    {
+                        foreach (var effort in ParseFlowList(tv))
+                        {
+                            if (!string.IsNullOrWhiteSpace(effort))
+                            {
+                                curModel.Efforts.Add(effort);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        inEfforts = true;
+                        effortsIndent = indent;
+                    }
                 }
 
                 continue;
@@ -411,24 +424,145 @@ public static class OmpCompatReader
                 model.Reasoning = scalar.Equals("true", StringComparison.OrdinalIgnoreCase);
                 break;
             case "input":
-                inInputList = true;
-                inputIndent = indent;
+                if (rawVal.StartsWith('[') && rawVal.EndsWith(']'))
+                {
+                    foreach (var item in ParseFlowList(rawVal))
+                    {
+                        if (item.Equals("image", StringComparison.OrdinalIgnoreCase))
+                        {
+                            model.Vision = true;
+                        }
+                    }
+                }
+                else
+                {
+                    inInputList = true;
+                    inputIndent = indent;
+                }
+
                 break;
             case "thinking":
-                inThinking = true;
-                thinkingIndent = indent;
+                if (rawVal.StartsWith('{') && rawVal.EndsWith('}'))
+                {
+                    ParseThinkingFlowMap(model, rawVal);
+                }
+                else
+                {
+                    inThinking = true;
+                    thinkingIndent = indent;
+                }
+
                 break;
         }
+    }
+
+    private static void ParseThinkingFlowMap(ModelBuilder model, string rawVal)
+    {
+        var inner = rawVal[1..^1];
+        var marker = inner.IndexOf("efforts", StringComparison.Ordinal);
+        if (marker < 0)
+        {
+            return;
+        }
+
+        var colon = inner.IndexOf(':', marker + "efforts".Length);
+        if (colon < 0)
+        {
+            return;
+        }
+
+        var start = inner.IndexOf('[', colon + 1);
+        var end = start >= 0 ? inner.IndexOf(']', start + 1) : -1;
+        if (start < 0 || end < 0)
+        {
+            return;
+        }
+
+        foreach (var effort in ParseFlowList(inner[start..(end + 1)]))
+        {
+            if (!string.IsNullOrWhiteSpace(effort))
+            {
+                model.Efforts.Add(effort);
+            }
+        }
+    }
+
+    private static List<string> ParseFlowList(string text)
+    {
+        var list = new List<string>();
+        var inner = text.Trim();
+        if (inner.Length >= 2 && inner[0] == '[' && inner[^1] == ']')
+        {
+            inner = inner[1..^1];
+        }
+
+        foreach (var part in inner.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var item = UnquoteScalar(part.Trim());
+            if (item.Length > 0)
+            {
+                list.Add(item);
+            }
+        }
+
+        return list;
+    }
+
+    private const long MaxCompatFileBytes = 4 * 1024 * 1024;
+
+    private static string? TryReadCompatFile(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > MaxCompatFileBytes)
+            {
+                return null;
+            }
+
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var text = reader.ReadToEnd();
+            return text.Length > MaxCompatFileBytes ? null : text;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    private static string StripTrailingComment(string line)
+    {
+        var inSingle = false;
+        var inDouble = false;
+        for (var i = 0; i < line.Length; i++)
+        {
+            var c = line[i];
+            if (c == '\'' && !inDouble)
+            {
+                inSingle = !inSingle;
+            }
+            else if (c == '"' && !inSingle && (i == 0 || line[i - 1] != '\\'))
+            {
+                inDouble = !inDouble;
+            }
+            else if (c == '#' && !inSingle && !inDouble && (i == 0 || char.IsWhiteSpace(line[i - 1])))
+            {
+                return line[..i].TrimEnd();
+            }
+        }
+
+        return line;
     }
 
     private static string? ReadDefaultModelFromConfig(string dir)
     {
         foreach (var name in new[] { "config.yml", "config.yaml" })
         {
-            var path = Path.Combine(dir, name);
-            if (File.Exists(path))
+            var text = TryReadCompatFile(Path.Combine(dir, name));
+            if (text is not null)
             {
-                return ParseDefaultModelFromConfigYaml(File.ReadAllText(path));
+                return ParseDefaultModelFromConfigYaml(text);
             }
         }
 
@@ -439,10 +573,10 @@ public static class OmpCompatReader
     {
         foreach (var name in new[] { "models.yml", "models.yaml" })
         {
-            var path = Path.Combine(dir, name);
-            if (File.Exists(path))
+            var text = TryReadCompatFile(Path.Combine(dir, name));
+            if (text is not null)
             {
-                return ParseModelsYaml(File.ReadAllText(path));
+                return ParseModelsYaml(text);
             }
         }
 
@@ -453,15 +587,15 @@ public static class OmpCompatReader
     {
         foreach (var name in new[] { "mcp.json", ".mcp.json" })
         {
-            var path = Path.Combine(dir, name);
-            if (!File.Exists(path))
+            var text = TryReadCompatFile(Path.Combine(dir, name));
+            if (text is null)
             {
                 continue;
             }
 
             try
             {
-                var parsed = JsonSerializer.Deserialize(File.ReadAllText(path), AcpJsonContext.Default.OmpMcpFile);
+                var parsed = JsonSerializer.Deserialize(text, AcpJsonContext.Default.OmpMcpFile);
                 if (parsed?.McpServers is not null)
                 {
                     return parsed.McpServers;

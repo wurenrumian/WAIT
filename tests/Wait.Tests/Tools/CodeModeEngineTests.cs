@@ -211,7 +211,7 @@ public sealed class CodeModeEngineTests
     }
 
     [Fact]
-    public async Task Execute_MaxStatementsExceeded_TimesOutQuickly()
+    public async Task StatementsOverflow_NotMarkedTimedOut()
     {
         var result = await Engine.ExecuteAsync(
             "let x = 0; while (true) { x++; }",
@@ -219,8 +219,59 @@ public sealed class CodeModeEngineTests
             Limits(timeoutMs: 10000, maxStatements: 5000),
             CancellationToken.None);
 
-        Assert.True(result.TimedOut);
+        Assert.False(result.TimedOut);
         Assert.Contains("statement limit", result.Error);
+    }
+
+    [Fact]
+    public async Task BudgetConstraint_DoesNotResetDeadlineAcrossHostReentry()
+    {
+        var bindings = Bindings(Binding("srv", "noop", (_, _) => Task.FromResult(new ToolResult("ok"))));
+        var sw = Stopwatch.StartNew();
+        var result = await Engine.ExecuteAsync(
+            "while (true) { mcp.srv.noop({}); }",
+            bindings,
+            Limits(timeoutMs: 150, maxStatements: 100_000_000),
+            CancellationToken.None);
+        sw.Stop();
+
+        Assert.True(result.TimedOut);
+        Assert.Contains("timed out", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"took {sw.Elapsed.TotalMilliseconds} ms");
+    }
+
+    [Fact]
+    public async Task ConsoleLog_DagFanOutObject_And_SparseArray_BoundedWithoutOom()
+    {
+        var dag = await Engine.ExecuteAsync(
+            "let x = {a: 1}; for (let i = 0; i < 30; i++) x = {l: x, r: x}; console.log(x);",
+            NoBindings,
+            Limits(timeoutMs: 2000, maxStatements: 10_000_000),
+            CancellationToken.None);
+
+        Assert.Null(dag.Error);
+        Assert.False(dag.TimedOut);
+        Assert.True(dag.Output.Length < 1024, $"output length {dag.Output.Length}");
+        Assert.Equal("[object]", dag.Output);
+
+        var sparse = await Engine.ExecuteAsync(
+            "let a = []; a[10000000] = 1; console.log(a);",
+            NoBindings,
+            Limits(timeoutMs: 2000, maxStatements: 10_000_000),
+            CancellationToken.None);
+
+        Assert.Null(sparse.Error);
+        Assert.False(sparse.TimedOut);
+        Assert.True(sparse.Output.Length < 1024, $"output length {sparse.Output.Length}");
+        Assert.Equal("[object]", sparse.Output);
+
+        var getter = await Engine.ExecuteAsync(
+            "const o = { get a() { return 42; } }; console.log(o);",
+            NoBindings,
+            Limits(),
+            CancellationToken.None);
+        Assert.Null(getter.Error);
+        Assert.Equal("{\"a\":42}", getter.Output);
     }
 
     [Fact]

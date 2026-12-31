@@ -338,8 +338,96 @@ public sealed class McpStdioTests
 
         Assert.True(result.IsError);
         Assert.Contains("timed out", result.Output);
-        // Initial attempt + one reconnect retry.
-        Assert.Equal(2, context.Runner.StartCount);
+        // Timeouts are not transport interruptions: no reconnect retry.
+        Assert.Equal(1, context.Runner.StartCount);
+    }
+
+    [Fact]
+    public async Task ProtocolError_DoesNotRetryOrKillStdioProcess()
+    {
+        var callCount = 0;
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"strict\",\"description\":\"Strict\"}]}");
+                case "tools/call":
+                    callCount++;
+                    return TestStdioServer.Error(id, -32602, "invalid params");
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config());
+        Assert.True(context.Registry.TryGet("alpha/strict", out var tool));
+
+        var first = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.True(first.IsError);
+        Assert.Contains("invalid params", first.Output);
+        Assert.Equal(1, context.Runner.StartCount);
+        Assert.Equal(1, callCount);
+        Assert.False(context.Runner.Processes[0].Killed);
+
+        var second = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.True(second.IsError);
+        Assert.Equal(1, context.Runner.StartCount);
+        Assert.Equal(2, callCount);
+        Assert.False(context.Runner.Processes[0].Killed);
+    }
+
+    [Fact]
+    public async Task IdleReap_DoesNotTearDownActiveCall()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim(false);
+        var script = Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"slow\",\"description\":\"Slow\"}]}");
+                case "tools/call":
+                    entered.TrySetResult();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                    return TestStdioServer.Result(id, "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}");
+                default:
+                    return null;
+            }
+        });
+
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var options = new McpManagerOptions
+        {
+            Clock = () => now,
+            IdleTimeoutMs = 60_000,
+            IdleReapIntervalMs = 3_600_000,
+        };
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config(), options);
+        Assert.True(context.Registry.TryGet("alpha/slow", out var tool));
+
+        var callTask = tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        now = now.AddSeconds(120);
+        Assert.Equal(0, await context.Manager.ReapIdleAsync());
+        Assert.False(context.Runner.Processes[0].Killed);
+
+        release.Set();
+        var result = await callTask;
+        Assert.False(result.IsError, result.Output);
+        Assert.Equal("done", result.Output);
+        Assert.Equal(1, context.Runner.StartCount);
     }
 
     [Fact]

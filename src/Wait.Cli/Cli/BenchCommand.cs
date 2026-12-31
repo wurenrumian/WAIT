@@ -66,30 +66,200 @@ public static class BenchCommand
             return usageExit;
         }
 
-        var results = new List<BenchResult>(options.Scenarios.Count);
+        if (options.Scenarios.Count == 1)
+        {
+            var single = RunScenario(options.Scenarios[0], options.Quick);
+            if (options.Json)
+            {
+                WriteJson(output, [single]);
+            }
+            else
+            {
+                WriteHuman(output, [single]);
+            }
+
+            return single.Pass ? 0 : 1;
+        }
+
+        // Multiple scenarios (e.g. `w8 bench all`): run each scenario in its own child process
+        // so the process-lifetime peak working set of an earlier scenario cannot contaminate
+        // the next scenario's budget check.
+        return RunIsolated(output, options);
+    }
+
+    private static int RunIsolated(TextWriter output, BenchOptions options)
+    {
+        var processPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(processPath))
+        {
+            var fallback = new List<BenchResult>(options.Scenarios.Count);
+            foreach (var scenario in options.Scenarios)
+            {
+                fallback.Add(RunScenario(scenario, options.Quick));
+            }
+
+            if (options.Json)
+            {
+                WriteJson(output, fallback);
+            }
+            else
+            {
+                WriteHuman(output, fallback);
+            }
+
+            return fallback.Any(static r => !r.Pass) ? 1 : 0;
+        }
+
+        var jsonItems = new List<string>(options.Scenarios.Count);
+        var exitCode = 0;
         foreach (var scenario in options.Scenarios)
         {
-            results.Add(RunScenario(scenario, options.Quick));
+            var psi = new ProcessStartInfo
+            {
+                FileName = processPath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("bench");
+            psi.ArgumentList.Add(scenario);
+            if (options.Json)
+            {
+                psi.ArgumentList.Add("--json");
+            }
+
+            if (options.Quick)
+            {
+                psi.ArgumentList.Add("--quick");
+            }
+
+            var childStdout = string.Empty;
+            var childStderr = string.Empty;
+            int childExit;
+            try
+            {
+                using var child = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start scenario process.");
+                var stdoutTask = child.StandardOutput.ReadToEndAsync();
+                var stderrTask = child.StandardError.ReadToEndAsync();
+                child.WaitForExit();
+                childStdout = stdoutTask.GetAwaiter().GetResult();
+                childStderr = stderrTask.GetAwaiter().GetResult();
+                childExit = child.ExitCode;
+            }
+            catch (Exception ex)
+            {
+                childExit = 1;
+                childStderr = ex.Message;
+            }
+
+            if (childExit != 0)
+            {
+                exitCode = childExit == 2 ? 2 : (exitCode == 0 ? 1 : exitCode);
+            }
+
+            if (options.Json)
+            {
+                var raw = childStdout.Trim();
+                if (childExit is 0 or 1 && IsJsonObject(raw))
+                {
+                    jsonItems.Add(raw);
+                }
+                else
+                {
+                    if (exitCode == 0)
+                    {
+                        exitCode = 1;
+                    }
+
+                    jsonItems.Add(SerializeResult(Failed(
+                        scenario,
+                        BudgetFor(scenario),
+                        $"isolated scenario exited {childExit}: {Clip(childStderr.Trim())}")));
+                }
+            }
+            else
+            {
+                if (childStdout.Length > 0)
+                {
+                    output.Write(childStdout);
+                }
+
+                if (childExit != 0 && childStdout.Trim().Length == 0)
+                {
+                    output.WriteLine($"scenario: {scenario}");
+                    output.WriteLine("  status: failed");
+                    output.WriteLine($"  reason: isolated scenario exited {childExit}: {Clip(childStderr.Trim())}");
+                }
+            }
         }
 
         if (options.Json)
         {
-            WriteJson(output, results);
-        }
-        else
-        {
-            WriteHuman(output, results);
-        }
-
-        foreach (var result in results)
-        {
-            if (!result.Pass)
+            output.Write('[');
+            for (var i = 0; i < jsonItems.Count; i++)
             {
-                return 1;
+                if (i > 0)
+                {
+                    output.Write(',');
+                }
+
+                output.Write(jsonItems[i]);
             }
+
+            output.WriteLine(']');
         }
 
-        return 0;
+        return exitCode;
+    }
+
+    private static int BudgetFor(string scenario) => scenario switch
+    {
+        "idle" => IdleBudgetMb,
+        "text" => TextBudgetMb,
+        "images" => ImagesBudgetMb,
+        "codemode" => CodeModeBudgetMb,
+        _ => 0,
+    };
+
+    private static bool IsJsonObject(string json)
+    {
+        if (json.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string SerializeResult(BenchResult result)
+    {
+        using var stream = new MemoryStream(256);
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            WriteResult(writer, result);
+        }
+
+        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+    }
+
+    private static string Clip(string text)
+    {
+        if (text.Length == 0)
+        {
+            return "(no stderr)";
+        }
+
+        var singleLine = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return singleLine.Length <= 200 ? singleLine : singleLine[..200];
     }
 
     private static BenchOptions? ParseArgs(string[] args, TextWriter output, out int exitCode)

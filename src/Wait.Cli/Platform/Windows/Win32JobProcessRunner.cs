@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using Wait.Cli.Cli;
 using Wait.Cli.Config;
 
@@ -10,7 +11,7 @@ namespace Wait.Cli.Platform.Windows;
 /// Windows process primitives backed by Job Objects with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
 /// Every child (and its descendants) lives in its own job so timeout/cancel/dispose kills the whole tree.
 /// </summary>
-public sealed class Win32JobProcessRunner : IProcessRunner
+public sealed partial class Win32JobProcessRunner : IProcessRunner
 {
     private const int JobObjectExtendedLimitInfoClass = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
@@ -37,7 +38,7 @@ public sealed class Win32JobProcessRunner : IProcessRunner
             FileName = shell.FileName,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardInput = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
@@ -71,19 +72,39 @@ public sealed class Win32JobProcessRunner : IProcessRunner
             return new ProcessRunResult(-1, string.Empty, ex.Message, TimedOut: false, Cancelled: false);
         }
 
-        var job = IntPtr.Zero;
+        SafeJobHandle? job = null;
         var jobAssigned = false;
         try
         {
-            job = CreateKillOnCloseJob();
-            if (job != IntPtr.Zero)
+            // Close the redirected stdin immediately: a shell started under `w8 acp` must never
+            // inherit (or compete for) the parent's ACP stdin pipe.
+            try
             {
-                jobAssigned = AssignProcessToJobObject(job, proc.Handle);
-                if (!jobAssigned)
+                proc.StandardInput.Close();
+            }
+            catch
+            {
+                // Best effort; process may have exited already.
+            }
+
+            try
+            {
+                job = CreateKillOnCloseJob();
+                if (job is not null)
                 {
-                    CloseHandle(job);
-                    job = IntPtr.Zero;
+                    jobAssigned = AssignProcessToJobObject(job, proc.Handle);
+                    if (!jobAssigned)
+                    {
+                        job.Dispose();
+                        job = null;
+                    }
                 }
+            }
+            catch
+            {
+                job?.Dispose();
+                job = null;
+                jobAssigned = false;
             }
 
             var stdout = new BoundedOutput(onStdout);
@@ -157,11 +178,7 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         }
         finally
         {
-            if (job != IntPtr.Zero)
-            {
-                CloseHandle(job);
-            }
-
+            job?.Dispose();
             proc.Dispose();
         }
     }
@@ -200,28 +217,91 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         }
 
         var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start process '{fileName}'.");
-        var job = CreateKillOnCloseJob();
+        SafeJobHandle? job = null;
         var assigned = false;
-        if (job != IntPtr.Zero)
+        try
         {
-            assigned = AssignProcessToJobObject(job, proc.Handle);
-            if (!assigned)
+            job = CreateKillOnCloseJob();
+            if (job is not null)
             {
-                CloseHandle(job);
-                job = IntPtr.Zero;
+                assigned = AssignProcessToJobObject(job, proc.Handle);
+                if (!assigned)
+                {
+                    job.Dispose();
+                    job = null;
+                }
             }
-        }
 
-        return new Win32ChildProcess(proc, job, assigned);
+            return new Win32ChildProcess(proc, job, assigned);
+        }
+        catch
+        {
+            // Never leak a started child or job handle when setup fails after Process.Start.
+            job?.Dispose();
+            try
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Process may have already exited.
+            }
+
+            proc.Dispose();
+            throw;
+        }
     }
 
     private static async Task PumpAsync(StreamReader reader, BoundedOutput output)
     {
+        var buffer = new char[4096];
+        var line = new StringBuilder(256);
+        var skipLineFeed = false;
         try
         {
-            while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+            while (true)
             {
-                output.AddLine(line);
+                var read = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                for (var i = 0; i < read; i++)
+                {
+                    var ch = buffer[i];
+                    if (ch == '\r')
+                    {
+                        output.AddLine(line.ToString());
+                        line.Clear();
+                        skipLineFeed = true;
+                        continue;
+                    }
+
+                    if (ch == '\n')
+                    {
+                        if (skipLineFeed)
+                        {
+                            skipLineFeed = false;
+                            continue;
+                        }
+
+                        output.AddLine(line.ToString());
+                        line.Clear();
+                        continue;
+                    }
+
+                    skipLineFeed = false;
+                    if (line.Length < OutputLimitChars)
+                    {
+                        line.Append(ch);
+                    }
+                }
+            }
+
+            if (line.Length > 0)
+            {
+                output.AddLine(line.ToString());
             }
         }
         catch (IOException)
@@ -232,14 +312,17 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         }
     }
 
-    private static void KillTree(Process proc, IntPtr job, bool jobAssigned)
+    private static void KillTree(Process proc, SafeJobHandle? job, bool jobAssigned)
     {
-        if (jobAssigned && job != IntPtr.Zero)
+        try
         {
-            if (TerminateJobObject(job, 1))
+            if (jobAssigned && job is not null && !job.IsInvalid && TerminateJobObject(job, 1))
             {
                 return;
             }
+        }
+        catch (ObjectDisposedException)
+        {
         }
 
         try
@@ -252,14 +335,15 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         }
     }
 
-    private static IntPtr CreateKillOnCloseJob()
+    private static SafeJobHandle? CreateKillOnCloseJob()
     {
-        var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
-        if (job == IntPtr.Zero)
+        var raw = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (raw == IntPtr.Zero || raw == new IntPtr(-1))
         {
-            return IntPtr.Zero;
+            return null;
         }
 
+        var job = new SafeJobHandle(raw, ownsHandle: true);
         var info = new JobObjectExtendedLimitInformation
         {
             BasicLimitInformation = new JobObjectBasicLimitInformation
@@ -270,8 +354,8 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         var size = (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>();
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInfoClass, ref info, size))
         {
-            CloseHandle(job);
-            return IntPtr.Zero;
+            job.Dispose();
+            return null;
         }
 
         return job;
@@ -279,6 +363,7 @@ public sealed class Win32JobProcessRunner : IProcessRunner
 
     private sealed class BoundedOutput
     {
+        private readonly Lock _gate = new();
         private readonly StringBuilder _builder = new();
         private readonly Action<string>? _onLine;
         private bool _truncated;
@@ -291,34 +376,43 @@ public sealed class Win32JobProcessRunner : IProcessRunner
         public void AddLine(string line)
         {
             _onLine?.Invoke(line);
-            if (_truncated)
+            lock (_gate)
             {
-                return;
-            }
+                if (_truncated)
+                {
+                    return;
+                }
 
-            if (_builder.Length + line.Length + 1 > OutputLimitChars)
-            {
-                var keep = Math.Min(OutputKeepChars, _builder.Length);
-                _builder.Length = keep;
-                _builder.Append(TruncationMarker);
-                _truncated = true;
-                return;
-            }
+                if (_builder.Length + line.Length + 1 > OutputLimitChars)
+                {
+                    var keep = Math.Min(OutputKeepChars, _builder.Length);
+                    _builder.Length = keep;
+                    _builder.Append(TruncationMarker);
+                    _truncated = true;
+                    return;
+                }
 
-            _builder.Append(line).Append('\n');
+                _builder.Append(line).Append('\n');
+            }
         }
 
-        public override string ToString() => _builder.ToString();
+        public override string ToString()
+        {
+            lock (_gate)
+            {
+                return _builder.ToString();
+            }
+        }
     }
 
     private sealed class Win32ChildProcess : IChildProcess
     {
         private readonly Process _process;
         private readonly bool _jobAssigned;
-        private IntPtr _job;
-        private bool _disposed;
+        private SafeJobHandle? _job;
+        private int _disposed;
 
-        public Win32ChildProcess(Process process, IntPtr job, bool jobAssigned)
+        public Win32ChildProcess(Process process, SafeJobHandle? job, bool jobAssigned)
         {
             _process = process;
             _job = job;
@@ -367,42 +461,24 @@ public sealed class Win32JobProcessRunner : IProcessRunner
 
         public void Kill()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
 
-            var job = _job;
-            if (_jobAssigned && job != IntPtr.Zero && TerminateJobObject(job, 1))
-            {
-                return;
-            }
-
-            try
-            {
-                _process.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                // Already exited.
-            }
+            KillCore();
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
             }
 
-            _disposed = true;
-            try
-            {
-                Kill();
-            }
-            catch
-            {
-            }
+            // Kill before releasing the job handle / process: a close-only path would wait out
+            // the full 2s exit grace period before KILL_ON_JOB_CLOSE finally fires.
+            KillCore();
 
             try
             {
@@ -414,39 +490,77 @@ public sealed class Win32JobProcessRunner : IProcessRunner
             {
             }
 
-            var job = _job;
-            _job = IntPtr.Zero;
-            if (job != IntPtr.Zero)
+            var job = Interlocked.Exchange(ref _job, null);
+            job?.Dispose();
+            _process.Dispose();
+        }
+
+        private void KillCore()
+        {
+            var job = Volatile.Read(ref _job);
+            if (_jobAssigned && job is not null && !job.IsInvalid)
             {
-                CloseHandle(job);
+                try
+                {
+                    if (TerminateJobObject(job, 1))
+                    {
+                        return;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
             }
 
-            _process.Dispose();
+            try
+            {
+                _process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Already exited or disposed.
+            }
         }
     }
 
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, IntPtr lpName);
+    /// <summary>
+    /// Owns a job-object handle so concurrent <see cref="Win32ChildProcess.Kill"/> and
+    /// disposal can never close a handle still in use by a P/Invoke call.
+    /// </summary>
+    internal sealed partial class SafeJobHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeJobHandle(IntPtr handle, bool ownsHandle)
+            : base(ownsHandle)
+        {
+            SetHandle(handle);
+        }
 
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        protected override bool ReleaseHandle() => CloseHandle(handle);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool CloseHandle(IntPtr hObject);
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true)]
+    private static partial IntPtr CreateJobObjectW(IntPtr lpJobAttributes, IntPtr lpName);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetInformationJobObject(
-        IntPtr hJob,
+    private static partial bool SetInformationJobObject(
+        SafeJobHandle hJob,
         int infoClass,
         ref JobObjectExtendedLimitInformation info,
         uint length);
 
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    private static partial bool AssignProcessToJobObject(SafeJobHandle hJob, IntPtr hProcess);
 
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool TerminateJobObject(IntPtr hJob, uint exitCode);
-
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr hObject);
+    private static partial bool TerminateJobObject(SafeJobHandle hJob, uint exitCode);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct JobObjectBasicLimitInformation

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
@@ -20,7 +21,7 @@ public sealed class TransportClosedException : IOException
 /// Write failures (EPIPE / disposed stream / IO error) are surfaced through <see cref="Faulted"/>
 /// instead of escaping the writer loop; the peer treats them as a graceful close.
 /// </summary>
-public sealed class NdjsonTransport : IAsyncDisposable
+public sealed partial class NdjsonTransport : IAsyncDisposable
 {
     public const int MaxLineBytes = 16 * 1024 * 1024;
 
@@ -33,6 +34,7 @@ public sealed class NdjsonTransport : IAsyncDisposable
     private readonly CancellationTokenSource _writerCts = new();
     private readonly Task _writerTask;
     private readonly TaskCompletionSource<Exception?> _faulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly bool _leaveOpen;
     private int _disposed;
 
     /// <summary>
@@ -54,16 +56,17 @@ public sealed class NdjsonTransport : IAsyncDisposable
         return Console.OpenStandardOutput();
     }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetStdHandle(int nStdHandle);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr GetStdHandle(int nStdHandle);
 
     private const int StdOutputHandle = -11;
 
-    public NdjsonTransport(Stream input, Stream output, TraceLogger trace)
+    public NdjsonTransport(Stream input, Stream output, TraceLogger trace, bool leaveOpen = true)
     {
         _input = input;
         _output = output;
         _trace = trace;
+        _leaveOpen = leaveOpen;
         _outbound = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
         {
             SingleReader = true,
@@ -117,43 +120,110 @@ public sealed class NdjsonTransport : IAsyncDisposable
 
     /// <summary>
     /// Reads UTF-8 NDJSON lines sequentially until EOF or cancellation.
+    /// Lines are delimited by a single <c>\n</c> (an optional immediately preceding <c>\r</c> is stripped);
+    /// bare <c>\r</c> bytes are payload, and a line growing past <see cref="MaxLineBytes"/> is rejected
+    /// immediately without buffering the rest of the stream.
     /// </summary>
     public async IAsyncEnumerable<string> ReadLinesAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
-        using var reader = new StreamReader(_input, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 16 * 1024, leaveOpen: true);
-
-        while (!ct.IsCancellationRequested)
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var lineBytes = new ArrayBufferWriter<byte>(1024);
+        try
         {
-            string? line;
-            try
+            while (true)
             {
-                line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                yield break;
-            }
+                if (ct.IsCancellationRequested)
+                {
+                    yield break;
+                }
 
-            if (line is null)
-            {
-                yield break;
-            }
+                int read;
+                try
+                {
+                    read = await _input.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    yield break;
+                }
 
-            if (line.Length == 0)
-            {
-                continue;
-            }
+                if (read <= 0)
+                {
+                    if (lineBytes.WrittenCount > 0)
+                    {
+                        var tailLine = DecodeLine(lineBytes);
+                        if (tailLine.Length > 0)
+                        {
+                            _trace.Log("in", tailLine);
+                            yield return tailLine;
+                        }
+                    }
 
-            if (Utf8NoBom.GetByteCount(line) > MaxLineBytes)
-            {
-                _trace.Log("error", $"Inbound NDJSON line exceeded {MaxLineBytes} bytes and was rejected.");
-                throw new InvalidOperationException($"Inbound NDJSON line exceeds max {MaxLineBytes} bytes.");
-            }
+                    yield break;
+                }
 
-            _trace.Log("in", line);
-            yield return line;
+                var offset = 0;
+                while (offset < read)
+                {
+                    var (newlineIndex, segmentLength) = FindNewline(buffer, offset, read);
+                    AppendLineBytes(lineBytes, buffer, offset, segmentLength);
+                    offset += segmentLength;
+                    if (newlineIndex < 0)
+                    {
+                        break;
+                    }
+
+                    offset++; // consume '\n'
+                    var line = DecodeLine(lineBytes);
+                    if (line.Length > 0)
+                    {
+                        _trace.Log("in", line);
+                        yield return line;
+                    }
+                }
+            }
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static (int NewlineIndex, int SegmentLength) FindNewline(byte[] buffer, int offset, int read)
+    {
+        var span = buffer.AsSpan(offset, read - offset);
+        var index = span.IndexOf((byte)'\n');
+        return index < 0 ? (-1, read - offset) : (index, index);
+    }
+
+    private void AppendLineBytes(ArrayBufferWriter<byte> lineBytes, byte[] buffer, int offset, int count)
+    {
+        if (count == 0)
+        {
+            return;
+        }
+
+        if (count > MaxLineBytes - lineBytes.WrittenCount)
+        {
+            _trace.Log("error", $"Inbound NDJSON line exceeded {MaxLineBytes} bytes and was rejected.");
+            throw new InvalidOperationException($"Inbound NDJSON line exceeds max {MaxLineBytes} bytes.");
+        }
+
+        lineBytes.Write(buffer.AsSpan(offset, count));
+    }
+
+    private static string DecodeLine(ArrayBufferWriter<byte> lineBytes)
+    {
+        var span = lineBytes.WrittenSpan;
+        if (span.Length > 0 && span[^1] == (byte)'\r')
+        {
+            span = span[..^1];
+        }
+
+        var line = Utf8NoBom.GetString(span);
+        lineBytes.Clear();
+        return line;
     }
 
     private async Task WriteLoopAsync()
@@ -216,6 +286,39 @@ public sealed class NdjsonTransport : IAsyncDisposable
         }
 
         _faulted.TrySetResult(null);
-        _writerCts.Dispose();
+
+        if (_writerTask.IsCompleted)
+        {
+            _writerCts.Dispose();
+        }
+        else
+        {
+            // The abandoned writer still observes _writerCts.Token; dispose only after it exits.
+            _ = _writerTask.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                _writerCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        if (!_leaveOpen)
+        {
+            try
+            {
+                _input.Dispose();
+            }
+            catch (IOException)
+            {
+            }
+
+            try
+            {
+                _output.Dispose();
+            }
+            catch (IOException)
+            {
+            }
+        }
     }
 }

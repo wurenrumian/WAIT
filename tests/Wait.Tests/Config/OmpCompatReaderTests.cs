@@ -76,6 +76,62 @@ public sealed class OmpCompatReaderTests
     }
 
     [Fact]
+    public void OmpCompat_CommentsAndFlowArrays_ParsedCleanly()
+    {
+        const string sample = """
+            providers:
+              magpie:
+                api: openai-completions # trailing comment
+                baseUrl: "http://127.0.0.1:3425/v1" # quoted # hash stays inside value
+                models:
+                  - id: auto/flash # model id comment
+                    name: "Flash # not a comment"
+                    input: [text, image] # flow array
+                    thinking: { efforts: [low, high] } # flow map
+                    reasoning: true # bool comment
+            """;
+
+        var (providers, models) = OmpCompatReader.ParseModelsYaml(sample);
+
+        var provider = Assert.Single(providers);
+        Assert.Equal("openai-completions", provider.DefaultApi);
+        Assert.Equal("http://127.0.0.1:3425/v1", provider.BaseUrl);
+        var model = Assert.Single(models);
+        Assert.Equal("magpie/auto/flash", model.FullId);
+        Assert.Equal("Flash # not a comment", model.Name);
+        Assert.True(model.Vision);
+        Assert.True(model.Reasoning);
+        Assert.Equal(["low", "high"], model.ThinkingEfforts);
+    }
+
+    [Fact]
+    public void Load_UnreadableCompatFile_DoesNotThrow()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "w8-omp-lock-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "models.yml");
+            File.WriteAllText(path, "providers:\n  p:\n    models:\n      - id: x\n");
+            using (var lockStream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var snapshot = OmpCompatReader.Load(dir);
+                Assert.NotNull(snapshot);
+            }
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
     public void ParseDefaultModelFromConfigYaml_ReadsModelRolesDefault()
     {
         const string config = """

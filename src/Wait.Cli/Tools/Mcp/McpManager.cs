@@ -577,6 +577,11 @@ internal sealed class McpServerRuntime : IAsyncDisposable
 
     private async Task CreateConnectionLockedAsync(CancellationToken ct)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new McpTransportException($"MCP server '{Spec.Name}' is not available (disposed).");
+        }
+
         IMcpTransport transport;
         if (Spec.IsRemote)
         {
@@ -655,7 +660,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
     private async Task<McpConnection> EnsureConnectionAsync(CancellationToken ct)
     {
         var existing = _connection;
-        if (existing is not null && existing.IsAlive && !IsIdleExpired())
+        if (existing is not null && existing.IsAlive && CanReuse(existing))
         {
             return existing;
         }
@@ -663,7 +668,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_connection is not null && _connection.IsAlive && !IsIdleExpired())
+            if (_connection is not null && _connection.IsAlive && CanReuse(_connection))
             {
                 return _connection;
             }
@@ -676,6 +681,12 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    private bool CanReuse(McpConnection connection)
+    {
+        // Never dispose an idle-expired connection while other calls are still in flight on it.
+        return !IsIdleExpired() || Volatile.Read(ref _activeCalls) > 1;
     }
 
     private async Task InvalidateAsync(McpConnection failed)
@@ -731,18 +742,32 @@ internal sealed class McpServerRuntime : IAsyncDisposable
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (McpProtocolException ex)
             {
+                // JSON-RPC errors are definitive protocol answers: never retry and never destroy
+                // the connection (the tool may have already performed non-idempotent side effects).
+                return new ToolResult(
+                    $"MCP tool '{Spec.Name}/{toolName}' failed: {ex.Message}",
+                    IsError: true);
+            }
+            catch (McpTransportException ex)
+            {
+                // Only transport failures are retried once against a fresh connection.
                 lastError = ex;
                 if (connection is not null)
                 {
                     await InvalidateAsync(connection).ConfigureAwait(false);
                 }
 
-                if (Volatile.Read(ref _disposed) != 0)
+                if (Volatile.Read(ref _disposed) != 0 || attempt == 1)
                 {
                     break;
                 }
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                break;
             }
             finally
             {
@@ -826,10 +851,15 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         {
             await DisposeConnectionLockedAsync().ConfigureAwait(false);
         }
+        catch (ObjectDisposedException)
+        {
+        }
         finally
         {
             _gate.Release();
         }
+
+        _gate.Dispose();
     }
 }
 

@@ -9,9 +9,10 @@ namespace Wait.Cli.Transport;
 /// </summary>
 public sealed class TraceLogger : IDisposable
 {
-    private readonly StreamWriter? _fileWriter;
+    private StreamWriter? _fileWriter;
     private readonly bool _echoToStderr;
     private readonly Lock _gate = new();
+    private volatile bool _disposed;
 
     public TraceLogger(string? traceFilePath, bool echoToStderr = false)
     {
@@ -32,7 +33,7 @@ public sealed class TraceLogger : IDisposable
         }
     }
 
-    public bool IsEnabled => _fileWriter is not null || _echoToStderr;
+    public bool IsEnabled => !_disposed && (_fileWriter is not null || _echoToStderr);
 
     public void Log(string direction, string message)
     {
@@ -49,10 +50,33 @@ public sealed class TraceLogger : IDisposable
 
         lock (_gate)
         {
-            _fileWriter?.WriteLine(line);
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_fileWriter is { } writer)
+            {
+                try
+                {
+                    writer.WriteLine(line);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // Trace must never take down the runtime (disk full, closed handle).
+                }
+            }
+
             if (_echoToStderr)
             {
-                Console.Error.WriteLine(line);
+                try
+                {
+                    Console.Error.WriteLine(line);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // Broken stderr pipe is non-fatal.
+                }
             }
         }
     }
@@ -61,7 +85,24 @@ public sealed class TraceLogger : IDisposable
     {
         lock (_gate)
         {
-            _fileWriter?.Dispose();
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            var writer = _fileWriter;
+            _fileWriter = null;
+            if (writer is not null)
+            {
+                try
+                {
+                    writer.Dispose();
+                }
+                catch (IOException)
+                {
+                }
+            }
         }
     }
 }

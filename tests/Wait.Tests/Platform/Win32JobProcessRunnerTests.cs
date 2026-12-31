@@ -156,4 +156,69 @@ public sealed class Win32JobProcessRunnerTests
         Assert.True(child.HasExited);
         Assert.NotNull(child.ExitCode);
     }
+
+    [Fact]
+    public async Task ChildProcess_DisposeAsync_KillsImmediatelyWithoutWaitingTwoSeconds()
+    {
+        var runner = new Win32JobProcessRunner();
+        var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
+
+        var child = runner.StartProcess(cmd, new[] { "/d", "/s", "/c", "ping -n 30 127.0.0.1 >nul" });
+        var pid = child.ProcessId;
+        Assert.True(pid > 0);
+
+        // Give the shell a moment to spawn ping so the job tree is non-trivial.
+        await Task.Delay(100);
+        Assert.False(child.HasExited);
+
+        var stopwatch = Stopwatch.StartNew();
+        await child.DisposeAsync();
+        stopwatch.Stop();
+
+        Assert.True(stopwatch.ElapsedMilliseconds < 500, $"DisposeAsync took {stopwatch.ElapsedMilliseconds}ms.");
+        Assert.True(
+            await ProcessTestUtil.WaitUntilProcessGoneAsync(pid, TimeSpan.FromSeconds(2)),
+            $"Child process {pid} survived DisposeAsync.");
+    }
+
+    [Fact]
+    public async Task RunShellAsync_DoesNotConsumeParentStdin()
+    {
+        var runner = new Win32JobProcessRunner();
+        var plan = ShellResolver.Resolve(new ShellConfig { Kind = "powershell" });
+
+        var stopwatch = Stopwatch.StartNew();
+        var result = await runner.RunShellAsync(
+            plan,
+            "$null = [Console]::In.ReadToEnd(); Write-Output 'stdin-eof-ok'",
+            null,
+            CancellationToken.None,
+            timeoutMs: 15000);
+        stopwatch.Stop();
+
+        Assert.False(result.TimedOut, "Child blocked on stdin instead of observing EOF.");
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("stdin-eof-ok", result.Stdout);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Run took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task RunShellAsync_TimeoutDuringHeavyOutput_NoBuilderCorruption()
+    {
+        var runner = new Win32JobProcessRunner();
+        var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
+        var plan = new ShellPlan("cmd", cmd, ["/d", "/s", "/c"], 1000);
+
+        var result = await runner.RunShellAsync(
+            plan,
+            "for /l %i in (1,1,200000) do @(echo stdout-%i & echo stderr-%i 1>&2)",
+            null,
+            CancellationToken.None,
+            timeoutMs: 200);
+
+        Assert.True(result.TimedOut);
+        Assert.NotNull(result.Stdout);
+        Assert.NotNull(result.Stderr);
+        Assert.True(result.Stdout.Length + result.Stderr.Length > 0);
+    }
 }

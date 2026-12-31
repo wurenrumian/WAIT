@@ -112,7 +112,10 @@ public static partial class ConfigLoader
             case int i:
                 number = i;
                 return true;
-            case double d when Math.Abs(d % 1) < double.Epsilon:
+            case double d when double.IsFinite(d) &&
+                               d >= long.MinValue &&
+                               d < 9223372036854775808.0 &&
+                               Math.Abs(d % 1) < double.Epsilon:
                 number = (long)d;
                 return true;
             default:
@@ -176,8 +179,13 @@ public static partial class ConfigLoader
         {
             foreach (var rule in agentRules)
             {
-                rule.Resource = PermissionEngine.ExpandHome(rule.Action, rule.Resource, home);
-                rules.Add(rule);
+                // Copy: never mutate the agent's parsed rule objects in place.
+                rules.Add(new PermissionRuleConfig
+                {
+                    Action = rule.Action,
+                    Resource = PermissionEngine.ExpandHome(rule.Action, rule.Resource, home),
+                    Effect = rule.Effect,
+                });
             }
         }
 
@@ -307,8 +315,63 @@ public static partial class ConfigLoader
         catch (JsonException ex)
         {
             warnings.Add($"invalid config: {ex.Message}");
-            return new WaitConfig();
+            return DeserializeSections(merged, warnings);
         }
+    }
+
+    private static WaitConfig DeserializeSections(Dictionary<string, object?> merged, List<string> warnings)
+    {
+        var result = new WaitConfig();
+        foreach (var (key, value) in merged)
+        {
+            try
+            {
+                var buffer = new ArrayBufferWriter<byte>();
+                using (var writer = new Utf8JsonWriter(buffer))
+                {
+                    writer.WriteStartObject();
+                    writer.WritePropertyName(key);
+                    WriteValue(writer, value);
+                    writer.WriteEndObject();
+                }
+
+                var section = JsonSerializer.Deserialize(buffer.WrittenSpan, WaitJsonContext.Compact.WaitConfig);
+                if (section is not null)
+                {
+                    MergeSection(result, section);
+                }
+            }
+            catch (JsonException ex)
+            {
+                AddWarning(warnings, $"invalid config section '{key}': {ex.Message}");
+            }
+        }
+
+        return result;
+    }
+
+    private static void MergeSection(WaitConfig target, WaitConfig section)
+    {
+        target.Schema ??= section.Schema;
+        target.Model ??= section.Model;
+        target.DefaultAgent ??= section.DefaultAgent;
+        target.Agents ??= section.Agents;
+        target.Permissions ??= section.Permissions;
+        target.Mcp ??= section.Mcp;
+        target.Compaction ??= section.Compaction;
+        target.Instructions ??= section.Instructions;
+        target.Skills ??= section.Skills;
+        target.SkillsOptions ??= section.SkillsOptions;
+        target.Commands ??= section.Commands;
+        target.Command ??= section.Command;
+        target.Shell ??= section.Shell;
+        target.ToolOutput ??= section.ToolOutput;
+        target.Images ??= section.Images;
+        target.CodeMode ??= section.CodeMode;
+        target.Providers ??= section.Providers;
+        target.Models ??= section.Models;
+        target.Websearch ??= section.Websearch;
+        target.Sessions ??= section.Sessions;
     }
 
     private static void WriteValue(Utf8JsonWriter writer, object? value)
