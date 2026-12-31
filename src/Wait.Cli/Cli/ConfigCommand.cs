@@ -3,83 +3,90 @@ using Wait.Cli.Config;
 
 namespace Wait.Cli.Cli;
 
-public sealed class ConfigDumpDto
-{
-    public IReadOnlyList<ConfigSource> Sources { get; init; } = [];
-    public IReadOnlyList<string> Warnings { get; init; } = [];
-    public WaitConfig Config { get; init; } = new();
-    public CatalogDumpDto Catalog { get; init; } = new();
-}
-
-public sealed class CatalogDumpDto
-{
-    public string? DefaultModelId { get; init; }
-    public IReadOnlyList<ResolvedModel> Models { get; init; } = [];
-    public IReadOnlyList<ResolvedProvider> Providers { get; init; } = [];
-}
-
 public static class ConfigCommand
 {
-    public static int Run(string[] args, TextWriter output)
+    public static int Run(string[] args, TextWriter output) => Run(args, output, output);
+
+    public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
     {
         if (args.Length == 0)
         {
-            PrintUsage(output);
+            PrintUsage(stderr);
             return 2;
+        }
+
+        if (CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
         }
 
         switch (args[0])
         {
             case "dump":
-                return RunDump(args.AsSpan(1), output);
+                return RunDump(args[1..], stdout, stderr);
             case "schema":
-                output.WriteLine(ConfigLoader.GenerateSchema());
+                stdout.WriteLine(ConfigLoader.GenerateSchema());
                 return 0;
             default:
-                PrintUsage(output);
+                stderr.WriteLine($"error: unknown subcommand: {args[0]}");
+                PrintUsage(stderr);
                 return 2;
         }
     }
 
-    private static int RunDump(ReadOnlySpan<string> args, TextWriter output)
+    private static int RunDump(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var json = false;
         string? configPath = null;
         string? cwd = null;
+        var optionsEnded = false;
 
         for (var i = 0; i < args.Length; i++)
         {
             var arg = args[i];
-            if (arg == "--json")
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (!optionsEnded && CliOptionParser.IsHelp(arg))
+            {
+                PrintUsage(stdout);
+                return 0;
+            }
+
+            if (!optionsEnded && arg == "--json")
             {
                 json = true;
                 continue;
             }
 
-            if (arg == "--config" || arg == "--cwd")
+            if (!optionsEnded && CliOptionParser.TryConsumeValue(args, ref i, "--config", out var configValue))
             {
-                if (i + 1 >= args.Length)
+                if (configValue is null)
                 {
-                    output.WriteLine($"error: {arg} requires a value");
-                    PrintUsage(output);
-                    return 2;
+                    return MissingValue("--config", stderr);
                 }
 
-                var value = args[++i];
-                if (arg == "--config")
-                {
-                    configPath = value;
-                }
-                else
-                {
-                    cwd = value;
-                }
-
+                configPath = configValue;
                 continue;
             }
 
-            output.WriteLine($"error: unknown option: {arg}");
-            PrintUsage(output);
+            if (!optionsEnded && CliOptionParser.TryConsumeValue(args, ref i, "--cwd", out var cwdValue))
+            {
+                if (cwdValue is null)
+                {
+                    return MissingValue("--cwd", stderr);
+                }
+
+                cwd = cwdValue;
+                continue;
+            }
+
+            stderr.WriteLine($"error: unknown option: {arg}");
+            PrintUsage(stderr);
             return 2;
         }
 
@@ -99,39 +106,46 @@ public static class ConfigCommand
                     Providers = result.Catalog.Providers.Values.ToArray(),
                 },
             };
-            output.WriteLine(JsonSerializer.Serialize(dto, WaitJsonContext.Compact.ConfigDumpDto));
+            stdout.WriteLine(JsonSerializer.Serialize(dto, CliJsonContext.Compact.ConfigDumpDto));
             return 0;
         }
 
-        output.WriteLine("sources:");
+        stdout.WriteLine("sources:");
         if (result.Sources.Count == 0)
         {
-            output.WriteLine("  (none)");
+            stdout.WriteLine("  (none)");
         }
         else
         {
             foreach (var source in result.Sources)
             {
-                output.WriteLine($"  {source.Layer}: {source.Path}");
+                stdout.WriteLine($"  {source.Layer}: {source.Path}");
             }
         }
 
-        output.WriteLine("warnings:");
+        stdout.WriteLine("warnings:");
         if (result.Warnings.Count == 0)
         {
-            output.WriteLine("  (none)");
+            stdout.WriteLine("  (none)");
         }
         else
         {
             foreach (var warning in result.Warnings)
             {
-                output.WriteLine($"  - {warning}");
+                stdout.WriteLine($"  - {warning}");
             }
         }
 
-        output.WriteLine("config:");
-        output.WriteLine(JsonSerializer.Serialize(result.Config, WaitJsonContext.Indented.WaitConfig));
+        stdout.WriteLine("config:");
+        stdout.WriteLine(JsonSerializer.Serialize(result.Config, WaitJsonContext.Indented.WaitConfig));
         return 0;
+    }
+
+    private static int MissingValue(string option, TextWriter stderr)
+    {
+        stderr.WriteLine($"error: {option} requires a value");
+        PrintUsage(stderr);
+        return 2;
     }
 
     private static void PrintUsage(TextWriter output)

@@ -138,13 +138,8 @@ public sealed record AcpCompactionSummaryEntry(
 public sealed record AcpSessionUpdate(
     string SessionUpdate,
     AcpContentBlock? Content = null,
-    string? ToolCallId = null,
     string? Title = null,
-    string? Kind = null,
     string? Status = null,
-    JsonElement?     RawInput = null,
-    JsonElement? RawOutput = null,
-    List<AcpToolLocation>? Locations = null,
     long? Used = null,
     long? Size = null,
     string? CurrentModeId = null,
@@ -204,25 +199,3 @@ public sealed record SessionBusyErrorData(
 
 public sealed record DetailsErrorData(
     string Details);
-
-public sealed record ShellRawOutput(
-    string Stdout,
-    string Stderr,
-    int ExitCode);
-
-public sealed record TraceRecord(
-    string Timestamp,
-    string Direction,
-    string Message);
-
-public sealed record OmpMcpFile(
-    Dictionary<string, OmpMcpEntry>? McpServers = null);
-
-public sealed record OmpMcpEntry(
-    string? Type = null,
-    string? Url = null,
-    string? Command = null,
-    List<string>? Args = null,
-    Dictionary<string, string>? Env = null,
-    Dictionary<string, string>? Headers = null,
-    bool? Disabled = null);

@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Wait.Cli.Cli;
 
 namespace Wait.Cli.Config;
 
@@ -40,10 +39,10 @@ namespace Wait.Cli.Config;
 [JsonSerializable(typeof(ResolvedModel))]
 [JsonSerializable(typeof(ConfigSource))]
 [JsonSerializable(typeof(ConfigLoadResult))]
-[JsonSerializable(typeof(ConfigDumpDto))]
-[JsonSerializable(typeof(CatalogDumpDto))]
-[JsonSerializable(typeof(MemoryInfoDto))]
 [JsonSerializable(typeof(ConfigLoadOptions))]
+[JsonSerializable(typeof(SessionsConfig))]
+[JsonSerializable(typeof(OmpMcpFile))]
+[JsonSerializable(typeof(OmpMcpEntry))]
 [JsonSerializable(typeof(PermissionRule))]
 [JsonSerializable(typeof(ShellPlan))]
 [JsonSerializable(typeof(List<string>))]

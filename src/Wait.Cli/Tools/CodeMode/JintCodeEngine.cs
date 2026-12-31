@@ -24,7 +24,11 @@ public sealed class JintCodeEngine : ICodeEngine
     private const int MaxConsoleChars = 64 * 1024;
     private const int MaxJsonDepth = 32;
 
-    public Task<CodeExecutionResult> ExecuteAsync(
+    // Script execution is synchronous JS that may block on MCP calls; run it on a dedicated
+    // worker thread so the session loop is never blocked, and bound concurrency to one script.
+    private static readonly SemaphoreSlim ExecutionGate = new(1, 1);
+
+    public async Task<CodeExecutionResult> ExecuteAsync(
         string script,
         IReadOnlyDictionary<string, IReadOnlyList<CodeToolBinding>> bindings,
         CodeExecutionLimits limits,
@@ -35,6 +39,28 @@ public sealed class JintCodeEngine : ICodeEngine
         ArgumentNullException.ThrowIfNull(limits);
         ct.ThrowIfCancellationRequested();
 
+        await ExecutionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await Task.Factory.StartNew(
+                    () => ExecuteCore(script, bindings, limits, ct),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            ExecutionGate.Release();
+        }
+    }
+
+    private static CodeExecutionResult ExecuteCore(
+        string script,
+        IReadOnlyDictionary<string, IReadOnlyList<CodeToolBinding>> bindings,
+        CodeExecutionLimits limits,
+        CancellationToken ct)
+    {
         var timeoutMs = limits.TimeoutMs > 0 ? limits.TimeoutMs : 30000;
         var memoryMb = limits.MemoryLimitMb > 0 ? limits.MemoryLimitMb : 64;
         var maxStatements = limits.MaxStatements > 0 ? limits.MaxStatements : 1_000_000;
@@ -56,11 +82,11 @@ public sealed class JintCodeEngine : ICodeEngine
         catch (ScriptPreparationException ex)
         {
             var detail = ex.InnerException?.Message ?? ex.Message;
-            return Task.FromResult(new CodeExecutionResult(
+            return new CodeExecutionResult(
                 string.Empty,
                 $"SyntaxError: {detail}",
                 TimedOut: false,
-                StatementsExecuted: 0));
+                StatementsExecuted: 0);
         }
 
         Engine engine;
@@ -77,11 +103,11 @@ public sealed class JintCodeEngine : ICodeEngine
         }
         catch (Exception ex)
         {
-            return Task.FromResult(new CodeExecutionResult(
+            return new CodeExecutionResult(
                 console.GetOutput(),
                 $"Failed to initialize script engine: {ex.Message}",
                 TimedOut: false,
-                StatementsExecuted: 0));
+                StatementsExecuted: 0);
         }
 
         // mcp.<server>.<tool>(args) tree: native JsObject + ClrFunction only.
@@ -169,11 +195,11 @@ public sealed class JintCodeEngine : ICodeEngine
         {
         }
 
-        return Task.FromResult(new CodeExecutionResult(
+        return new CodeExecutionResult(
             console.GetOutput(),
             error,
             timedOut,
-            budget.Statements));
+            budget.Statements);
     }
 
     private static JsString InvokeBinding(

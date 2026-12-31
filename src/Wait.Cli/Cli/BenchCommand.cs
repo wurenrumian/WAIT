@@ -55,12 +55,15 @@ public static class BenchCommand
     /// args: ["all"|"idle"|"text"|"images"|"codemode"] [--json] [--quick].
     /// Returns 0 when every selected scenario passes, 1 when any scenario fails, 2 on bad usage.
     /// </summary>
-    public static int Run(string[] args, TextWriter output)
+    public static int Run(string[] args, TextWriter output) => Run(args, output, output);
+
+    public static int Run(string[] args, TextWriter output, TextWriter error)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
 
-        var options = ParseArgs(args, output, out var usageExit);
+        var options = ParseArgs(args, output, error, out var usageExit);
         if (options is null)
         {
             return usageExit;
@@ -92,7 +95,7 @@ public static class BenchCommand
         var processPath = Environment.ProcessPath;
         if (string.IsNullOrEmpty(processPath))
         {
-            var fallback = new List<BenchResult>(options.Scenarios.Count);
+            var fallback = new List<BenchReportDto>(options.Scenarios.Count);
             foreach (var scenario in options.Scenarios)
             {
                 fallback.Add(RunScenario(scenario, options.Quick));
@@ -240,16 +243,8 @@ public static class BenchCommand
         }
     }
 
-    private static string SerializeResult(BenchResult result)
-    {
-        using var stream = new MemoryStream(256);
-        using (var writer = new Utf8JsonWriter(stream))
-        {
-            WriteResult(writer, result);
-        }
-
-        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
-    }
+    private static string SerializeResult(BenchReportDto result) =>
+        JsonSerializer.Serialize(result, CliJsonContext.Compact.BenchReportDto);
 
     private static string Clip(string text)
     {
@@ -262,24 +257,44 @@ public static class BenchCommand
         return singleLine.Length <= 200 ? singleLine : singleLine[..200];
     }
 
-    private static BenchOptions? ParseArgs(string[] args, TextWriter output, out int exitCode)
+    private static BenchOptions? ParseArgs(string[] args, TextWriter output, TextWriter error, out int exitCode)
     {
         exitCode = 0;
         var scenarios = new List<string>();
         var json = false;
         var quick = false;
+        var optionsEnded = false;
 
         for (var i = 0; i < args.Length; i++)
         {
             var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (!optionsEnded && CliOptionParser.IsHelp(arg))
+            {
+                PrintUsage(output);
+                exitCode = 0;
+                return null;
+            }
+
+            if (!optionsEnded && arg == "--json")
+            {
+                json = true;
+                continue;
+            }
+
+            if (!optionsEnded && arg == "--quick")
+            {
+                quick = true;
+                continue;
+            }
+
             switch (arg)
             {
-                case "--json":
-                    json = true;
-                    break;
-                case "--quick":
-                    quick = true;
-                    break;
                 case "all":
                     AddScenario(scenarios, "idle");
                     AddScenario(scenarios, "text");
@@ -293,8 +308,8 @@ public static class BenchCommand
                     AddScenario(scenarios, arg);
                     break;
                 default:
-                    output.WriteLine($"error: unknown argument '{arg}'");
-                    PrintUsage(output);
+                    error.WriteLine($"error: unknown argument '{arg}'");
+                    PrintUsage(error);
                     exitCode = 2;
                     return null;
             }
@@ -302,8 +317,8 @@ public static class BenchCommand
 
         if (scenarios.Count == 0)
         {
-            output.WriteLine("error: missing scenario");
-            PrintUsage(output);
+            error.WriteLine("error: missing scenario");
+            PrintUsage(error);
             exitCode = 2;
             return null;
         }
@@ -327,7 +342,7 @@ public static class BenchCommand
         output.WriteLine("  --quick  reduced workload for quick self-checks (not a formal baseline)");
     }
 
-    private static BenchResult RunScenario(string scenario, bool quick)
+    private static BenchReportDto RunScenario(string scenario, bool quick)
     {
         return scenario switch
         {
@@ -339,18 +354,18 @@ public static class BenchCommand
         };
     }
 
-    private static BenchResult RunIdle()
+    private static BenchReportDto RunIdle()
     {
         return Guarded("idle", IdleBudgetMb, () =>
         {
             var stopwatch = Stopwatch.StartNew();
-            var memory = CaptureMemory();
+            var memory = ProcessMemorySnapshot.Capture();
             stopwatch.Stop();
-            return new BenchOutcome(memory, stopwatch.ElapsedMilliseconds, BenchMetrics.Empty);
+            return new BenchOutcome(memory, stopwatch.ElapsedMilliseconds, BenchMetricsDto.Empty);
         });
     }
 
-    private static BenchResult RunText(bool quick)
+    private static BenchReportDto RunText(bool quick)
     {
         return Guarded("text", TextBudgetMb, () =>
         {
@@ -427,7 +442,7 @@ public static class BenchCommand
                 var estimatedTokens = TokenEstimator.EstimateMessages(reducedMessages);
                 var rawEstimatedTokens = TokenEstimator.EstimateMessages(rawMessages);
 
-                var metrics = new BenchMetrics
+                var metrics = new BenchMetricsDto
                 {
                     Messages = rawMessages.Count,
                     EstimatedTokens = estimatedTokens,
@@ -437,7 +452,7 @@ public static class BenchCommand
                     TargetTokens = targetTokens,
                 };
 
-                var memory = CaptureMemory();
+                var memory = ProcessMemorySnapshot.Capture();
                 stopwatch.Stop();
                 GC.KeepAlive(store);
                 GC.KeepAlive(overflow);
@@ -451,7 +466,7 @@ public static class BenchCommand
         });
     }
 
-    private static BenchResult RunImages(bool quick)
+    private static BenchReportDto RunImages(bool quick)
     {
         return Guarded("images", ImagesBudgetMb, () =>
         {
@@ -474,8 +489,7 @@ public static class BenchCommand
 
                 var codec = new Win32WicImageCodec();
                 var imageOptions = new ImagesConfig();
-                var overflow = new OverflowStore(Path.Combine(tempRoot, "logs"));
-                var pipeline = new ImagePipeline(imageOptions, codec, overflow);
+                var pipeline = new ImagePipeline(imageOptions, codec);
 
                 // Only one original byte[] is alive at a time; the 5 compressed results stay in the list.
                 var resizedParts = new List<ImagePart>(ImageCount);
@@ -494,7 +508,7 @@ public static class BenchCommand
                         $"ImagePipeline.Prepare rejected benchmark images (warning: {warning ?? "(none)"}, count: {prepared?.Count ?? 0}).");
                 }
 
-                var imageMetrics = new List<BenchImageMetric>(ImageCount);
+                var imageMetrics = new List<BenchImageMetricDto>(ImageCount);
                 long totalOutputBytes = 0;
                 for (var i = 0; i < prepared.Count; i++)
                 {
@@ -508,11 +522,17 @@ public static class BenchCommand
                             $"Prepared image {i} exceeds limits: {outWidth}x{outHeight}, {image.Data.Length} bytes.");
                     }
 
-                    imageMetrics.Add(new BenchImageMetric(i, outWidth, outHeight, image.Data.Length));
+                    imageMetrics.Add(new BenchImageMetricDto
+                    {
+                        Index = i,
+                        Width = outWidth,
+                        Height = outHeight,
+                        Bytes = image.Data.Length,
+                    });
                     totalOutputBytes += image.Data.Length;
                 }
 
-                var metrics = new BenchMetrics
+                var metrics = new BenchMetricsDto
                 {
                     Images = imageMetrics,
                     TotalOutputBytes = totalOutputBytes,
@@ -520,11 +540,10 @@ public static class BenchCommand
                     SourceHeight = height,
                 };
 
-                var memory = CaptureMemory();
+                var memory = ProcessMemorySnapshot.Capture();
                 stopwatch.Stop();
                 GC.KeepAlive(prepared);
                 GC.KeepAlive(resizedParts);
-                GC.KeepAlive(overflow);
                 return new BenchOutcome(memory, stopwatch.ElapsedMilliseconds, metrics);
             }
             finally
@@ -534,10 +553,10 @@ public static class BenchCommand
         });
     }
 
-    private static BenchResult RunCodeMode()
+    private static BenchReportDto RunCodeMode()
     {
         // 30 MB budget is an increment over the idle working set (R-10).
-        var baseline = CaptureMemory().WorkingSetMb;
+        var baseline = ProcessMemorySnapshot.Capture().WorkingSetMb;
         try
         {
             const int serverCount = 6;
@@ -583,26 +602,28 @@ public static class BenchCommand
                 throw new InvalidOperationException($"code-mode bench script failed: {result.Error ?? "timed out"}");
             }
 
-            var memory = CaptureMemory();
-            var metrics = new BenchMetrics
+            var memory = ProcessMemorySnapshot.Capture();
+            var metrics = new BenchMetricsDto
             {
                 Statements = result.StatementsExecuted,
                 CodeCalls = totalCalls,
                 BaselineWorkingSetMb = baseline,
             };
-            return new BenchResult(
-                "codemode",
-                "ok",
-                null,
-                Round2(memory.WorkingSetMb),
-                Round2(memory.PeakWorkingSetMb),
-                Round2(memory.PrivateMb),
-                Round2(memory.ManagedHeapMb),
-                Round2(memory.GcCommittedMb),
-                stopwatch.ElapsedMilliseconds,
-                metrics,
-                CodeModeBudgetMb,
-                Pass: memory.WorkingSetMb - baseline <= CodeModeBudgetMb);
+            return new BenchReportDto
+            {
+                Scenario = "codemode",
+                Status = "ok",
+                Reason = null,
+                WorkingSetMb = Round2(memory.WorkingSetMb),
+                PeakWorkingSetMb = Round2(memory.PeakWorkingSetMb),
+                PrivateMb = Round2(memory.PrivateBytesMb),
+                ManagedHeapMb = Round2(memory.ManagedHeapMb),
+                GcCommittedMb = Round2(memory.GcCommittedMb),
+                DurationMs = stopwatch.ElapsedMilliseconds,
+                Metrics = metrics,
+                BudgetMb = CodeModeBudgetMb,
+                Pass = memory.WorkingSetMb - baseline <= CodeModeBudgetMb,
+            };
         }
         catch (Exception ex)
         {
@@ -641,25 +662,27 @@ public static class BenchCommand
         return sb.ToString();
     }
 
-    private static BenchResult Guarded(string scenario, int budgetMb, Func<BenchOutcome> run)
+    private static BenchReportDto Guarded(string scenario, int budgetMb, Func<BenchOutcome> run)
     {
         try
         {
             var outcome = run();
             var memory = outcome.Memory;
-            return new BenchResult(
-                scenario,
-                "ok",
-                null,
-                Round2(memory.WorkingSetMb),
-                Round2(memory.PeakWorkingSetMb),
-                Round2(memory.PrivateMb),
-                Round2(memory.ManagedHeapMb),
-                Round2(memory.GcCommittedMb),
-                outcome.DurationMs,
-                outcome.Metrics,
-                budgetMb,
-                Pass: memory.PeakWorkingSetMb <= budgetMb);
+            return new BenchReportDto
+            {
+                Scenario = scenario,
+                Status = "ok",
+                Reason = null,
+                WorkingSetMb = Round2(memory.WorkingSetMb),
+                PeakWorkingSetMb = Round2(memory.PeakWorkingSetMb),
+                PrivateMb = Round2(memory.PrivateBytesMb),
+                ManagedHeapMb = Round2(memory.ManagedHeapMb),
+                GcCommittedMb = Round2(memory.GcCommittedMb),
+                DurationMs = outcome.DurationMs,
+                Metrics = outcome.Metrics,
+                BudgetMb = budgetMb,
+                Pass = memory.PeakWorkingSetMb <= budgetMb,
+            };
         }
         catch (Exception ex)
         {
@@ -667,45 +690,23 @@ public static class BenchCommand
         }
     }
 
-    private static BenchResult Failed(string scenario, int budgetMb, string reason)
+    private static BenchReportDto Failed(string scenario, int budgetMb, string reason)
     {
-        return new BenchResult(
-            scenario,
-            "failed",
-            reason,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            BenchMetrics.Empty,
-            budgetMb,
-            Pass: false);
-    }
-
-    private static BenchMemory CaptureMemory()
-    {
-        using var process = Process.GetCurrentProcess();
-        process.Refresh();
-        var peakBefore = process.PeakWorkingSet64;
-
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-
-        process.Refresh();
-        var workingSetBytes = process.WorkingSet64;
-        var peakBytes = Math.Max(peakBefore, process.PeakWorkingSet64);
-        var privateBytes = process.PrivateMemorySize64;
-        var managedBytes = GC.GetTotalMemory(forceFullCollection: false);
-        var committedBytes = GC.GetGCMemoryInfo().TotalCommittedBytes;
-
-        const double bytesPerMb = 1024.0 * 1024.0;
-        return new BenchMemory(
-            workingSetBytes / bytesPerMb,
-            peakBytes / bytesPerMb,
-            privateBytes / bytesPerMb,
-            managedBytes / bytesPerMb,
-            committedBytes / bytesPerMb);
+        return new BenchReportDto
+        {
+            Scenario = scenario,
+            Status = "failed",
+            Reason = reason,
+            WorkingSetMb = 0,
+            PeakWorkingSetMb = 0,
+            PrivateMb = 0,
+            ManagedHeapMb = 0,
+            GcCommittedMb = 0,
+            DurationMs = 0,
+            Metrics = BenchMetricsDto.Empty,
+            BudgetMb = budgetMb,
+            Pass = false,
+        };
     }
 
     private static string BuildTextChunk(int seed, int targetTokens)
@@ -762,146 +763,29 @@ public static class BenchCommand
 
     private static double Round2(double value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
-    private static void WriteJson(TextWriter output, IReadOnlyList<BenchResult> results)
+    private static void WriteJson(TextWriter output, IReadOnlyList<BenchReportDto> results)
     {
-        using var stream = new MemoryStream(512);
-        using (var writer = new Utf8JsonWriter(stream))
+        if (results.Count == 1)
         {
-            if (results.Count == 1)
+            output.WriteLine(JsonSerializer.Serialize(results[0], CliJsonContext.Compact.BenchReportDto));
+            return;
+        }
+
+        output.Write('[');
+        for (var i = 0; i < results.Count; i++)
+        {
+            if (i > 0)
             {
-                WriteResult(writer, results[0]);
-            }
-            else
-            {
-                writer.WriteStartArray();
-                foreach (var result in results)
-                {
-                    WriteResult(writer, result);
-                }
-
-                writer.WriteEndArray();
-            }
-        }
-
-        output.WriteLine(Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length));
-    }
-
-    private static void WriteResult(Utf8JsonWriter writer, BenchResult result)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("scenario", result.Scenario);
-        writer.WriteString("status", result.Status);
-        if (result.Reason is null)
-        {
-            writer.WriteNull("reason");
-        }
-        else
-        {
-            writer.WriteString("reason", result.Reason);
-        }
-
-        WriteFixed(writer, "workingSetMb", result.WorkingSetMb);
-        WriteFixed(writer, "peakWorkingSetMb", result.PeakWorkingSetMb);
-        WriteFixed(writer, "privateMb", result.PrivateMb);
-        WriteFixed(writer, "managedHeapMb", result.ManagedHeapMb);
-        WriteFixed(writer, "gcCommittedMb", result.GcCommittedMb);
-        writer.WriteNumber("durationMs", result.DurationMs);
-        writer.WritePropertyName("metrics");
-        WriteMetrics(writer, result.Metrics);
-        writer.WriteNumber("budgetMb", result.BudgetMb);
-        writer.WriteBoolean("pass", result.Pass);
-        writer.WriteEndObject();
-    }
-
-    private static void WriteFixed(Utf8JsonWriter writer, string name, double value)
-    {
-        writer.WritePropertyName(name);
-        writer.WriteRawValue(value.ToString("F2", CultureInfo.InvariantCulture), skipInputValidation: true);
-    }
-
-    private static void WriteMetrics(Utf8JsonWriter writer, BenchMetrics metrics)
-    {
-        writer.WriteStartObject();
-        if (metrics.Messages is { } messages)
-        {
-            writer.WriteNumber("messages", messages);
-        }
-
-        if (metrics.EstimatedTokens is { } estimatedTokens)
-        {
-            writer.WriteNumber("estimatedTokens", estimatedTokens);
-        }
-
-        if (metrics.RawEstimatedTokens is { } rawEstimatedTokens)
-        {
-            writer.WriteNumber("rawEstimatedTokens", rawEstimatedTokens);
-        }
-
-        if (metrics.OverflowFiles is { } overflowFiles)
-        {
-            writer.WriteNumber("overflowFiles", overflowFiles);
-        }
-
-        if (metrics.Reductions is { } reductions)
-        {
-            writer.WriteNumber("reductions", reductions);
-        }
-
-        if (metrics.TargetTokens is { } targetTokens)
-        {
-            writer.WriteNumber("targetTokens", targetTokens);
-        }
-
-        if (metrics.SourceWidth is { } sourceWidth)
-        {
-            writer.WriteNumber("sourceWidth", sourceWidth);
-        }
-
-        if (metrics.SourceHeight is { } sourceHeight)
-        {
-            writer.WriteNumber("sourceHeight", sourceHeight);
-        }
-
-        if (metrics.Images is { } images)
-        {
-            writer.WriteStartArray("images");
-            foreach (var image in images)
-            {
-                writer.WriteStartObject();
-                writer.WriteNumber("index", image.Index);
-                writer.WriteNumber("width", image.Width);
-                writer.WriteNumber("height", image.Height);
-                writer.WriteNumber("bytes", image.Bytes);
-                writer.WriteEndObject();
+                output.Write(',');
             }
 
-            writer.WriteEndArray();
+            output.Write(JsonSerializer.Serialize(results[i], CliJsonContext.Compact.BenchReportDto));
         }
 
-        if (metrics.TotalOutputBytes is { } totalOutputBytes)
-        {
-            writer.WriteNumber("totalOutputBytes", totalOutputBytes);
-        }
-
-        if (metrics.Statements is { } statements)
-        {
-            writer.WriteNumber("statements", statements);
-        }
-
-        if (metrics.CodeCalls is { } codeCalls)
-        {
-            writer.WriteNumber("codeCalls", codeCalls);
-        }
-
-        if (metrics.BaselineWorkingSetMb is { } baselineWs)
-        {
-            WriteFixed(writer, "baselineWorkingSetMb", baselineWs);
-        }
-
-        writer.WriteEndObject();
+        output.WriteLine(']');
     }
 
-    private static void WriteHuman(TextWriter output, IReadOnlyList<BenchResult> results)
+    private static void WriteHuman(TextWriter output, IReadOnlyList<BenchReportDto> results)
     {
         foreach (var result in results)
         {
@@ -924,7 +808,7 @@ public static class BenchCommand
         }
     }
 
-    private static void WriteHumanMetrics(TextWriter output, BenchMetrics metrics)
+    private static void WriteHumanMetrics(TextWriter output, BenchMetricsDto metrics)
     {
         if (metrics.Messages is { } messages)
         {
@@ -949,47 +833,5 @@ public static class BenchCommand
 
     private sealed record BenchOptions(IReadOnlyList<string> Scenarios, bool Json, bool Quick);
 
-    private sealed record BenchOutcome(BenchMemory Memory, long DurationMs, BenchMetrics Metrics);
-
-    private readonly record struct BenchMemory(
-        double WorkingSetMb,
-        double PeakWorkingSetMb,
-        double PrivateMb,
-        double ManagedHeapMb,
-        double GcCommittedMb);
-
-    private sealed record BenchImageMetric(int Index, int Width, int Height, int Bytes);
-
-    private sealed record BenchMetrics
-    {
-        public static readonly BenchMetrics Empty = new();
-
-        public long? Messages { get; init; }
-        public long? EstimatedTokens { get; init; }
-        public long? RawEstimatedTokens { get; init; }
-        public int? OverflowFiles { get; init; }
-        public int? Reductions { get; init; }
-        public long? TargetTokens { get; init; }
-        public int? SourceWidth { get; init; }
-        public int? SourceHeight { get; init; }
-        public IReadOnlyList<BenchImageMetric>? Images { get; init; }
-        public long? TotalOutputBytes { get; init; }
-        public long? Statements { get; init; }
-        public int? CodeCalls { get; init; }
-        public double? BaselineWorkingSetMb { get; init; }
-    }
-
-    private sealed record BenchResult(
-        string Scenario,
-        string Status,
-        string? Reason,
-        double WorkingSetMb,
-        double PeakWorkingSetMb,
-        double PrivateMb,
-        double ManagedHeapMb,
-        double GcCommittedMb,
-        long DurationMs,
-        BenchMetrics Metrics,
-        int BudgetMb,
-        bool Pass);
+    private sealed record BenchOutcome(ProcessMemorySnapshot Memory, long DurationMs, BenchMetricsDto Metrics);
 }

@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Net;
 using Wait.Cli.Config;
+using Wait.Cli.Platform.Windows;
 
 namespace Wait.Cli.Cli;
 
@@ -11,8 +11,8 @@ public static class DoctorCommand
     public static int Run(TextWriter output, ConfigLoadOptions? configOptions = null)
     {
         var (shellKind, shellPath) = DetectAutoShell();
-        var compat = LoadCompat(configOptions);
         var config = ConfigLoader.Load(configOptions);
+        var compat = config.Compat;
 
         var effectiveShell = ResolveEffectiveShell(config.Config.Shell);
         var gatewayProbe = ProbeGateway(config.Catalog);
@@ -32,135 +32,20 @@ public static class DoctorCommand
         return 0;
     }
 
-    public static (string Kind, string Path) DetectAutoShell()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return ("sh", "/bin/sh");
-        }
-
-        var candidates = new[]
-        {
-            @"C:\Program Files\Git\bin\bash.exe",
-            @"C:\Program Files\Git\usr\bin\bash.exe",
-            @"C:\Program Files (x86)\Git\bin\bash.exe",
-        };
-
-        foreach (var candidate in candidates)
-        {
-            if (IsMsysGitBash(candidate))
-            {
-                return ("git-bash", candidate);
-            }
-        }
-
-        var comspec = Environment.GetEnvironmentVariable("ComSpec");
-        if (string.IsNullOrWhiteSpace(comspec))
-        {
-            comspec = @"C:\Windows\System32\cmd.exe";
-        }
-
-        return ("cmd", comspec);
-    }
-
-    private static OmpCompatSnapshot LoadCompat(ConfigLoadOptions? options)
-    {
-        if (options is null)
-        {
-            return OmpCompatReader.Load();
-        }
-
-        if (!string.IsNullOrWhiteSpace(options.OmpAgentDir))
-        {
-            return OmpCompatReader.Load(options.OmpAgentDir);
-        }
-
-        if (options.Env is not null)
-        {
-            var envDir = GetEnv(options.Env, "PI_CODING_AGENT_DIR");
-            if (!string.IsNullOrWhiteSpace(envDir))
-            {
-                return OmpCompatReader.Load(envDir);
-            }
-
-            var home = GetEnv(options.Env, "HOME");
-            if (string.IsNullOrWhiteSpace(home))
-            {
-                home = GetEnv(options.Env, "USERPROFILE");
-            }
-
-            var baseDir = string.IsNullOrWhiteSpace(home) ? Path.GetTempPath() : home!;
-            return OmpCompatReader.Load(Path.Combine(baseDir, ".wait-no-omp-compat"));
-        }
-
-        return OmpCompatReader.Load();
-    }
-
-    private static string? GetEnv(IReadOnlyDictionary<string, string> env, string name)
-    {
-        if (env.TryGetValue(name, out var exact))
-        {
-            return exact;
-        }
-
-        foreach (var (key, value) in env)
-        {
-            if (key.Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                return value;
-            }
-        }
-
-        return null;
-    }
+    public static (string Kind, string Path) DetectAutoShell() => ShellResolver.DetectAutoShell();
 
     private static (string Kind, string Path) ResolveEffectiveShell(ShellConfig? shell)
     {
-        var kind = string.IsNullOrWhiteSpace(shell?.Kind) ? "auto" : shell!.Kind!.Trim();
-
-        if (kind.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        var configured = shell ?? new ShellConfig();
+        try
         {
-            if (!string.IsNullOrWhiteSpace(shell?.Path))
-            {
-                return ("custom", shell!.Path!);
-            }
-
-            return DetectAutoShell();
+            var plan = ShellResolver.Resolve(configured);
+            return (plan.Kind, plan.FileName);
         }
-
-        if (!string.IsNullOrWhiteSpace(shell?.Path))
+        catch (Exception ex) when (ex is InvalidOperationException or PlatformNotSupportedException or ArgumentException)
         {
-            return (kind, shell!.Path!);
-        }
-
-        switch (kind.ToLowerInvariant())
-        {
-            case "cmd":
-            {
-                var comspec = Environment.GetEnvironmentVariable("ComSpec");
-                if (string.IsNullOrWhiteSpace(comspec))
-                {
-                    comspec = @"C:\Windows\System32\cmd.exe";
-                }
-
-                return ("cmd", comspec);
-            }
-
-            case "powershell":
-                return ("powershell", "powershell.exe");
-            case "pwsh":
-                return ("pwsh", "pwsh");
-            case "git-bash":
-            {
-                var auto = DetectAutoShell();
-                return auto.Kind == "git-bash"
-                    ? auto
-                    : ("git-bash", @"C:\Program Files\Git\bin\bash.exe");
-            }
-
-            default:
-                // Explicit path or unknown shell name is passed through verbatim.
-                return (kind, kind);
+            var kind = string.IsNullOrWhiteSpace(configured.Kind) ? "auto" : configured.Kind.Trim();
+            return (kind, $"unavailable ({ex.Message})");
         }
     }
 
@@ -217,86 +102,4 @@ public static class DoctorCommand
         return "skipped (no local provider)";
     }
 
-    private static bool IsMsysGitBash(string path)
-    {
-        if (!File.Exists(path))
-        {
-            return false;
-        }
-
-        // Explicitly exclude WSL launcher under System32.
-        if (path.Contains(@"\System32\bash.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        Process? proc = null;
-        try
-        {
-            proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = path,
-                Arguments = "--version",
-                RedirectStandardOutput = true,
-                RedirectStandardError = false,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            });
-            if (proc is null)
-            {
-                return false;
-            }
-
-            var readTask = proc.StandardOutput.ReadLineAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
-            string firstLine;
-            try
-            {
-                firstLine = readTask.WaitAsync(timeout.Token).GetAwaiter().GetResult() ?? string.Empty;
-            }
-            catch (OperationCanceledException)
-            {
-                _ = readTask.ContinueWith(
-                    static t => _ = t.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                try
-                {
-                    proc.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    // Process may have exited concurrently.
-                }
-
-                return false;
-            }
-
-            return firstLine.Contains("msys", StringComparison.OrdinalIgnoreCase) ||
-                   firstLine.Contains("cygwin", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
-        finally
-        {
-            if (proc is not null)
-            {
-                try
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.WaitForExit(200);
-                    }
-                }
-                catch
-                {
-                }
-
-                proc.Dispose();
-            }
-        }
-    }
 }

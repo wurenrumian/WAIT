@@ -21,7 +21,7 @@ public static partial class ConfigLoader
     {
         "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
-        "provider", "providers", "models", "websearch", "sessions",
+        "provider", "providers", "models", "websearch", "sessions", "skillsOptions",
     };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
@@ -95,7 +95,7 @@ public static partial class ConfigLoader
 
         // 5. omp compatibility layer (read-only snapshot; never written back).
         var compat = OmpCompatReader.Load(ResolveCompatAgentDir(options));
-        MergeInto(merged, BuildCompatTree(compat), isMap: false);
+        MergeInto(merged, BuildCompatTree(compat), isMap: false, concatPermissions: false);
 
         // 6. interpolate {env:NAME} in string leaves and expand ~/ in instruction paths.
         InterpolateEnv(merged, options, warnings);
@@ -124,7 +124,7 @@ public static partial class ConfigLoader
 
         var catalog = BuildCatalog(config, activeAgent, compat);
 
-        return new ConfigLoadResult(config, catalog, engine, sources, warnings);
+        return new ConfigLoadResult(config, catalog, engine, sources, warnings, compat);
     }
 
     // ------------------------------------------------------------------ layers
@@ -293,7 +293,7 @@ public static partial class ConfigLoader
         NormalizeLayer(parsed, path, warnings);
         sources.Add(new ConfigSource(layer, path));
         applied?.Add(new AppliedLayer(layer, path, parsed));
-        MergeInto(merged, parsed, isMap: false);
+        MergeInto(merged, parsed, isMap: false, concatPermissions: false);
     }
 
     private static void AddWarning(List<string> warnings, string warning)
@@ -438,7 +438,11 @@ public static partial class ConfigLoader
     /// Schema object property names match case-insensitively (matching System.Text.Json behavior);
     /// map objects (providers/models/agents/servers/headers/environment) keep case-sensitive keys.
     /// </summary>
-    private static void MergeInto(Dictionary<string, object?> acc, Dictionary<string, object?> lower, bool isMap)
+    private static void MergeInto(
+        Dictionary<string, object?> acc,
+        Dictionary<string, object?> lower,
+        bool isMap,
+        bool concatPermissions)
     {
         foreach (var (lowerKey, value) in lower)
         {
@@ -458,11 +462,15 @@ public static partial class ConfigLoader
             var childIsMap = MapValueKeys.Contains(key);
             if (existing is Dictionary<string, object?> existingObj && value is Dictionary<string, object?> lowerObj)
             {
-                MergeInto(existingObj, lowerObj, childIsMap);
+                // Only agent permission lists participate in the deep merge; the top-level
+                // permissions list is rebuilt low -> high from applied layers later.
+                var childConcatPermissions = concatPermissions || key.Equals("agents", StringComparison.OrdinalIgnoreCase);
+                MergeInto(existingObj, lowerObj, childIsMap, childConcatPermissions);
                 continue;
             }
 
-            if (key.Equals("permissions", StringComparison.OrdinalIgnoreCase) &&
+            if (concatPermissions &&
+                key.Equals("permissions", StringComparison.OrdinalIgnoreCase) &&
                 existing is List<object?> existingPerms && value is List<object?> lowerPerms)
             {
                 // Rules concatenate low priority first -> high priority appended last

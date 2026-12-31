@@ -172,7 +172,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         _overflow = new OverflowStore(store.LogsDirectory);
         _permissions = new PermissionCoordinator(services.Permissions);
         _truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
-        _images = new ImagePipeline(services.Config.Images!, services.ImageCodec, _overflow);
+        _images = new ImagePipeline(services.Config.Images!, services.ImageCodec);
         _planner = new ReductionPlanner(services.Config, _overflow);
         _gate = new CacheAwareGate();
         _time = services.TimeProvider ?? TimeProvider.System;

@@ -64,11 +64,23 @@ public sealed class McpConnectionTests
         Assert.NotNull(request.Parameters);
         Assert.Equal("2025-03-26", request.Parameters!.Value.GetProperty("protocolVersion").GetString());
         Assert.Equal("w8", request.Parameters.Value.GetProperty("clientInfo").GetProperty("name").GetString());
-        Assert.Equal("19.4.0", request.Parameters.Value.GetProperty("clientInfo").GetProperty("version").GetString());
+        Assert.Equal(McpConnection.ClientVersion, request.Parameters.Value.GetProperty("clientInfo").GetProperty("version").GetString());
+        Assert.NotEqual("19.4.0", McpConnection.ClientVersion);
 
         var notification = Assert.Single(transport.Notifications);
         Assert.Equal("notifications/initialized", notification.Method);
         Assert.Null(notification.Parameters);
+    }
+
+    [Fact]
+    public void ClientVersion_IsDerivedFromAssemblyNotHardcodedOmpVersion()
+    {
+        var version = typeof(McpConnection).Assembly.GetName().Version;
+        Assert.NotNull(version);
+        var expected = $"{version!.Major}.{Math.Max(0, version.Minor)}.{Math.Max(0, version.Build)}";
+
+        Assert.Equal(expected, McpConnection.ClientVersion);
+        Assert.NotEqual("19.4.0", McpConnection.ClientVersion);
     }
 
     [Fact]

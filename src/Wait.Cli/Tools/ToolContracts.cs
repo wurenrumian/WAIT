@@ -18,6 +18,20 @@ public sealed record ToolResult(
     JsonElement? RawOutput = null,
     IReadOnlyList<ToolDiff>? Diffs = null);
 
+/// <summary>OpenCode-compatible permission action names shared by tools and the permission engine.</summary>
+public static class ToolActions
+{
+    public const string Read = "read";
+    public const string Edit = "edit";
+    public const string Glob = "glob";
+    public const string Grep = "grep";
+    public const string Shell = "shell";
+    public const string WebFetch = "webfetch";
+    public const string WebSearch = "websearch";
+    public const string Execute = "execute";
+    public const string Mcp = "mcp";
+}
+
 public sealed class ToolInvocation
 {
     public required string CallId { get; init; }
@@ -60,18 +74,53 @@ public interface ITool
 public sealed class ToolRegistry
 {
     private readonly Dictionary<string, ITool> _tools = new(StringComparer.Ordinal);
+    private readonly Lock _sync = new();
+    private IReadOnlyList<ITool>? _all;
+    private IReadOnlyList<ToolSpec>? _specs;
 
-    public void Register(ITool tool) => _tools[tool.Name] = tool;
+    public void Register(ITool tool)
+    {
+        lock (_sync)
+        {
+            _tools[tool.Name] = tool;
+            _all = null;
+            _specs = null;
+        }
+    }
 
-    public void RegisterIfAbsent(ITool tool) => _tools.TryAdd(tool.Name, tool);
+    public void RegisterIfAbsent(ITool tool)
+    {
+        lock (_sync)
+        {
+            if (_tools.TryAdd(tool.Name, tool))
+            {
+                _all = null;
+                _specs = null;
+            }
+        }
+    }
 
     public bool TryGet(string name, out ITool tool) => _tools.TryGetValue(name, out tool!);
 
-    public IReadOnlyList<ITool> All => _tools.Values.OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
+    public IReadOnlyList<ITool> All
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _all ??= _tools.Values.OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
+            }
+        }
+    }
 
-    public IReadOnlyList<ToolSpec> ToSpecs() =>
-        _tools.Values
-            .OrderBy(t => t.Name, StringComparer.Ordinal)
-            .Select(t => new ToolSpec(t.Name, t.Description, t.ParametersJsonSchema))
-            .ToList();
+    public IReadOnlyList<ToolSpec> ToSpecs()
+    {
+        lock (_sync)
+        {
+            return _specs ??= _tools.Values
+                .OrderBy(t => t.Name, StringComparer.Ordinal)
+                .Select(t => new ToolSpec(t.Name, t.Description, t.ParametersJsonSchema))
+                .ToList();
+        }
+    }
 }

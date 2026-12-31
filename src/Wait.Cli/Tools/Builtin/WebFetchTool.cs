@@ -24,7 +24,7 @@ public sealed class WebFetchTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"url":{"type":"string","description":"The URL to fetch (http or https)"},"format":{"type":"string","enum":["markdown","text","html"],"default":"markdown","description":"Output format: markdown (default), text, or html"},"timeout":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Timeout in seconds (default 30, max 120)"}},"required":["url"]}""";
 
-    public string PermissionAction => "webfetch";
+    public string PermissionAction => ToolActions.WebFetch;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "url").Trim();

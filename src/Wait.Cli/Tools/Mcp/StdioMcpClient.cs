@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -118,25 +117,7 @@ public sealed class StdioMcpClient : IMcpTransport
 
     private async Task SendMessageAsync(long? id, string method, JsonElement? parameters, CancellationToken ct)
     {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("jsonrpc", "2.0");
-            if (id.HasValue)
-            {
-                writer.WriteNumber("id", id.Value);
-            }
-
-            writer.WriteString("method", method);
-            if (parameters.HasValue)
-            {
-                writer.WritePropertyName("params");
-                parameters.Value.WriteTo(writer);
-            }
-
-            writer.WriteEndObject();
-        }
+        var buffer = McpJson.BuildRequest(id, method, parameters);
 
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -310,19 +291,9 @@ public sealed class StdioMcpClient : IMcpTransport
                 return;
             }
 
-            if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind == JsonValueKind.Object)
+            if (McpJson.TryReadProtocolError(root, out var protocolError))
             {
-                var code = errorElement.TryGetProperty("code", out var codeElement) && codeElement.TryGetInt32(out var parsedCode)
-                    ? parsedCode
-                    : -32603;
-                var message = errorElement.TryGetProperty("message", out var messageElement) &&
-                              messageElement.ValueKind == JsonValueKind.String
-                    ? messageElement.GetString() ?? "MCP error"
-                    : "MCP error";
-                JsonElement? data = errorElement.TryGetProperty("data", out var dataElement)
-                    ? dataElement.Clone()
-                    : null;
-                tcs.TrySetException(new McpProtocolException(code, message, data));
+                tcs.TrySetException(protocolError);
                 return;
             }
 
@@ -342,20 +313,7 @@ public sealed class StdioMcpClient : IMcpTransport
         try
         {
             ct.ThrowIfCancellationRequested();
-            var buffer = new ArrayBufferWriter<byte>(128);
-            using (var writer = new Utf8JsonWriter(buffer))
-            {
-                writer.WriteStartObject();
-                writer.WriteString("jsonrpc", "2.0");
-                writer.WritePropertyName("id");
-                id.WriteTo(writer);
-                writer.WritePropertyName("error");
-                writer.WriteStartObject();
-                writer.WriteNumber("code", -32601);
-                writer.WriteString("message", "Method not found");
-                writer.WriteEndObject();
-                writer.WriteEndObject();
-            }
+            var buffer = McpJson.BuildMethodNotFoundResponse(id);
 
             await _writeLock.WaitAsync(ct).ConfigureAwait(false);
             try

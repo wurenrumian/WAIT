@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using Wait.Cli.Protocol;
 
 namespace Wait.Cli.Transport;
 
@@ -46,7 +45,7 @@ public sealed class TraceLogger : IDisposable
             DateTimeOffset.Now.ToString("O"),
             direction,
             message);
-        var line = JsonSerializer.Serialize(record, AcpJsonContext.Default.TraceRecord);
+        var line = JsonSerializer.Serialize(record, TransportJsonContext.Default.TraceRecord);
 
         lock (_gate)
         {

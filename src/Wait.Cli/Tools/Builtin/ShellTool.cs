@@ -3,7 +3,6 @@ using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
 using Wait.Cli.Platform.Windows;
-using Wait.Cli.Protocol;
 using ProcessRunResult = Wait.Cli.Platform.ProcessRunResult;
 
 namespace Wait.Cli.Tools.Builtin;
@@ -28,7 +27,7 @@ public sealed class ShellTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"workdir":{"type":"string","description":"Working directory for the command (absolute or relative to cwd)"},"timeout":{"type":"integer","minimum":1,"default":120000,"description":"Timeout in milliseconds (default 120000)"}},"required":["command"]}""";
 
-    public string PermissionAction => "shell";
+    public string PermissionAction => ToolActions.Shell;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "command");
@@ -127,9 +126,9 @@ public sealed class ShellTool : ITool
             builder.Append("\n[exit code: ").Append(result.ExitCode).Append(']');
         }
 
-        var rawOutput = AcpJsonContext.ToElement(
+        var rawOutput = JsonSerializer.SerializeToElement(
             new ShellRawOutput(result.Stdout, result.Stderr, result.ExitCode),
-            AcpJsonContext.Default.ShellRawOutput);
+            BuiltinJsonContext.Default.ShellRawOutput);
 
         var titleCommand = command.Length <= TitleCommandLimit ? command : command[..TitleCommandLimit];
         return new ToolResult(

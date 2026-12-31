@@ -5,6 +5,7 @@ using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
+using Wait.Cli.Tools.Builtin;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
@@ -738,12 +739,12 @@ public sealed class SessionManager : IAsyncDisposable
         var approved = permResp.Outcome.Outcome == "selected" &&
                        (permResp.Outcome.OptionId?.StartsWith("allow", StringComparison.OrdinalIgnoreCase) ?? false);
 
-        var rawOutput = AcpJsonContext.ToElement(
+        var rawOutput = JsonSerializer.SerializeToElement(
             new ShellRawOutput(
                 Stdout: approved ? "w8-probe\n" : string.Empty,
                 Stderr: approved ? string.Empty : "Rejected by user.",
                 ExitCode: approved ? 0 : 1),
-            AcpJsonContext.Default.ShellRawOutput);
+            BuiltinJsonContext.Default.ShellRawOutput);
 
         await SendUpdateRawAsync(
             session.SessionId,

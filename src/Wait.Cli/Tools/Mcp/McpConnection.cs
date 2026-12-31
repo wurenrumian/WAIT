@@ -1,5 +1,3 @@
-using System.Buffers;
-using System.Text;
 using System.Text.Json;
 using Wait.Cli.Providers;
 using Wait.Cli.Tools;
@@ -54,91 +52,36 @@ public sealed record McpToolDescriptor(string Name, string Description, string I
     public const string DefaultInputSchema = """{"type":"object","properties":{}}""";
 }
 
-internal static class McpJson
-{
-    public static readonly JsonElement Null = Parse("null");
-
-    public static JsonElement Parse(string json)
-    {
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.Clone();
-    }
-
-    /// <summary>
-    /// Builds a JSON object from property-writing callbacks and returns the owning document (no
-    /// intermediate clone). Callers dispose the document once the request has consumed the element.
-    /// </summary>
-    public static JsonDocument WriteDocument(Action<Utf8JsonWriter> writeProperties)
-    {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writeProperties(writer);
-            writer.WriteEndObject();
-        }
-
-        return JsonDocument.Parse(buffer.WrittenMemory);
-    }
-
-    /// <summary>Whitespace-minified JSON schema used by compact MCP tool discovery output.</summary>
-    public static string CompactSchema(string json)
-    {
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            return "{}";
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            var buffer = new ArrayBufferWriter<byte>(256);
-            using (var writer = new Utf8JsonWriter(buffer))
-            {
-                doc.RootElement.WriteTo(writer);
-            }
-
-            return Encoding.UTF8.GetString(buffer.WrittenSpan);
-        }
-        catch (JsonException)
-        {
-            return CollapseWhitespace(json);
-        }
-    }
-
-    private static string CollapseWhitespace(string text)
-    {
-        var sb = new StringBuilder(text.Length);
-        var inWhitespace = false;
-        foreach (var c in text)
-        {
-            if (char.IsWhiteSpace(c))
-            {
-                inWhitespace = true;
-                continue;
-            }
-
-            if (inWhitespace && sb.Length > 0)
-            {
-                sb.Append(' ');
-            }
-
-            inWhitespace = false;
-            sb.Append(c);
-        }
-
-        return sb.ToString();
-    }
-}
-
 /// <summary>
 /// MCP JSON-RPC session over an <see cref="IMcpTransport"/>: initialize handshake,
 /// paginated tools/list and tools/call with content mapping.
 /// </summary>
 public sealed class McpConnection : IAsyncDisposable
 {
-    private static readonly JsonElement InitializeParameters = McpJson.Parse(
-        """{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"w8","version":"19.4.0"}}""");
+    /// <summary>Product version reported in MCP clientInfo (derived from the assembly, never hardcoded).</summary>
+    public static readonly string ClientVersion = FormatAssemblyVersion(typeof(McpConnection).Assembly.GetName().Version);
+
+    private static readonly JsonElement InitializeParameters = BuildInitializeParameters();
+
+    private static string FormatAssemblyVersion(Version? version) =>
+        version is null
+            ? "1.0.0"
+            : $"{version.Major}.{Math.Max(0, version.Minor)}.{Math.Max(0, version.Build)}";
+
+    private static JsonElement BuildInitializeParameters()
+    {
+        using var doc = McpJson.WriteDocument(writer =>
+        {
+            writer.WriteString("protocolVersion", "2025-03-26");
+            writer.WriteStartObject("capabilities");
+            writer.WriteEndObject();
+            writer.WriteStartObject("clientInfo");
+            writer.WriteString("name", "w8");
+            writer.WriteString("version", ClientVersion);
+            writer.WriteEndObject();
+        });
+        return doc.RootElement.Clone();
+    }
 
     private readonly IMcpTransport _transport;
     private readonly int _timeoutMs;

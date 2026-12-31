@@ -78,7 +78,12 @@ public static class ArgParser
         for (var i = startIndex; i < args.Length; i++)
         {
             var arg = args[i];
-            if (TryConsumeOption(args, ref i, "--trace-file", out var tf))
+            if (CliOptionParser.IsTerminator(arg))
+            {
+                break;
+            }
+
+            if (CliOptionParser.TryConsumeValue(args, ref i, "--trace-file", out var tf))
             {
                 if (string.IsNullOrWhiteSpace(tf))
                 {
@@ -116,32 +121,5 @@ public static class ArgParser
             traceFile,
             traceStderr,
             memoryJson);
-    }
-
-    private static bool TryConsumeOption(string[] args, ref int index, string optionName, out string value)
-    {
-        var current = args[index];
-        if (current.Equals(optionName, StringComparison.Ordinal))
-        {
-            if (index + 1 < args.Length)
-            {
-                index++;
-                value = args[index];
-                return true;
-            }
-
-            value = string.Empty;
-            return true;
-        }
-
-        var prefix = optionName + "=";
-        if (current.StartsWith(prefix, StringComparison.Ordinal))
-        {
-            value = current[prefix.Length..];
-            return true;
-        }
-
-        value = string.Empty;
-        return false;
     }
 }

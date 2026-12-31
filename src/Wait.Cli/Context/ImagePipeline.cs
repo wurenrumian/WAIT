@@ -4,23 +4,18 @@ using Wait.Cli.Providers;
 
 namespace Wait.Cli.Context;
 
-/// <summary>An image selected for eviction, identified by its owning message, per-message image ordinal, and stored ref.</summary>
-public sealed record EvictedImage(string MessageId, int ImageIndex, string? Ref);
-
 /// <summary>
-/// L2 image pipeline: block/resize-or-pass images on the way into a request, and plan oldest-first
-/// evictions in <c>images.evictionStep</c> batches when a provider image cap is exceeded.
+/// L2 image pipeline: block/resize-or-pass images on the way into a request.
 /// </summary>
 public sealed class ImagePipeline
 {
     private readonly ImagesConfig _options;
     private readonly IImageCodec _codec;
 
-    public ImagePipeline(ImagesConfig options, IImageCodec codec, OverflowStore overflow)
+    public ImagePipeline(ImagesConfig options, IImageCodec codec)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(codec);
-        _ = overflow;
         _options = options;
         _codec = codec;
     }
@@ -29,7 +24,7 @@ public sealed class ImagePipeline
     /// Returns a new list with images prepared for the next request. Returns null when
     /// <see cref="ImagesConfig.BlockImages"/> is set (with a warning explaining why).
     /// </summary>
-    public IReadOnlyList<ImagePart> Prepare(IReadOnlyList<ImagePart> images, out string? warning)
+    public IReadOnlyList<ImagePart>? Prepare(IReadOnlyList<ImagePart> images, out string? warning)
     {
         ArgumentNullException.ThrowIfNull(images);
         warning = null;
@@ -37,7 +32,7 @@ public sealed class ImagePipeline
         if (_options.BlockImages)
         {
             warning = $"Images are disabled by images.blockImages; {images.Count} image(s) omitted.";
-            return null!;
+            return null;
         }
 
         var result = new List<ImagePart>(images.Count);
@@ -74,54 +69,6 @@ public sealed class ImagePipeline
         }
 
         return result;
-    }
-
-    /// <summary>
-    /// Returns the oldest images to drop so that at most <paramref name="maxImages"/> remain, keeping the newest
-    /// <c>keep = max(0, maxImages - max(1, ceil(maxImages * evictionStep)))</c> images.
-    /// </summary>
-    public IReadOnlyList<EvictedImage> PlanEviction(IReadOnlyList<ChatMessage> messages, int maxImages)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-
-        var all = new List<EvictedImage>();
-        foreach (var message in messages)
-        {
-            if (message is null)
-            {
-                continue;
-            }
-
-            var imageIndex = 0;
-            foreach (var part in message.Parts)
-            {
-                if (part is ImagePart image)
-                {
-                    all.Add(new EvictedImage(message.Id, imageIndex++, image.Ref));
-                }
-                else if (part is ToolResultPart { Images: { Count: > 0 } images })
-                {
-                    foreach (var toolImage in images)
-                    {
-                        all.Add(new EvictedImage(message.Id, imageIndex++, toolImage.Ref));
-                    }
-                }
-            }
-        }
-
-        if (all.Count <= maxImages || all.Count == 0)
-        {
-            return [];
-        }
-
-        var keep = ComputeKeep(maxImages, _options.EvictionStep);
-        var evictCount = all.Count - keep;
-        if (evictCount <= 0)
-        {
-            return [];
-        }
-
-        return all.GetRange(0, evictCount);
     }
 
     internal static int ComputeKeep(int maxImages, double evictionStep)

@@ -12,13 +12,14 @@ public static class BuiltinTools
         IProcessRunner processRunner,
         IAtomicFileStore fileStore,
         IImageCodec imageCodec,
-        ISearchEngine searchEngine)
+        ISearchEngine searchEngine,
+        string? sessionRoot = null)
     {
-        registry.Register(new ReadTool(config, imageCodec));
+        registry.Register(new ReadTool(config, imageCodec, sessionRoot));
         registry.Register(new WriteTool(fileStore));
         registry.Register(new EditTool(fileStore));
         registry.Register(new GlobTool(searchEngine, config));
-        registry.Register(new GrepTool(searchEngine, config));
+        registry.Register(new GrepTool(searchEngine, config, sessionRoot));
         registry.Register(new ShellTool(config, processRunner));
         registry.Register(new WebFetchTool(config));
         if (config.Websearch?.Enabled != false)

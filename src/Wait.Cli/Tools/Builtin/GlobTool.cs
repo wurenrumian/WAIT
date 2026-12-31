@@ -26,7 +26,7 @@ public sealed class GlobTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. **/*.cs"},"path":{"type":"string","description":"Root directory (defaults to cwd)"},"hidden":{"type":"boolean","default":false,"description":"Include hidden files and directories (default false)"},"limit":{"type":"integer","minimum":1,"default":100,"description":"Maximum matches to return (default 100)"}},"required":["pattern"]}""";
 
-    public string PermissionAction => "glob";
+    public string PermissionAction => ToolActions.Glob;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "pattern");

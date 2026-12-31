@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using Wait.Cli.Protocol;
 
 namespace Wait.Cli.Config;
 
@@ -599,7 +598,7 @@ public static class OmpCompatReader
 
             try
             {
-                var parsed = JsonSerializer.Deserialize(text, AcpJsonContext.Default.OmpMcpFile);
+                var parsed = JsonSerializer.Deserialize(text, WaitJsonContext.Compact.OmpMcpFile);
                 if (parsed?.McpServers is not null)
                 {
                     return parsed.McpServers;

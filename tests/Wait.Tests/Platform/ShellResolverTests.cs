@@ -112,4 +112,51 @@ public sealed class ShellResolverTests
         Assert.True(File.Exists(plan.FileName));
         Assert.Equal(new[] { "-c" }, plan.PrefixArgs);
     }
+
+    [Fact]
+    public void DetectAutoShell_IsCachedAndConsistentWithResolve()
+    {
+        var first = ShellResolver.DetectAutoShell();
+        var second = ShellResolver.DetectAutoShell();
+
+        Assert.Equal(first, second);
+        Assert.Equal(first, DoctorCommand.DetectAutoShell());
+        Assert.False(string.IsNullOrWhiteSpace(first.Path));
+
+        var plan = ShellResolver.Resolve(new ShellConfig { Kind = "auto" });
+        Assert.Equal(first.Kind, plan.Kind);
+        Assert.Equal(first.Path, plan.FileName);
+    }
+
+    [Fact]
+    public void IsMsysGitBash_RejectsMissingFileSystem32LauncherAndNonMsysExe()
+    {
+        Assert.False(ShellResolver.IsMsysGitBash(Path.Combine(Path.GetTempPath(), "does-not-exist-" + Guid.NewGuid().ToString("N"), "bash.exe")));
+
+        var system32Dir = Path.Combine(Path.GetTempPath(), "w8-msys-" + Guid.NewGuid().ToString("N"), "System32");
+        Directory.CreateDirectory(system32Dir);
+        try
+        {
+            var fakeWslBash = Path.Combine(system32Dir, "bash.exe");
+            File.WriteAllText(fakeWslBash, "not an executable");
+            Assert.False(ShellResolver.IsMsysGitBash(fakeWslBash));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(Path.GetDirectoryName(system32Dir)!, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+
+        var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
+        if (File.Exists(cmd))
+        {
+            Assert.False(ShellResolver.IsMsysGitBash(cmd));
+        }
+    }
 }

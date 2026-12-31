@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Wait.Cli.Session;
 
 namespace Wait.Cli.Protocol;
 
@@ -40,9 +39,6 @@ namespace Wait.Cli.Protocol;
 [JsonSerializable(typeof(RequestPermissionResponse))]
 [JsonSerializable(typeof(SessionBusyErrorData))]
 [JsonSerializable(typeof(DetailsErrorData))]
-[JsonSerializable(typeof(ShellRawOutput))]
-[JsonSerializable(typeof(TraceRecord))]
-[JsonSerializable(typeof(OmpMcpFile))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(JsonElement))]
