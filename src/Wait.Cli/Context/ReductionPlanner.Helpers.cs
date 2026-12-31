@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Providers;
@@ -144,7 +145,8 @@ public sealed partial class ReductionPlanner
 
     private static Dictionary<string, int>? CollectLatestReads(
         IReadOnlyList<ChatMessage> messages,
-        Dictionary<string, ToolUsePart>? usesByCallId)
+        Dictionary<string, ToolUsePart>? usesByCallId,
+        Dictionary<string, string?>? pathByCallId)
     {
         Dictionary<string, int>? latest = null;
         for (var i = 0; i < messages.Count; i++)
@@ -155,7 +157,7 @@ public sealed partial class ReductionPlanner
                 continue;
             }
 
-            if (TryGetReadPath(message, usesByCallId, out var path))
+            if (TryGetReadPath(message, usesByCallId, pathByCallId, out var path))
             {
                 latest ??= new Dictionary<string, int>(StringComparer.Ordinal);
                 latest[path] = i;
@@ -168,6 +170,7 @@ public sealed partial class ReductionPlanner
     private static bool TryGetReadPath(
         ChatMessage message,
         Dictionary<string, ToolUsePart>? usesByCallId,
+        Dictionary<string, string?>? pathByCallId,
         out string path)
     {
         path = string.Empty;
@@ -190,7 +193,7 @@ public sealed partial class ReductionPlanner
                 continue;
             }
 
-            var candidate = TryGetPathArgument(use.ArgumentsJson);
+            var candidate = GetToolPath(use, pathByCallId);
             if (candidate is not null)
             {
                 path = candidate;
@@ -201,10 +204,34 @@ public sealed partial class ReductionPlanner
         return false;
     }
 
+    private static string? GetToolPath(ToolUsePart use, Dictionary<string, string?>? pathByCallId)
+    {
+        if (pathByCallId is null)
+        {
+            return TryGetPathArgument(use.ArgumentsJson);
+        }
+
+        if (!string.IsNullOrEmpty(use.CallId) && pathByCallId.TryGetValue(use.CallId, out var cached))
+        {
+            return cached;
+        }
+
+        var path = TryGetPathArgument(use.ArgumentsJson);
+        if (!string.IsNullOrEmpty(use.CallId))
+        {
+            pathByCallId[use.CallId] = path;
+        }
+
+        return path;
+    }
+
     private static string? TryGetPathArgument(string? argumentsJson) =>
         SessionFormat.TryExtractToolPath(argumentsJson, out var path) ? path : null;
 
-    private static bool IsProtectedToolMessage(ChatMessage message, Dictionary<string, ToolUsePart>? usesByCallId)
+    private static bool IsProtectedToolMessage(
+        ChatMessage message,
+        Dictionary<string, ToolUsePart>? usesByCallId,
+        Dictionary<string, string?>? pathByCallId)
     {
         if (message.Role != ChatRole.Tool)
         {
@@ -237,7 +264,7 @@ public sealed partial class ReductionPlanner
             }
 
             if (string.Equals(use.Name, "read", StringComparison.OrdinalIgnoreCase)
-                && TryGetPathArgument(use.ArgumentsJson) is { } path
+                && GetToolPath(use, pathByCallId) is { } path
                 && path.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -260,9 +287,12 @@ public sealed partial class ReductionPlanner
             || trimmed.StartsWith("skill", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsAutoSkippedTool(ChatMessage message, Dictionary<string, ToolUsePart>? usesByCallId)
+    private static bool IsAutoSkippedTool(
+        ChatMessage message,
+        Dictionary<string, ToolUsePart>? usesByCallId,
+        Dictionary<string, string?>? pathByCallId)
     {
-        if (IsProtectedToolMessage(message, usesByCallId))
+        if (IsProtectedToolMessage(message, usesByCallId, pathByCallId))
         {
             return true;
         }
@@ -481,9 +511,8 @@ public sealed partial class ReductionPlanner
             var lineStart = position;
             var lineEnd = content.IndexOf('\n', position);
             var next = lineEnd < 0 ? content.Length : lineEnd + 1;
-            var line = lineEnd < 0 ? content[lineStart..] : content[lineStart..lineEnd];
-            var trimmed = line.TrimStart();
-            if (!trimmed.StartsWith("```", StringComparison.Ordinal))
+            var lineLength = lineEnd < 0 ? content.Length - lineStart : lineEnd - lineStart;
+            if (!StartsWithFence(content.AsSpan(lineStart, lineLength)))
             {
                 position = next;
                 continue;
@@ -496,8 +525,8 @@ public sealed partial class ReductionPlanner
             {
                 var closeEnd = content.IndexOf('\n', scan);
                 var closeNext = closeEnd < 0 ? content.Length : closeEnd + 1;
-                var closeLine = closeEnd < 0 ? content[scan..] : content[scan..closeEnd];
-                if (closeLine.TrimStart().StartsWith("```", StringComparison.Ordinal))
+                var closeLength = closeEnd < 0 ? content.Length - scan : closeEnd - scan;
+                if (StartsWithFence(content.AsSpan(scan, closeLength)))
                 {
                     blockEnd = closeNext;
                     break;
@@ -511,19 +540,42 @@ public sealed partial class ReductionPlanner
                 break;
             }
 
-            var block = content[lineStart..blockEnd];
-            var blockBytes = Encoding.UTF8.GetByteCount(block);
+            var blockBytes = Encoding.UTF8.GetByteCount(content.AsSpan(lineStart, blockEnd - lineStart));
             if (blockBytes > FenceElideThresholdBytes)
             {
-                var head = Utf8Prefix(block, FenceKeepBytes, out var headBytes);
-                var tail = Utf8Suffix(block, FenceKeepBytes, out var tailBytes);
-                var elided = blockBytes - headBytes - tailBytes;
-                builder ??= new StringBuilder(content.Length);
-                builder.Append(content, copiedUntil, lineStart - copiedUntil);
-                builder.Append(head);
-                builder.Append("[… ").Append(elided).Append(" bytes elided …]");
-                builder.Append(tail);
-                copiedUntil = blockEnd;
+                var rented = ArrayPool<byte>.Shared.Rent(blockBytes);
+                try
+                {
+                    Encoding.UTF8.GetBytes(content.AsSpan(lineStart, blockEnd - lineStart), rented);
+                    var headEnd = FenceKeepBytes;
+                    while (headEnd > 0 && headEnd < blockBytes && (rented[headEnd] & 0xC0) == 0x80)
+                    {
+                        headEnd--;
+                    }
+
+                    var tailStart = blockBytes - FenceKeepBytes;
+                    if (tailStart < 0)
+                    {
+                        tailStart = 0;
+                    }
+
+                    while (tailStart < blockBytes && (rented[tailStart] & 0xC0) == 0x80)
+                    {
+                        tailStart++;
+                    }
+
+                    var elided = blockBytes - headEnd - (blockBytes - tailStart);
+                    builder ??= new StringBuilder(content.Length);
+                    builder.Append(content, copiedUntil, lineStart - copiedUntil);
+                    builder.Append(Encoding.UTF8.GetString(rented, 0, headEnd));
+                    builder.Append("[… ").Append(elided).Append(" bytes elided …]");
+                    builder.Append(Encoding.UTF8.GetString(rented, tailStart, blockBytes - tailStart));
+                    copiedUntil = blockEnd;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
             }
 
             position = blockEnd;
@@ -538,43 +590,8 @@ public sealed partial class ReductionPlanner
         return builder.ToString();
     }
 
-    private static string Utf8Prefix(string text, int maxBytes, out int consumedBytes)
-    {
-        if (Encoding.UTF8.GetByteCount(text) <= maxBytes)
-        {
-            consumedBytes = Encoding.UTF8.GetByteCount(text);
-            return text;
-        }
-
-        var bytes = Encoding.UTF8.GetBytes(text);
-        var end = maxBytes;
-        while (end > 0 && end < bytes.Length && (bytes[end] & 0xC0) == 0x80)
-        {
-            end--;
-        }
-
-        consumedBytes = end;
-        return Encoding.UTF8.GetString(bytes, 0, end);
-    }
-
-    private static string Utf8Suffix(string text, int maxBytes, out int consumedBytes)
-    {
-        var all = Encoding.UTF8.GetBytes(text);
-        if (all.Length <= maxBytes)
-        {
-            consumedBytes = all.Length;
-            return text;
-        }
-
-        var start = all.Length - maxBytes;
-        while (start < all.Length && (all[start] & 0xC0) == 0x80)
-        {
-            start++;
-        }
-
-        consumedBytes = all.Length - start;
-        return Encoding.UTF8.GetString(all, start, all.Length - start);
-    }
+    private static bool StartsWithFence(ReadOnlySpan<char> line) =>
+        line.TrimStart().StartsWith("```".AsSpan(), StringComparison.Ordinal);
 
     private static long EstimateAfterToolArgsFold(ChatMessage message)
     {
@@ -646,7 +663,7 @@ public sealed partial class ReductionPlanner
             {
                 if (i - start >= 2)
                 {
-                    terms.Add(text[start..i].ToLowerInvariant());
+                    terms.Add(text[start..i]);
                 }
 
                 start = -1;

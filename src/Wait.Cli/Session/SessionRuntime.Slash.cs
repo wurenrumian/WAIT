@@ -78,7 +78,7 @@ public sealed partial class SessionRuntime
             }
 
             var view = BuildViewMessages();
-            var before = TokenEstimator.EstimateMessages(view, _systemPrompt);
+            var before = TokenEstimator.EstimateMessages(view) + _systemEstimateTokens;
             var planned = _planner.PlanShake(view, _reductions, mode, protectRecentTokens);
             foreach (var entry in planned)
             {
@@ -94,7 +94,7 @@ public sealed partial class SessionRuntime
             }
 
             var afterView = BuildViewMessages();
-            var after = TokenEstimator.EstimateMessages(afterView, _systemPrompt);
+            var after = TokenEstimator.EstimateMessages(afterView) + _systemEstimateTokens;
             await SendTextAsync(
                 planned.Count == 0
                     ? "Nothing to shake."

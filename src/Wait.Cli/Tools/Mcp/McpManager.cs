@@ -28,6 +28,9 @@ public interface IMcpTool : ITool
 {
     string ServerName { get; }
     string ToolName { get; }
+
+    /// <summary>Whitespace-minified input schema for compact discovery output (cached by concrete tools).</summary>
+    string CompactSchema => McpJson.CompactSchema(ParametersJsonSchema);
 }
 
 /// <summary>Testability and lifecycle knobs for <see cref="McpManager"/>.</summary>
@@ -130,39 +133,47 @@ public sealed class McpManager : IAsyncDisposable
         var manager = new McpManager(opts, trace);
         var specs = ResolveServers(config ?? new WaitConfig(), compat, sessionServers);
 
+        var outcomes = new ConnectOutcome?[specs.Count];
+        using var gate = new SemaphoreSlim(4, 4);
         try
         {
-            foreach (var spec in specs)
+            var tasks = new Task[specs.Count];
+            for (var i = 0; i < specs.Count; i++)
             {
-                ct.ThrowIfCancellationRequested();
+                var index = i;
+                var spec = specs[i];
+                tasks[index] = ConnectOneAsync(index, spec);
+            }
+
+            async Task ConnectOneAsync(int index, McpServerSpec spec)
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
                 McpServerRuntime? runtime = null;
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     runtime = new McpServerRuntime(spec, manager._httpClient, processRunner, trace, opts, manager._clock);
                     var tools = await runtime.ConnectInitialAsync(ct).ConfigureAwait(false);
-                    foreach (var descriptor in tools)
-                    {
-                        registry.RegisterIfAbsent(new McpTool(runtime, descriptor));
-                    }
-
-                    Interlocked.Add(ref manager._toolCount, tools.Count);
-                    manager._servers.Add(runtime);
-                    manager._serverNames.Add(spec.Name);
-                    trace.Log("mcp", $"Connected '{spec.Name}' ({(spec.IsRemote ? "http" : "stdio")}), {tools.Count} tool(s)");
+                    outcomes[index] = new ConnectOutcome(runtime, tools, null);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     if (runtime is not null)
                     {
-                        await runtime.DisposeAsync().ConfigureAwait(false);
+                        try
+                        {
+                            await runtime.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Best-effort cleanup of a cancelled connection.
+                        }
                     }
 
                     throw;
                 }
                 catch (Exception ex)
                 {
-                    manager._warnings.Add($"MCP server '{spec.Name}' skipped: {ex.Message}");
-                    trace.Log("mcp", $"Server '{spec.Name}' failed: {ex.Message}");
                     if (runtime is not null)
                     {
                         try
@@ -174,7 +185,40 @@ public sealed class McpManager : IAsyncDisposable
                             // Best-effort cleanup of a failed connection.
                         }
                     }
+
+                    outcomes[index] = new ConnectOutcome(null, null, ex);
                 }
+                finally
+                {
+                    gate.Release();
+                }
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            // Deterministic registration order matches ResolveServers order regardless of which
+            // server connected first.
+            for (var i = 0; i < specs.Count; i++)
+            {
+                var spec = specs[i];
+                var outcome = outcomes[i];
+                if (outcome?.Runtime is null || outcome.Tools is null)
+                {
+                    var message = outcome?.Error?.Message ?? "connection cancelled";
+                    manager._warnings.Add($"MCP server '{spec.Name}' skipped: {message}");
+                    trace.Log("mcp", $"Server '{spec.Name}' failed: {message}");
+                    continue;
+                }
+
+                foreach (var descriptor in outcome.Tools)
+                {
+                    registry.RegisterIfAbsent(new McpTool(outcome.Runtime, descriptor));
+                }
+
+                Interlocked.Add(ref manager._toolCount, outcome.Tools.Count);
+                manager._servers.Add(outcome.Runtime);
+                manager._serverNames.Add(spec.Name);
+                trace.Log("mcp", $"Connected '{spec.Name}' ({(spec.IsRemote ? "http" : "stdio")}), {outcome.Tools.Count} tool(s)");
             }
 
             manager.StartReaper();
@@ -182,10 +226,30 @@ public sealed class McpManager : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            foreach (var outcome in outcomes)
+            {
+                if (outcome?.Runtime is not null)
+                {
+                    try
+                    {
+                        await outcome.Runtime.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort cleanup.
+                    }
+                }
+            }
+
             await manager.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
+
+    private sealed record ConnectOutcome(
+        McpServerRuntime? Runtime,
+        IReadOnlyList<McpToolDescriptor>? Tools,
+        Exception? Error);
 
     /// <summary>
     /// Merges MCP server sources (high to low priority, de-duplicated by name):
@@ -876,6 +940,7 @@ internal sealed class McpTool : IMcpTool
         ToolName = descriptor.Name;
         Name = $"{ServerName}/{ToolName}";
         PermissionAction = BuildPermissionAction(ServerName, ToolName);
+        CompactSchema = McpJson.CompactSchema(descriptor.InputSchemaJson);
     }
 
     public string Name { get; }
@@ -887,6 +952,8 @@ internal sealed class McpTool : IMcpTool
     public string Description => _descriptor.Description;
 
     public string ParametersJsonSchema => _descriptor.InputSchemaJson;
+
+    public string CompactSchema { get; }
 
     public string PermissionAction { get; }
 

@@ -275,11 +275,12 @@ public sealed partial class ReductionPlanner
         var covered = CollectCovered(existingReductions);
         var protectedFlags = ComputeProtectedFlags(messages, protectRecentTokens);
         var usesByCallId = CollectToolUses(messages);
+        var pathByCallId = usesByCallId is null ? null : new Dictionary<string, string?>(StringComparer.Ordinal);
 
         Dictionary<string, int>? latestReads = null;
         if (mode is ShakeMode.All or ShakeMode.Elide)
         {
-            latestReads = CollectLatestReads(messages, usesByCallId);
+            latestReads = CollectLatestReads(messages, usesByCallId, pathByCallId);
         }
 
         var planned = new List<PlannedReduction>();
@@ -293,7 +294,7 @@ public sealed partial class ReductionPlanner
             return !protectedFlags[index]
                 && !IsCovered(covered, message.Id, category)
                 && !plannedKeys.Contains((message.Id, category))
-                && !IsProtectedToolMessage(message, usesByCallId);
+                && !IsProtectedToolMessage(message, usesByCallId, pathByCallId);
         }
 
         void MarkPlanned(string id, string category) => plannedKeys.Add((id, category));
@@ -324,13 +325,13 @@ public sealed partial class ReductionPlanner
                     continue;
                 }
 
-                if (auto && IsAutoSkippedTool(message, usesByCallId))
+                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
                 {
                     continue;
                 }
 
                 if (latestReads is not null
-                    && TryGetReadPath(message, usesByCallId, out var path)
+                    && TryGetReadPath(message, usesByCallId, pathByCallId, out var path)
                     && latestReads.TryGetValue(path, out var latestIndex)
                     && latestIndex > i)
                 {
@@ -356,7 +357,7 @@ public sealed partial class ReductionPlanner
                     continue;
                 }
 
-                if (auto && IsAutoSkippedTool(message, usesByCallId))
+                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
                 {
                     continue;
                 }
@@ -394,7 +395,7 @@ public sealed partial class ReductionPlanner
                     continue;
                 }
 
-                if (auto && IsAutoSkippedTool(message, usesByCallId))
+                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
                 {
                     continue;
                 }
@@ -518,11 +519,14 @@ public sealed partial class ReductionPlanner
             // Rank old messages by lexical overlap with the latest user message + recency; least
             // relevant / oldest candidates are rewritten first. Manual shake keeps phase order.
             var userTerms = CollectLatestUserTerms(messages);
-            planned.Sort((left, right) =>
+            foreach (var candidate in planned)
             {
-                var leftScore = RelevanceScore(messages[left.MessageIndex], userTerms, left.MessageIndex, count);
-                var rightScore = RelevanceScore(messages[right.MessageIndex], userTerms, right.MessageIndex, count);
-                var compare = leftScore.CompareTo(rightScore);
+                candidate.Score = RelevanceScore(messages[candidate.MessageIndex], userTerms, candidate.MessageIndex, count);
+            }
+
+            planned.Sort(static (left, right) =>
+            {
+                var compare = left.Score.CompareTo(right.Score);
                 return compare != 0 ? compare : left.MessageIndex.CompareTo(right.MessageIndex);
             });
         }
@@ -580,5 +584,6 @@ public sealed partial class ReductionPlanner
         public IReadOnlyList<string>? DropPartKinds { get; init; }
         public long TokensBefore { get; init; }
         public long TokensAfter { get; init; }
+        public double Score { get; set; }
     }
 }

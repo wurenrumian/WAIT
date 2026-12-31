@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Wait.Cli.Config;
@@ -308,6 +310,42 @@ public static class SessionCommand
         }
 
         var root = SessionStore.ResolveRoot(rootOverride);
+        if (raw)
+        {
+            var rawFile = SessionStore.FindSessionFile(root, id);
+            if (rawFile is null)
+            {
+                stderr.WriteLine($"Session not found: {id}");
+                return 1;
+            }
+
+            try
+            {
+                using var stream = new FileStream(rawFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16 * 1024);
+                var buffer = ArrayPool<char>.Shared.Rent(16 * 1024);
+                try
+                {
+                    int read;
+                    while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        stdout.Write(buffer.AsSpan(0, read));
+                    }
+                }
+                finally
+                {
+                    ArrayPool<char>.Shared.Return(buffer);
+                }
+
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                stderr.WriteLine($"Failed to read session file: {ex.Message}");
+                return 1;
+            }
+        }
+
         var store = SessionStore.Open(root, id);
         if (store is null)
         {
@@ -317,19 +355,6 @@ public static class SessionCommand
 
         using (store)
         {
-            if (raw)
-            {
-                try
-                {
-                    stdout.Write(File.ReadAllText(store.FilePath));
-                    return 0;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    stderr.WriteLine($"Failed to read session file: {ex.Message}");
-                    return 1;
-                }
-            }
 
             if (json)
             {
@@ -426,11 +451,11 @@ public static class SessionCommand
                 stderr.WriteLine($"warning: {warning}");
             }
 
-            var content = format == "markdown"
-                ? SessionAdmin.RenderMarkdown(store)
-                : JsonSerializer.Serialize(SessionAdmin.CreateExportData(store), SessionCliJsonContext.Default.SessionExportData);
             if (string.IsNullOrWhiteSpace(output))
             {
+                var content = format == "markdown"
+                    ? SessionAdmin.RenderMarkdown(store)
+                    : JsonSerializer.Serialize(SessionAdmin.CreateExportData(store), SessionCliJsonContext.Default.SessionExportData);
                 stdout.Write(content);
                 if (content.Length > 0 && content[^1] != '\n')
                 {
@@ -452,7 +477,19 @@ public static class SessionCommand
 
                 // Write to a sibling temp file, then atomically replace the target.
                 tempPath = fullOutput + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                File.WriteAllText(tempPath, content);
+                if (format == "markdown")
+                {
+                    File.WriteAllText(tempPath, SessionAdmin.RenderMarkdown(store));
+                }
+                else
+                {
+                    using var fileStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    JsonSerializer.Serialize(
+                        fileStream,
+                        SessionAdmin.CreateExportData(store),
+                        SessionCliJsonContext.Default.SessionExportData);
+                }
+
                 File.Move(tempPath, fullOutput, overwrite: true);
                 tempPath = string.Empty;
                 return 0;

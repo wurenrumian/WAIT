@@ -571,6 +571,54 @@ public sealed class SessionManagementTests : IDisposable
         Assert.True(sessionsSchema.GetProperty("properties").TryGetProperty("pruneOnStart", out _));
     }
 
+    [Fact]
+    public void Prune_OrphanScan_MemoryGrowthFarBelowTotalSessionBytes()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cwd = Cwd("prune-alloc");
+        var payload = new string('x', 2000);
+        var totalBytes = 0L;
+        for (var i = 0; i < 50; i++)
+        {
+            var file = CreateSession(cwd, $"s-alloc-{i:00}", $"see local://keep.log {payload}");
+            using (var store = SessionStore.OpenPath(file))
+            {
+                for (var m = 0; m < 24; m++)
+                {
+                    store.AppendUserMessage($"message {m:00} {payload}");
+                }
+            }
+
+            totalBytes += new FileInfo(file).Length;
+        }
+
+        var sessionDirectory = Path.GetDirectoryName(SessionAdmin.List(SessionsRoot)[0].FilePath)!;
+        var logsDir = Path.Combine(sessionDirectory, "logs");
+        Directory.CreateDirectory(logsDir);
+        var keepLog = Path.Combine(logsDir, "keep.log");
+        var orphanLog = Path.Combine(logsDir, "999.log");
+        File.WriteAllText(keepLog, "kept");
+        File.WriteAllText(orphanLog, "orphan");
+        SetAge(keepLog, now - TimeSpan.FromDays(5));
+        SetAge(orphanLog, now - TimeSpan.FromDays(5));
+
+        // Warm up JIT/static initialization so the measured call reflects steady-state allocation.
+        var warm = SessionAdmin.Prune(new SessionPruneOptions(SessionsRoot, DryRun: true, Now: now));
+        Assert.Equal(0, warm.ExitCode);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = SessionAdmin.Prune(new SessionPruneOptions(SessionsRoot, DryRun: true, Now: now));
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains(result.Actions, static a => a.Kind == "log" && a.Target == "999.log");
+        Assert.DoesNotContain(result.Actions, static a => a.Kind == "log" && a.Target == "keep.log");
+        Assert.True(totalBytes > 2 * 1024 * 1024, $"total session bytes too small: {totalBytes}");
+        Assert.True(
+            allocated < totalBytes / 4,
+            $"Prune allocated {allocated} bytes for {totalBytes} bytes of session files");
+    }
+
     private static void WriteRawLock(string root, string sessionId, int pid, DateTimeOffset startedAt)
     {
         var path = SessionLock.GetLockPath(root, sessionId);

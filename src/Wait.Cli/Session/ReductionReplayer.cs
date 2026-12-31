@@ -103,25 +103,42 @@ public static class ReductionReplayer
                 continue;
             }
 
-            var toolUses = CollectToolUses(message);
-            if (message.Role != ChatRole.Assistant && toolUses.Count > 0)
+            List<string>? toolUses = null;
+            var hasToolResultPart = false;
+            if (message.Parts is not null)
+            {
+                foreach (var part in message.Parts)
+                {
+                    if (part is ToolUsePart toolUse)
+                    {
+                        (toolUses ??= []).Add(toolUse.CallId);
+                    }
+                    else if (part is ToolResultPart)
+                    {
+                        hasToolResultPart = true;
+                    }
+                }
+            }
+
+            var toolUseCount = toolUses?.Count ?? 0;
+            if (message.Role != ChatRole.Assistant && toolUseCount > 0)
             {
                 violations.Add($"message '{message.Id}' has tool_use part(s) but role is {message.Role}, expected Assistant");
             }
 
-            if (HasToolResultPart(message))
+            if (hasToolResultPart)
             {
                 violations.Add($"message '{message.Id}' has tool_result part(s) but role is {message.Role}, expected Tool");
             }
 
-            if (toolUses.Count == 0)
+            if (toolUseCount == 0)
             {
                 i++;
                 continue;
             }
 
             var expected = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var callId in toolUses)
+            foreach (var callId in toolUses!)
             {
                 if (string.IsNullOrEmpty(callId))
                 {
@@ -140,10 +157,23 @@ public static class ReductionReplayer
             while (j < messages.Count && messages[j]?.Role == ChatRole.Tool)
             {
                 var toolMessage = messages[j];
-                var results = CollectToolResults(toolMessage);
-                if (results.Count == 0)
+                List<ToolResultPart>? results = null;
+                if (toolMessage.Parts is not null)
+                {
+                    foreach (var part in toolMessage.Parts)
+                    {
+                        if (part is ToolResultPart toolResult)
+                        {
+                            (results ??= []).Add(toolResult);
+                        }
+                    }
+                }
+
+                if (results is null)
                 {
                     violations.Add($"tool message '{toolMessage.Id}' has no tool_result part");
+                    j++;
+                    continue;
                 }
 
                 foreach (var part in results)
@@ -317,59 +347,4 @@ public static class ReductionReplayer
         return false;
     }
 
-    private static List<string> CollectToolUses(ChatMessage message)
-    {
-        var result = new List<string>();
-        if (message.Parts is null)
-        {
-            return result;
-        }
-
-        foreach (var part in message.Parts)
-        {
-            if (part is ToolUsePart toolUse)
-            {
-                result.Add(toolUse.CallId);
-            }
-        }
-
-        return result;
-    }
-
-    private static List<ToolResultPart> CollectToolResults(ChatMessage message)
-    {
-        var result = new List<ToolResultPart>();
-        if (message.Parts is null)
-        {
-            return result;
-        }
-
-        foreach (var part in message.Parts)
-        {
-            if (part is ToolResultPart toolResult)
-            {
-                result.Add(toolResult);
-            }
-        }
-
-        return result;
-    }
-
-    private static bool HasToolResultPart(ChatMessage message)
-    {
-        if (message.Parts is null)
-        {
-            return false;
-        }
-
-        foreach (var part in message.Parts)
-        {
-            if (part is ToolResultPart)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
 }

@@ -637,4 +637,127 @@ public sealed class McpStdioTests
         Assert.Equal("my-server_v2_get_issue-v2", tool.PermissionAction);
         Assert.Equal("*", tool.PermissionResource(JsonDocument.Parse("{}").RootElement, "."));
     }
+
+    [Fact]
+    public async Task CreateAsync_ConnectsThreeDelayedServersConcurrently_AndKeepsSpecOrder()
+    {
+        const int ServerCount = 3;
+        var inFlight = 0;
+        var maxInFlight = 0;
+
+        async Task RunAsync(FakeChildProcess process, int index)
+        {
+            var reader = new StreamReader(
+                process.ServerInput,
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                detectEncodingFromByteOrderMarks: false,
+                bufferSize: 4096,
+                leaveOpen: true);
+            try
+            {
+                while (true)
+                {
+                    var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (line is null)
+                    {
+                        break;
+                    }
+
+                    if (line.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement.Clone();
+                    var method = root.TryGetProperty("method", out var methodElement)
+                        ? methodElement.GetString() ?? string.Empty
+                        : string.Empty;
+                    JsonElement? id = root.TryGetProperty("id", out var idElement) ? idElement : null;
+                    string? response = null;
+                    switch (method)
+                    {
+                        case "initialize":
+                        {
+                            var current = Interlocked.Increment(ref inFlight);
+                            while (true)
+                            {
+                                var observed = Volatile.Read(ref maxInFlight);
+                                if (observed >= current || Interlocked.CompareExchange(ref maxInFlight, current, observed) == observed)
+                                {
+                                    break;
+                                }
+                            }
+
+                            try
+                            {
+                                await Task.Delay(300).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref inFlight);
+                            }
+
+                            response = TestStdioServer.Result(id, InitResult());
+                            break;
+                        }
+                        case "notifications/initialized":
+                            break;
+                        case "tools/list":
+                            response = TestStdioServer.Result(
+                                id,
+                                "{\"tools\":[{\"name\":\"tool" + index + "\",\"description\":\"Tool " + index + "\"}]}");
+                            break;
+                    }
+
+                    if (response is not null)
+                    {
+                        await process.WriteServerLineAsync(response).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                // Connection torn down by the test.
+            }
+        }
+
+        var servers = new Dictionary<string, McpServerConfig>();
+        for (var i = 0; i < ServerCount; i++)
+        {
+            servers[$"s{i}"] = new()
+            {
+                Type = "local",
+                Command = new List<string> { "delayed-mcp" },
+                TimeoutMs = 5000,
+            };
+        }
+
+        var config = new WaitConfig { Mcp = new McpConfig { Servers = servers } };
+        var runner = new FakeProcessRunner(RunAsync);
+        var registry = new ToolRegistry();
+        using var trace = new TraceLogger(null);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var manager = await McpManager.CreateAsync(
+            config,
+            McpTestData.EmptyCompat(),
+            [],
+            registry,
+            runner,
+            trace,
+            new McpManagerOptions { IdleTimeoutMs = 60_000, IdleReapIntervalMs = 3_600_000 });
+        stopwatch.Stop();
+        await using (manager)
+        {
+            Assert.Equal(new List<string> { "s0", "s1", "s2" }, manager.ServerNames);
+            Assert.Empty(manager.Warnings);
+            Assert.Equal(ServerCount, await manager.ConnectedToolCountAsync());
+            Assert.True(registry.TryGet("s0/tool0", out _));
+            Assert.True(registry.TryGet("s1/tool1", out _));
+            Assert.True(registry.TryGet("s2/tool2", out _));
+            Assert.Equal(ServerCount, Volatile.Read(ref maxInFlight));
+            Assert.True(stopwatch.ElapsedMilliseconds < 700, $"CreateAsync took {stopwatch.ElapsedMilliseconds} ms");
+        }
+    }
 }

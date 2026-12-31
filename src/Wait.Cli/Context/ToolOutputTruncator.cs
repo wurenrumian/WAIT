@@ -56,16 +56,14 @@ public sealed class ToolOutputTruncator
             return new TruncatedOutput(rawOutput, null, false, skillBytes, tokensBefore, tokensBefore);
         }
 
-        var bytes = Encoding.UTF8.GetBytes(rawOutput);
-        var originalBytes = bytes.LongLength;
-        var clamped = ClampLines(rawOutput, _maxLineChars);
-        var lineCount = CountLines(rawOutput);
-        var exceedsBytes = bytes.Length > _inlineMaxBytes;
-        var exceedsLines = lineCount > _maxLines;
+        var originalBytes = (long)Encoding.UTF8.GetByteCount(rawOutput);
+        var exceedsBytes = originalBytes > _inlineMaxBytes;
+        var exceedsLines = CountLinesExceeds(rawOutput, _maxLines);
 
         // Fits inline: only per-line clamping applies (byte and line ceilings).
         if (!exceedsBytes && !exceedsLines)
         {
+            var clamped = ClampLines(rawOutput, _maxLineChars);
             return new TruncatedOutput(
                 clamped,
                 null,
@@ -77,6 +75,7 @@ public sealed class ToolOutputTruncator
 
         // Too large: the full, untouched raw output goes to overflow storage.
         var overflowRef = _overflow.Write(rawOutput);
+        var bytes = Encoding.UTF8.GetBytes(rawOutput);
 
         int headEnd;
         int tailStart;
@@ -156,18 +155,23 @@ public sealed class ToolOutputTruncator
             TokenEstimator.Estimate(inline));
     }
 
-    private static int CountLines(string text)
+    private static bool CountLinesExceeds(string text, int maxLines)
     {
+        if (maxLines == int.MaxValue)
+        {
+            return false;
+        }
+
         var lines = 1;
         foreach (var ch in text)
         {
-            if (ch == '\n')
+            if (ch == '\n' && ++lines > maxLines)
             {
-                lines++;
+                return true;
             }
         }
 
-        return lines;
+        return false;
     }
 
     private static int ComputeHeadEndByLines(byte[] bytes, int headLines)
