@@ -18,31 +18,28 @@ namespace Wait.Cli.Session;
 /// Per-session runtime: append-only JSONL store, reduction entries, compaction, permission
 /// decisions and the multi-step model ↔ tool loop.
 /// </summary>
-public sealed partial class SessionRuntime : IAsyncDisposable
+public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSession
 {
     private const int MaxToolSteps = 50;
     private const int MaxRequestImages = 8;
     private const int MaxIncompleteRecoveries = 3;
-    private const int AutoCompactCooldownSteps = 3;
     private static readonly TimeSpan IdleFlushTimeout = TimeSpan.FromMinutes(30);
-    private static readonly TimeSpan IdleCompactTimeout = TimeSpan.FromSeconds(300);
     private static readonly TimeSpan IdleTickInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LockHeartbeatInterval = TimeSpan.FromSeconds(15);
-    private const long IdleCompactThresholdTokens = 200_000;
 
     private readonly SessionServices _svc;
-    private readonly SessionManager _manager;
+    private readonly ISessionHostSink _host;
     private readonly SessionStore _store;
     private readonly SessionLock? _sessionLock;
     private readonly OverflowStore _overflow;
     private readonly ToolRegistry _registry;
     private readonly McpManager? _mcp;
-    private readonly PermissionCoordinator _permissions;
-    private readonly ToolOutputTruncator _truncator;
     private readonly ImagePipeline _images;
     private readonly ReductionPlanner _planner;
-    private readonly CacheAwareGate _gate;
-    private readonly List<ReductionEntry> _reductions;
+    private readonly SessionContextState _context;
+    private readonly CompactionCoordinator _compaction;
+    private readonly ToolExecutionPipeline _toolPipeline;
+    private readonly ISlashCommandRouter _slashRouter;
     private readonly string _systemPrompt;
     private readonly long _systemEstimateTokens;
     private readonly TimeProvider _time;
@@ -53,70 +50,23 @@ public sealed partial class SessionRuntime : IAsyncDisposable
     private CancellationTokenSource? _activeTurnCts;
     private Task? _idleTask;
     private Task? _lockHeartbeatTask;
-    private UsageAnchor? _usageAnchor;
-    private int _contextEpoch;
-    private List<MessageFingerprint>? _lastRequestFingerprints;
-    private int _lastRequestEpoch = -1;
-    private long? _lastAutoReductionSavedTokens;
     private DateTimeOffset _lastActivityAt;
     private DateTimeOffset? _lastFlushActivityAt;
-    private DateTimeOffset? _lastIdleCompactRequestAt;
     private ResolvedModel? _model;
     private string _modelId = string.Empty;
     private string _modeId = SessionModes.Full;
     private string? _effort;
     private bool _titleSet;
-    private bool _modelOrSystemChanged;
-    private DateTimeOffset? _lastModelRequestAt;
-    private DateTimeOffset? _lastReductionAt;
     private long _lastInputTokens;
     private long _lastOutputTokens;
     private long _lastCacheReadTokens;
     private long _lastCacheWriteTokens;
-    private long _lastSentUsageUsed = -1;
-    private long _lastSentUsageSize = -1;
     private long _toolsEstimateTokens = -1;
     private int _stepCounter;
-    private int _subCallCounter;
-    private int _autoCompactCooldown;
-
-    private readonly Lock _preSummaryGate = new();
-    private readonly Lock _viewCacheLock = new();
-    private IReadOnlyList<ChatMessage>? _viewCache;
-    private long _viewCacheStoreVersion = -1;
-    private int _viewCacheReductionCount = -1;
     private readonly ConcurrentDictionary<string, string> _pendingToolCalls = new(StringComparer.Ordinal);
-    private int _preSummaryGeneration;
-    private CancellationTokenSource? _preSummaryCts;
-    private Task? _preSummaryTask;
-    private PreSummaryCache? _preSummaryCache;
     private int _disposed;
     private int _disposeStarted;
     private int _exitRecorded;
-
-    private sealed record CompactionPlan(
-        IReadOnlyList<ChatMessage> SummarizedMessages,
-        IReadOnlyList<ChatMessage> MainMessages,
-        IReadOnlyList<ChatMessage> TurnPrefixMessages,
-        IReadOnlyList<ChatMessage> TailMessages,
-        IReadOnlyList<string> SummarizedIds,
-        long TokensBefore,
-        string? FirstKeptEntryId,
-        bool IsSplitTurn,
-        int TurnStartIndex,
-        string? PreviousSummary);
-
-    private sealed record CompactionOutcome(bool Applied, string? Reply, string? Error);
-
-    private sealed record SummaryCallResult(string Text, SessionUsage Usage, long DurationMs);
-
-    private sealed record PreSummaryCache(
-        string SummaryText,
-        IReadOnlyList<string> TargetEventIds,
-        long TokensBefore,
-        string ModelId,
-        SessionUsage Usage,
-        long DurationMs);
 
     public string SessionId => _store.SessionId;
 
@@ -142,7 +92,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
     public string SessionDirectory => _store.SessionDirectory;
     public string? ModelId => _modelId;
     public ModelCatalog Catalog => _svc.Catalog;
-    public IReadOnlyList<ReductionEntry> Reductions => _reductions;
+    public IReadOnlyList<ReductionEntry> Reductions => _store.Reductions;
     public ResolvedModel? Model => _model;
 
     /// <summary>Usage reported by the most recent assistant model request (zeros when absent).</summary>
@@ -157,9 +107,24 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         ResolvedModel? model,
         string? effort,
         SessionLock? sessionLock = null)
+        : this(services, (ISessionHostSink)manager, store, registry, mcp, model, effort, sessionLock)
     {
+    }
+
+    public SessionRuntime(
+        SessionServices services,
+        ISessionHostSink host,
+        SessionStore store,
+        ToolRegistry registry,
+        McpManager? mcp,
+        ResolvedModel? model,
+        string? effort,
+        SessionLock? sessionLock = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(host);
         _svc = services;
-        _manager = manager;
+        _host = host;
         _store = store;
         _sessionLock = sessionLock;
         _registry = registry;
@@ -170,13 +135,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         _titleSet = !string.IsNullOrEmpty(store.Header.Title);
         Cwd = store.Cwd;
         _overflow = new OverflowStore(store.LogsDirectory);
-        _permissions = new PermissionCoordinator(services.Permissions);
-        _truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
+        var permissions = new PermissionCoordinator(services.Permissions);
+        var truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
         _images = new ImagePipeline(services.Config.Images!, services.ImageCodec, _overflow);
         _planner = new ReductionPlanner(services.Config, _overflow);
-        _gate = new CacheAwareGate();
         _time = services.TimeProvider ?? TimeProvider.System;
-        _reductions = [.. store.Reductions];
+        _context = new SessionContextState();
         _systemPrompt = SystemPromptBuilder.Build(
             services.Config,
             Cwd,
@@ -185,6 +149,40 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             mcp?.ServerNames ?? [],
             services.Commands);
         _systemEstimateTokens = TokenEstimator.Estimate(_systemPrompt);
+        _toolPipeline = new ToolExecutionPipeline(
+            registry,
+            permissions,
+            truncator,
+            _images,
+            host,
+            this,
+            services.Trace);
+        _compaction = new CompactionCoordinator(new CompactionDependencies
+        {
+            Config = services.Config.Compaction!,
+            Dialect = services.Dialect,
+            Catalog = services.Catalog,
+            Router = services.Router,
+            Trace = services.Trace,
+            Time = _time,
+            Store = store,
+            Host = host,
+            State = _context,
+            SessionId = store.SessionId,
+            CurrentModel = () => _model,
+            CurrentEffort = () => _effort,
+            SystemEstimateTokens = () => _systemEstimateTokens,
+            ToolsEstimateTokens = ToolsEstimateTokens,
+            BuildViewMessages = BuildViewMessages,
+            EstimateContextTokens = EstimateCurrentContextTokens,
+            SendUsageUpdateAsync = (useEstimate, ct) => SendUsageUpdateAsync(ct, useEstimate),
+            MarkActivity = MarkActivity,
+            IsTurnActive = () => IsTurnActive,
+            IsDisposed = () => Volatile.Read(ref _disposed) != 0,
+            Planner = _planner,
+            Gate = new CacheAwareGate(),
+        });
+        _slashRouter = new SlashCommandRouter();
         _lastActivityAt = _time.GetUtcNow();
         _idleTask = Task.Run(RunIdleLoopAsync);
         _lockHeartbeatTask = _sessionLock is null ? Task.CompletedTask : Task.Run(RunLockHeartbeatAsync);
@@ -251,9 +249,9 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         var changed = !string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase);
         if (changed)
         {
-            _modelOrSystemChanged = true;
+            _context.ModelOrSystemChanged = true;
             InvalidateContextAnchor();
-            CancelPreSummary(clearCache: true);
+            _compaction.CancelPreSummary(clearCache: true);
         }
 
         _model = match;
@@ -267,9 +265,18 @@ public sealed partial class SessionRuntime : IAsyncDisposable
 
     public void SetEffort(string? effort) => _effort = effort;
 
-    public static async Task<SessionRuntime> OpenAsync(
+    public static Task<SessionRuntime> OpenAsync(
         SessionServices services,
         SessionManager manager,
+        string cwd,
+        string? existingSessionId,
+        List<AcpMcpServer> incomingMcp,
+        CancellationToken ct) =>
+        OpenAsync(services, (ISessionHostSink)manager, cwd, existingSessionId, incomingMcp, ct);
+
+    public static async Task<SessionRuntime> OpenAsync(
+        SessionServices services,
+        ISessionHostSink host,
         string cwd,
         string? existingSessionId,
         List<AcpMcpServer> incomingMcp,
@@ -379,7 +386,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
 
             return new SessionRuntime(
                 services,
-                manager,
+                host,
                 store,
                 registry,
                 mcp,
@@ -455,18 +462,17 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         // Slash commands are handled locally and never reach the model.
         if (promptText.StartsWith('/'))
         {
-            var slash = await TryHandleSlashAsync(promptText, ct).ConfigureAwait(false);
-            if (slash is not null)
+            if (await _slashRouter.TryHandleAsync(promptText, CreateSlashContext(), ct).ConfigureAwait(false))
             {
-                return slash;
+                return "end_turn";
             }
         }
 
         // A new real turn cancels any in-flight background summary (its result would race this turn)
         // but keeps an already completed, valid cache for the pre-prompt auto-compact check.
-        CancelPreSummary(clearCache: false);
+        _compaction.CancelPreSummary(clearCache: false);
         var stopReason = await RunToolLoopAsync(promptText, ct).ConfigureAwait(false);
-        MaybeStartPreSummary();
+        _compaction.SchedulePreSummaryIfEligible(_context);
         return stopReason;
     }
 
@@ -514,8 +520,42 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             _activeTurnCts?.Cancel();
         }
 
-        CancelPreSummary(clearCache: true);
+        _compaction.CancelPreSummary(clearCache: true);
     }
+
+    private SlashCommandContext CreateSlashContext() => new()
+    {
+        SessionId = SessionId,
+        Dialect = _svc.Dialect,
+        CurrentModelId = () => _modelId,
+        TryApplyModel = TryApplyModelForSlash,
+        BuildContextReport = BuildContextReport,
+        BuildViewMessages = BuildViewMessages,
+        ExistingReductions = _store.Reductions,
+        PlanShake = (view, reductions, mode, protect) => _planner.PlanShake(view, reductions, mode, protect),
+        ApplyReductions = planned =>
+        {
+            foreach (var entry in planned)
+            {
+                _store.AppendReduction(entry);
+            }
+
+            if (planned.Count > 0)
+            {
+                _context.LastReductionAt = _time.GetUtcNow();
+                InvalidateContextAnchor();
+                MarkActivity();
+            }
+        },
+        SystemEstimateTokens = _systemEstimateTokens,
+        SendUsageUpdateAsync = (useEstimate, ct) => SendUsageUpdateAsync(ct, useEstimate),
+        SendTextAsync = SendTextAsync,
+        CompactAsync = async (focus, ct) =>
+        {
+            var outcome = await _compaction.CompactAsync(CompactionTrigger.Manual, focus, ct).ConfigureAwait(false);
+            return outcome.Reply;
+        },
+    };
 
     public bool IsTurnActive
     {
@@ -547,8 +587,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             _stepCounter++;
 
-            var stepFingerprints = await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
-            if (await TryAutoCompactAsync(model, ct).ConfigureAwait(false))
+            var stepFingerprints = await _compaction.MaybeAutoReduceAsync(_context, ct).ConfigureAwait(false);
+            if (await _compaction.TryAutoCompactAsync(model, ct).ConfigureAwait(false))
             {
                 // Re-read model/provider after compaction (no changes, just clarity).
                 model = _model!;
@@ -595,19 +635,19 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                     _effort,
                     MaxOutputTokens: model.MaxOutput > 0 ? model.MaxOutput : null);
 
-                var requestEpoch = _contextEpoch;
+                var requestEpoch = _context.ContextEpoch;
                 var requestViewCount = view.Count;
                 var requestLastMessageId = view.Count > 0 ? view[^1].Id : null;
                 var requestSystemAndTools = SystemAndToolsTokens();
                 UsageAnchor? requestAnchor = null;
-                _lastRequestFingerprints = stepFingerprints is not null && sameAsBaseView
+                _context.LastRequestFingerprints = stepFingerprints is not null && sameAsBaseView
                     ? stepFingerprints
                     : CacheSuffixGuard.Fingerprint(view);
                 stepFingerprints = null;
-                _lastRequestEpoch = requestEpoch;
-                _lastModelRequestAt = _time.GetUtcNow();
+                _context.LastRequestEpoch = requestEpoch;
+                _context.LastModelRequestAt = _time.GetUtcNow();
                 MarkActivity();
-                _modelOrSystemChanged = false;
+                _context.ModelOrSystemChanged = false;
 
                 try
                 {
@@ -618,13 +658,13 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                         {
                             case TextDeltaEvent td:
                                 text.Append(td.Text);
-                                await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                                await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
                                     SessionUpdate: "agent_message_chunk",
                                     Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
                                 break;
                             case ThoughtDeltaEvent th:
                                 thinking.Append(th.Text);
-                                await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                                await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
                                     SessionUpdate: "agent_thought_chunk",
                                     Content: new AcpContentBlock("text", Text: th.Text)), ct).ConfigureAwait(false);
                                 break;
@@ -687,12 +727,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
 
                     overflowRecoveries++;
                     _svc.Trace.Log("context", $"context overflow: compacting and retrying once ({pex.Message})");
-                    var outcome = await CompactCoreAsync(
-                        manual: false,
-                        focus: null,
-                        method: "overflow",
-                        allowPreSummaryCache: false,
-                        ct).ConfigureAwait(false);
+                    var outcome = await _compaction.CompactAsync(CompactionTrigger.Overflow, ct).ConfigureAwait(false);
                     if (!outcome.Applied)
                     {
                         throw _svc.Dialect.CreateProviderRequestFailedError($"Context overflow recovery failed: {pex.Message}");
@@ -702,7 +737,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                 }
 
                 // Latest request usage defines the anchor; zero/absent input usage falls back to heuristic.
-                _usageAnchor = requestAnchor;
+                _context.UsageAnchor = requestAnchor;
 
                 var attemptText = text.ToString();
                 var attemptToolCalls = calls
@@ -731,12 +766,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                         }
 
                         _svc.Trace.Log("context", $"incomplete response recovery {incompleteRecoveries}/{MaxIncompleteRecoveries}: compacting and retrying");
-                        var outcome = await CompactCoreAsync(
-                            manual: false,
-                            focus: null,
-                            method: "incomplete",
-                            allowPreSummaryCache: false,
-                            ct).ConfigureAwait(false);
+                        var outcome = await _compaction.CompactAsync(CompactionTrigger.Incomplete, ct).ConfigureAwait(false);
                         if (outcome.Applied)
                         {
                             _svc.Trace.Log("context", "incomplete response recovery: compaction applied");
@@ -782,47 +812,14 @@ public sealed partial class SessionRuntime : IAsyncDisposable
                 for (var i = 0; i < toolCalls.Count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await ExecuteToolCallAsync(toolCalls[i], ct).ConfigureAwait(false);
+                    await _toolPipeline.ExecuteAsync(toolCalls[i], ct).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
             {
                 // Cancellation can land after some tool_result entries were written; synthesize
                 // results for every remaining tool call so the next request keeps valid pairing.
-                var written = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var entry in _store.SnapshotEntries().Skip(toolEntriesBefore))
-                {
-                    if (entry.Type == SessionEventTypes.Message
-                        && string.Equals(entry.Role, "toolResult", StringComparison.OrdinalIgnoreCase)
-                        && !string.IsNullOrEmpty(entry.ToolCallId))
-                    {
-                        written.Add(entry.ToolCallId);
-                    }
-                }
-
-                foreach (var pendingCall in toolCalls)
-                {
-                    if (written.Contains(pendingCall.CallId))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        await CompleteToolCallAsync(
-                            pendingCall,
-                            "[Tool execution cancelled]",
-                            isError: true,
-                            images: null,
-                            rawOutput: null,
-                            CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        _svc.Trace.Log("warn", $"synthetic cancelled tool_result failed for {pendingCall.CallId}: {ex.Message}");
-                    }
-                }
-
+                await _toolPipeline.SynthesizeCancelledResultsAsync(toolCalls, toolEntriesBefore).ConfigureAwait(false);
                 throw;
             }
         }
@@ -853,31 +850,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             return;
         }
 
-        Task? preSummaryTask;
-        CancellationTokenSource? preSummaryCts;
-        lock (_preSummaryGate)
-        {
-            Volatile.Write(ref _disposed, 1);
-            _preSummaryGeneration++;
-            preSummaryCts = _preSummaryCts;
-            _preSummaryCts = null;
-            preSummaryTask = _preSummaryTask;
-            _preSummaryTask = null;
-            _preSummaryCache = null;
-        }
-
+        Volatile.Write(ref _disposed, 1);
         CancelActiveTurn();
-
-        if (preSummaryCts is not null)
-        {
-            try
-            {
-                preSummaryCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
 
         try
         {
@@ -892,17 +866,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable
         WriteSessionExitOnce(reason, kind);
         _sessionLock?.Release();
 
-        if (preSummaryTask is not null)
-        {
-            try
-            {
-                await preSummaryTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Background pre-summary never throws; bounded wait only.
-            }
-        }
+        // Bounded wait for the compaction coordinator's background pre-summary task.
+        await _compaction.DisposeAsync().ConfigureAwait(false);
 
         if (_idleTask is not null)
         {

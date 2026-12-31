@@ -31,8 +31,8 @@ public sealed record JsonRpcInboundResponse(
 /// </summary>
 public sealed class JsonRpcPeer : IDisposable
 {
-    private readonly NdjsonTransport _transport;
-    private readonly TraceLogger _trace;
+    private readonly IFrameTransport _transport;
+    private readonly ITraceSink _trace;
     private readonly Func<string, JsonElement?, CancellationToken, Task<JsonElement>> _onRequest;
     private readonly Action<string, JsonElement?> _onNotification;
 
@@ -50,7 +50,24 @@ public sealed class JsonRpcPeer : IDisposable
         TraceLogger trace,
         Func<string, JsonElement?, CancellationToken, Task<JsonElement>> onRequest,
         Action<string, JsonElement?> onNotification)
+        : this(
+            new NdjsonFrameTransport(transport),
+            new TraceLoggerTraceSink(trace),
+            onRequest,
+            onNotification)
     {
+    }
+
+    public JsonRpcPeer(
+        IFrameTransport transport,
+        ITraceSink trace,
+        Func<string, JsonElement?, CancellationToken, Task<JsonElement>> onRequest,
+        Action<string, JsonElement?> onNotification)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(trace);
+        ArgumentNullException.ThrowIfNull(onRequest);
+        ArgumentNullException.ThrowIfNull(onNotification);
         _transport = transport;
         _trace = trace;
         _onRequest = onRequest;
@@ -615,4 +632,40 @@ public sealed class JsonRpcPeer : IDisposable
             ? id.GetString()!
             : id.GetRawText();
     }
+}
+
+/// <summary>Adapts the stdio <see cref="NdjsonTransport"/> to <see cref="IFrameTransport"/>.</summary>
+internal sealed class NdjsonFrameTransport : IFrameTransport
+{
+    private readonly NdjsonTransport _inner;
+
+    public NdjsonFrameTransport(NdjsonTransport inner)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _inner = inner;
+    }
+
+    public Task<Exception?> Faulted => _inner.Faulted;
+
+    public ValueTask SendUtf8FrameAsync(PooledByteBufferWriter frame, CancellationToken ct = default) =>
+        _inner.SendUtf8FrameAsync(frame, ct);
+
+    public IAsyncEnumerable<ReadOnlyMemory<byte>> ReadUtf8LinesAsync(CancellationToken ct = default) =>
+        _inner.ReadUtf8LinesAsync(ct);
+}
+
+/// <summary>Adapts the file/stderr <see cref="TraceLogger"/> to <see cref="ITraceSink"/>.</summary>
+internal sealed class TraceLoggerTraceSink : ITraceSink
+{
+    private readonly TraceLogger _inner;
+
+    public TraceLoggerTraceSink(TraceLogger inner)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _inner = inner;
+    }
+
+    public bool IsEnabled => _inner.IsEnabled;
+
+    public void Log(string direction, string message) => _inner.Log(direction, message);
 }
