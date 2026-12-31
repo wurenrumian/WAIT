@@ -74,7 +74,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
         Assert.Contains("local://<N>.log", prompt);
         Assert.Contains("path: \"local://<N>.log\"", prompt);
         Assert.Contains("one-shot", prompt);
-        Assert.Contains("300 lines", prompt);
+        Assert.Contains("2000 lines", prompt);
         Assert.Contains("offset/limit", prompt);
         Assert.Contains("edit", prompt);
         Assert.Contains("write", prompt);

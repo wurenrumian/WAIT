@@ -85,7 +85,7 @@ public static class SystemPromptBuilder
         sb.Append("Tool notes:\n");
         sb.Append("- Large tool outputs are truncated and saved to local://<N>.log; use the read tool with path: \"local://<N>.log\" to read the full output.\n");
         sb.Append("- The shell tool runs one-shot commands (no persistent process).\n");
-        sb.Append("- read returns the first 300 lines by default; pass offset/limit to read more.\n");
+        sb.Append("- read returns up to 2000 lines or 50 KiB per page by default (directory paths list entries); pass offset/limit to page.\n");
         sb.Append("- Use edit or write to modify files.");
         return sb.ToString();
     }
