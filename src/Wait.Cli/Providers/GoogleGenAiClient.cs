@@ -1,75 +1,51 @@
-using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 
 namespace Wait.Cli.Providers;
 
 /// <summary>Google Generative Language (Gemini) streaming client (POST /models/{model}:streamGenerateContent?alt=sse).</summary>
-public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
+internal sealed class GoogleGenAiClient(HttpClient http) : SseProviderClientBase(http)
 {
-    private readonly HttpClient _http = http ?? throw new ArgumentNullException(nameof(http));
+    protected override string Api => ProviderAuth.GoogleGenAiApi;
 
-    public async IAsyncEnumerable<ModelStreamEvent> StreamAsync(
-        ModelRequest request,
-        [EnumeratorCancellation] CancellationToken ct = default)
+    protected override string DefaultBaseUrl => ProviderAuth.DefaultGoogleBaseUrl;
+
+    protected override string BuildEndpoint(ModelRequest request, string baseUrl)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        var apiKey = ProviderHttp.ResolveApiKey(request, ProviderHttp.GoogleGenAiApi);
-        var baseUrl = ProviderHttp.ResolveBaseUrl(request.Provider, ProviderHttp.DefaultGoogleBaseUrl);
-        var rawModel = ProviderHttp.RawModelId(request);
+        var rawModel = ProviderAuth.RawModelId(request);
         if (rawModel.StartsWith("models/", StringComparison.Ordinal))
         {
             rawModel = rawModel["models/".Length..];
         }
 
-        var prefix = baseUrl == ProviderHttp.DefaultGoogleBaseUrl
+        var prefix = baseUrl == ProviderAuth.DefaultGoogleBaseUrl
             ? baseUrl + "/v1beta"
             : baseUrl;
-        var uri = ProviderHttp.ParseUri($"{prefix}/models/{Uri.EscapeDataString(rawModel)}:streamGenerateContent?alt=sse");
+        return $"{prefix}/models/{Uri.EscapeDataString(rawModel)}:streamGenerateContent?alt=sse";
+    }
 
-        using var response = await ProviderHttp.SendAsync(
-            _http,
-            request,
-            apiKey,
-            uri,
-            writer => WriteRequestBody(writer, request),
-            (req, content) =>
-            {
-                if (apiKey is not null)
-                {
-                    ProviderHttp.SetHeader(req, content, "x-goog-api-key", apiKey);
-                }
-            },
-            ct).ConfigureAwait(false);
-        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
-
-        var providerLabel = ProviderHttp.ProviderLabel(request);
-        var reader = new SseReader(stream);
-        var toolCallCounter = 0;
-        var hasToolCall = false;
-        var completed = false;
-        UsageEvent? pendingUsage = null;
-        string? finishReason = null;
-
-        await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
+    protected override void ApplyAuth(HttpRequestMessage request, HttpContent content, string? apiKey)
+    {
+        if (apiKey is not null)
         {
-            ct.ThrowIfCancellationRequested();
-            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
-            {
-                continue;
-            }
+            ProviderTransport.SetHeader(request, content, "x-goog-api-key", apiKey);
+        }
+    }
 
-            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
+    protected override IProviderStreamSession CreateSession() => new Session();
 
+    private sealed class Session : IProviderStreamSession
+    {
+        private int _toolCallCounter;
+        private bool _hasToolCall;
+        private bool _completed;
+        private UsageEvent? _pendingUsage;
+        private string? _finishReason;
+
+        public void ProcessSseEvent(SseEvent sse, JsonElement root, List<ModelStreamEvent> events)
+        {
             if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
             {
-                throw ProviderHttp.CreateStreamError(errorElement);
+                throw ProviderErrorParser.CreateStreamError(errorElement);
             }
 
             string? chunkFinishReason = null;
@@ -96,63 +72,66 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                             var text = textElement.GetString();
                             if (!string.IsNullOrEmpty(text))
                             {
-                                yield return ProviderHttp.TryGetBool(part, "thought")
+                                events.Add(ProviderJsonHelpers.TryGetBool(part, "thought")
                                     ? new ThoughtDeltaEvent(text)
-                                    : new TextDeltaEvent(text);
+                                    : new TextDeltaEvent(text));
                             }
                         }
 
                         if (part.TryGetProperty("functionCall", out var functionCall) && functionCall.ValueKind == JsonValueKind.Object)
                         {
-                            var name = ProviderHttp.TryGetString(functionCall, "name") ?? string.Empty;
+                            var name = ProviderJsonHelpers.TryGetString(functionCall, "name") ?? string.Empty;
                             var argumentsJson = GetArgumentsJson(functionCall);
-                            var index = toolCallCounter++;
-                            hasToolCall = true;
+                            var index = _toolCallCounter++;
+                            _hasToolCall = true;
                             var callId = $"call_{Guid.NewGuid():N}"[..16];
-                            yield return new ToolCallStartEvent(index, callId, name);
-                            yield return new ToolCallArgsDeltaEvent(index, argumentsJson);
-                            yield return new ToolCallEndEvent(index);
+                            events.Add(new ToolCallStartEvent(index, callId, name));
+                            events.Add(new ToolCallArgsDeltaEvent(index, argumentsJson));
+                            events.Add(new ToolCallEndEvent(index));
                         }
                     }
                 }
 
-                chunkFinishReason = ProviderHttp.TryGetString(candidate, "finishReason");
+                chunkFinishReason = ProviderJsonHelpers.TryGetString(candidate, "finishReason");
             }
 
-            if (!completed && root.TryGetProperty("usageMetadata", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            if (!_completed && root.TryGetProperty("usageMetadata", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
-                var input = ProviderHttp.TryGetLong(usage, "promptTokenCount") ?? 0;
-                var output = ProviderHttp.TryGetLong(usage, "candidatesTokenCount") ?? 0;
-                var cached = ProviderHttp.TryGetLong(usage, "cachedContentTokenCount");
-                pendingUsage = new UsageEvent(input, output, cached);
+                var input = ProviderJsonHelpers.TryGetLong(usage, "promptTokenCount") ?? 0;
+                var output = ProviderJsonHelpers.TryGetLong(usage, "candidatesTokenCount") ?? 0;
+                var cached = ProviderJsonHelpers.TryGetLong(usage, "cachedContentTokenCount");
+                _pendingUsage = new UsageEvent(input, output, cached);
             }
 
-            if (!completed && !string.IsNullOrEmpty(chunkFinishReason))
+            if (!_completed && !string.IsNullOrEmpty(chunkFinishReason))
             {
-                finishReason = chunkFinishReason;
+                _finishReason = chunkFinishReason;
             }
 
             // Emit usage strictly before completion. If the finish chunk carries no usage yet,
             // wait for the trailing usage chunk (or EOF) before closing the stream.
-            if (!completed && finishReason is not null && pendingUsage is not null)
+            if (!_completed && _finishReason is not null && _pendingUsage is not null)
             {
-                yield return pendingUsage;
-                pendingUsage = null;
-                completed = true;
-                yield return new CompletedEvent(MapFinishReason(finishReason, hasToolCall));
+                events.Add(_pendingUsage);
+                _pendingUsage = null;
+                _completed = true;
+                events.Add(new CompletedEvent(MapFinishReason(_finishReason, _hasToolCall)));
             }
         }
 
-        if (!completed)
+        public void Complete(List<ModelStreamEvent> events)
         {
-            if (pendingUsage is not null)
+            if (!_completed)
             {
-                yield return pendingUsage;
-            }
+                if (_pendingUsage is not null)
+                {
+                    events.Add(_pendingUsage);
+                }
 
-            yield return new CompletedEvent(finishReason is not null
-                ? MapFinishReason(finishReason, hasToolCall)
-                : hasToolCall ? "tool_use" : "end_turn");
+                events.Add(new CompletedEvent(_finishReason is not null
+                    ? MapFinishReason(_finishReason, _hasToolCall)
+                    : _hasToolCall ? "tool_use" : "end_turn"));
+            }
         }
     }
 
@@ -188,7 +167,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
         return hasToolCall ? "tool_use" : "end_turn";
     }
 
-    private static void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
+    protected override void WriteRequestBody(Utf8JsonWriter writer, ModelRequest request)
     {
         var systemText = BuildSystemText(request, out var callNames);
 
@@ -223,7 +202,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                 writer.WriteString("name", tool.Name);
                 writer.WriteString("description", tool.Description ?? string.Empty);
                 writer.WritePropertyName("parameters");
-                ProviderHttp.WriteJsonSchema(writer, tool.ParametersJsonSchema);
+                ProviderJsonHelpers.WriteJsonSchema(writer, tool.ParametersJsonSchema);
                 writer.WriteEndObject();
             }
 
@@ -232,8 +211,8 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
             writer.WriteEndArray();
         }
 
-        var maxTokens = ProviderHttp.ResolveMaxTokens(request);
-        var hasEffort = ProviderHttp.TryGetReasoningEffort(request, out var effort);
+        var maxTokens = ResolveMaxTokens(request);
+        var hasEffort = TryGetReasoningEffort(request, out var effort);
         long? thinkingBudget = null;
         if (hasEffort)
         {
@@ -296,7 +275,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
         {
             if (message.Role == ChatRole.System)
             {
-                var systemText = ProviderHttp.JoinText(message.Parts);
+                var systemText = ProviderJsonHelpers.JoinText(message.Parts);
                 if (!string.IsNullOrEmpty(systemText))
                 {
                     systemParts ??= [];
@@ -463,7 +442,7 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                     writer.WriteStartObject("functionCall");
                     writer.WriteString("name", toolUse.Name);
                     writer.WritePropertyName("args");
-                    ProviderHttp.WriteToolInputObject(writer, toolUse.ArgumentsJson);
+                    ProviderJsonHelpers.WriteToolInputObject(writer, toolUse.ArgumentsJson);
                     writer.WriteEndObject();
                     writer.WriteEndObject();
                     break;

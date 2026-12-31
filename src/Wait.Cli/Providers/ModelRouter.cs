@@ -9,10 +9,7 @@ namespace Wait.Cli.Providers;
 public sealed class ModelRouter : IModelClient, IDisposable
 {
     private readonly HttpClient _http;
-    private readonly OpenAiCompletionsClient _openAiCompletions;
-    private readonly OpenAiResponsesClient _openAiResponses;
-    private readonly AnthropicMessagesClient _anthropicMessages;
-    private readonly GoogleGenAiClient _googleGenAi;
+    private readonly IReadOnlyDictionary<string, IModelClient> _clients;
     private bool _disposed;
 
     public ModelRouter(HttpMessageHandler? handler = null, TimeSpan? timeout = null)
@@ -37,10 +34,13 @@ public sealed class ModelRouter : IModelClient, IDisposable
         }
 
         _http.Timeout = timeout ?? Timeout.InfiniteTimeSpan;
-        _openAiCompletions = new OpenAiCompletionsClient(_http);
-        _openAiResponses = new OpenAiResponsesClient(_http);
-        _anthropicMessages = new AnthropicMessagesClient(_http);
-        _googleGenAi = new GoogleGenAiClient(_http);
+        _clients = new Dictionary<string, IModelClient>(StringComparer.Ordinal)
+        {
+            [ProviderAuth.OpenAiCompletionsApi] = new OpenAiCompletionsClient(_http),
+            [ProviderAuth.OpenAiResponsesApi] = new OpenAiResponsesClient(_http),
+            [ProviderAuth.AnthropicMessagesApi] = new AnthropicMessagesClient(_http),
+            [ProviderAuth.GoogleGenAiApi] = new GoogleGenAiClient(_http),
+        };
     }
 
     public IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken ct = default)
@@ -48,15 +48,13 @@ public sealed class ModelRouter : IModelClient, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(request);
 
-        var api = ProviderHttp.ResolveApi(request);
-        return api switch
+        var api = ProviderAuth.ResolveApi(request);
+        if (!_clients.TryGetValue(api, out var client))
         {
-            ProviderHttp.OpenAiCompletionsApi => _openAiCompletions.StreamAsync(request, ct),
-            ProviderHttp.OpenAiResponsesApi => _openAiResponses.StreamAsync(request, ct),
-            ProviderHttp.AnthropicMessagesApi => _anthropicMessages.StreamAsync(request, ct),
-            ProviderHttp.GoogleGenAiApi => _googleGenAi.StreamAsync(request, ct),
-            _ => throw new ProviderRequestException($"Unsupported provider api: {api}"),
-        };
+            throw new ProviderRequestException($"Unsupported provider api: {api}");
+        }
+
+        return client.StreamAsync(request, ct);
     }
 
     public void Dispose()
