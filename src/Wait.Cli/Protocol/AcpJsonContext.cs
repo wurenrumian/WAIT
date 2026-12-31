@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Wait.Cli.Session;
 
 namespace Wait.Cli.Protocol;
 
@@ -21,6 +22,8 @@ namespace Wait.Cli.Protocol;
 [JsonSerializable(typeof(SessionLoadParams))]
 [JsonSerializable(typeof(SessionSetModelParams))]
 [JsonSerializable(typeof(SessionSetModelResponse))]
+[JsonSerializable(typeof(SteeringResponse))]
+[JsonSerializable(typeof(SessionSteeringMeta))]
 [JsonSerializable(typeof(SessionUpdateNotification))]
 [JsonSerializable(typeof(AcpSessionUpdate))]
 [JsonSerializable(typeof(AcpCommandInfo))]

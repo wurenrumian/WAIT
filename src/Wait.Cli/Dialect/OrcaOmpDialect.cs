@@ -17,6 +17,9 @@ public interface IAcpDialect
     int ProtocolVersion { get; }
     string AdvertisedVersion { get; }
 
+    /// <summary>True when the host understands Orca's <c>_session/steering</c> live steering extension.</summary>
+    bool SupportsLiveSteering => false;
+
     JsonRpcException CreateSessionBusyError();
     JsonRpcException CreateUnknownAcpModelError(string modelId);
     JsonRpcException CreateNoModelSelectedError();
@@ -40,6 +43,7 @@ public sealed class OrcaOmpDialect : IAcpDialect
 {
     public int ProtocolVersion => 1; // Tet = 1 in orcad-server.js
     public string AdvertisedVersion => "19.4.0"; // Passes >= 17.0.5 / 18.1.9 / 18.12.6 / 19.3.0 gates
+    public bool SupportsLiveSteering => true; // omp dialect sessionSteering.live (vJm in orcad-server.js)
 
     public JsonRpcException CreateSessionBusyError()
     {

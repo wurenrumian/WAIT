@@ -71,9 +71,87 @@ public sealed class SessionManager : IAsyncDisposable
                 return HandleSetModel(parameters);
             case "session/load":
                 return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
+            case "_session/steering":
+                return HandleSteering(parameters);
             default:
                 throw new JsonRpcException(-32601, $"Method not found: {method}");
         }
+    }
+
+    private JsonElement HandleSteering(JsonElement? parameters)
+    {
+        if (!_dialect.SupportsLiveSteering)
+        {
+            throw new JsonRpcException(-32601, "Method not found: _session/steering");
+        }
+
+        var outcome = SteeringOutcomes.Failed;
+        if (parameters is { ValueKind: JsonValueKind.Object } p)
+        {
+            var sessionId = GetStringProperty(p, "sessionId");
+            var prompt = ExtractSteeringPrompt(p)?.Trim();
+            if (_svc is not null &&
+                !string.IsNullOrEmpty(sessionId) &&
+                !string.IsNullOrEmpty(prompt) &&
+                _runtimes.TryGetValue(sessionId, out var runtime))
+            {
+                outcome = runtime.TrySteer(prompt);
+            }
+        }
+
+        _trace.Log("session", $"_session/steering outcome={outcome}");
+        return AcpJsonContext.ToElement(new SteeringResponse(outcome), AcpJsonContext.Default.SteeringResponse);
+    }
+
+    private static string? GetStringProperty(JsonElement obj, string name) =>
+        obj.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
+
+    /// <summary>
+    /// Orca passes the user input through unchanged, so <c>prompt</c> is either a plain string or an ACP
+    /// content-block array (in practice <c>[{type:"text", text:...}]</c>). Text blocks join with newlines;
+    /// image blocks become a placeholder; other block types are ignored.
+    /// </summary>
+    private static string? ExtractSteeringPrompt(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("prompt", out var prompt))
+        {
+            return null;
+        }
+
+        if (prompt.ValueKind == JsonValueKind.String)
+        {
+            return prompt.GetString();
+        }
+
+        if (prompt.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var parts = new List<string>();
+        foreach (var block in prompt.EnumerateArray())
+        {
+            if (block.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var type = GetStringProperty(block, "type");
+            if (type == "text")
+            {
+                var text = GetStringProperty(block, "text");
+                if (text is not null)
+                {
+                    parts.Add(text);
+                }
+            }
+            else if (type == "image")
+            {
+                parts.Add("[image]");
+            }
+        }
+
+        return parts.Count == 0 ? null : string.Join("\n", parts);
     }
 
     public void HandleNotification(string method, JsonElement? parameters)
@@ -143,7 +221,8 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
+            Meta: BuildSteeringMeta());
 
         try
         {
@@ -185,9 +264,17 @@ public sealed class SessionManager : IAsyncDisposable
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
-            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null);
+            Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
+            Meta: BuildSteeringMeta());
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
+
+    private JsonElement? BuildSteeringMeta() =>
+        _dialect.SupportsLiveSteering
+            ? AcpJsonContext.ToElement(
+                new SessionSteeringMeta(new SteeringSupport(true)),
+                AcpJsonContext.Default.SessionSteeringMeta)
+            : null;
 
     private async Task<JsonElement> HandleSessionPromptAsync(JsonElement? parameters, CancellationToken peerCt)
     {

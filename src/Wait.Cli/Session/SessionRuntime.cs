@@ -36,8 +36,12 @@ public sealed class SessionRuntime : IAsyncDisposable
     private readonly List<ReductionEntry> _reductions;
     private readonly string _systemPrompt;
     private readonly Lock _turnLock = new();
+    private readonly Lock _steerLock = new();
+    private readonly Queue<string> _steerQueue = new();
 
     private CancellationTokenSource? _activeTurnCts;
+    private SteerPhase _steerPhase = SteerPhase.Idle;
+    private bool _steerCancelled;
     private ResolvedModel? _model;
     private string _modelId = string.Empty;
     private string? _effort;
@@ -206,6 +210,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         List<AcpContentBlock> promptBlocks,
         CancellationToken ct)
     {
+        BeginSteerWindow();
         var promptText = ExtractPromptText(promptBlocks).Trim();
         var promptImages = ExtractImages(promptBlocks);
         if (promptImages.Count > 0)
@@ -255,6 +260,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             }
         }
 
+        FinishSteering();
         cts.Dispose();
     }
 
@@ -263,6 +269,113 @@ public sealed class SessionRuntime : IAsyncDisposable
         lock (_turnLock)
         {
             _activeTurnCts?.Cancel();
+        }
+
+        CancelSteering();
+    }
+
+    // ---------------- live steering (Orca _session/steering) ----------------
+
+    /// <summary>
+    /// Accepts a steer message for the ongoing turn only when the turn is guaranteed to issue another
+    /// model request afterwards (tool call streamed / tools executing). Returns <c>injected</c> or
+    /// <c>promptRequired</c>; a rejected steer is neither queued nor persisted.
+    /// </summary>
+    public string TrySteer(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return SteeringOutcomes.PromptRequired;
+        }
+
+        var trimmed = text.Trim();
+        lock (_steerLock)
+        {
+            if (_steerPhase != SteerPhase.Accepting || _steerCancelled)
+            {
+                return SteeringOutcomes.PromptRequired;
+            }
+
+            _steerQueue.Enqueue(trimmed);
+            return SteeringOutcomes.Injected;
+        }
+    }
+
+    private enum SteerPhase
+    {
+        Idle,
+        /// <summary>Turn is active but a model request/response is in flight or the turn is finalizing.</summary>
+        WaitingOnModel,
+        /// <summary>Model returned tool calls; a subsequent model request in this turn is guaranteed.</summary>
+        Accepting,
+    }
+
+    private void BeginSteerWindow()
+    {
+        lock (_steerLock)
+        {
+            _steerQueue.Clear();
+            _steerCancelled = false;
+            _steerPhase = SteerPhase.WaitingOnModel;
+        }
+    }
+
+    private void SetSteerAccepting()
+    {
+        lock (_steerLock)
+        {
+            if (!_steerCancelled && _steerPhase == SteerPhase.WaitingOnModel)
+            {
+                _steerPhase = SteerPhase.Accepting;
+            }
+        }
+    }
+
+    /// <summary>Atomically drains queued steers and switches back to waiting-on-model so nothing can be accepted without a follow-up request.</summary>
+    private List<string>? TakeSteersForRequest()
+    {
+        lock (_steerLock)
+        {
+            if (_steerCancelled)
+            {
+                _steerQueue.Clear();
+                _steerPhase = SteerPhase.WaitingOnModel;
+                return null;
+            }
+
+            _steerPhase = SteerPhase.WaitingOnModel;
+            if (_steerQueue.Count == 0)
+            {
+                return null;
+            }
+
+            var items = new List<string>(_steerQueue.Count);
+            while (_steerQueue.Count > 0)
+            {
+                items.Add(_steerQueue.Dequeue());
+            }
+
+            return items;
+        }
+    }
+
+    private void FinishSteering()
+    {
+        lock (_steerLock)
+        {
+            _steerQueue.Clear();
+            _steerPhase = SteerPhase.Idle;
+            _steerCancelled = false;
+        }
+    }
+
+    private void CancelSteering()
+    {
+        lock (_steerLock)
+        {
+            _steerCancelled = true;
+            _steerPhase = SteerPhase.WaitingOnModel;
+            _steerQueue.Clear();
         }
     }
 
@@ -388,6 +501,17 @@ public sealed class SessionRuntime : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             _stepCounter++;
 
+            // Inject queued steers as standalone user messages right before the next model request.
+            // This keeps assistant tool_use / tool_result pairs adjacent.
+            if (TakeSteersForRequest() is { } steers)
+            {
+                foreach (var steer in steers)
+                {
+                    _store.AppendUserMessage(steer);
+                    _estimatedTokens += TokenEstimator.Estimate(steer);
+                }
+            }
+
             await MaybeAutoReduceAsync(model, ct).ConfigureAwait(false);
             if (await TryAutoCompactAsync(model, ct).ConfigureAwait(false))
             {
@@ -441,6 +565,7 @@ public sealed class SessionRuntime : IAsyncDisposable
                             encrypted = tc.EncryptedJson ?? encrypted;
                             break;
                         case ToolCallStartEvent ts:
+                            SetSteerAccepting();
                             EnsureCall(calls, ts.Index).CallId = ts.CallId;
                             EnsureCall(calls, ts.Index).Name = ts.Name;
                             break;
@@ -494,6 +619,7 @@ public sealed class SessionRuntime : IAsyncDisposable
 
             if (toolCalls.Count == 0)
             {
+                FinishSteering();
                 await SendUsageUpdateAsync(ct).ConfigureAwait(false);
                 await SendTitleIfNeededAsync(userPrompt, ct).ConfigureAwait(false);
                 return NormalizeStopReason(stopReason, model);
@@ -509,6 +635,7 @@ public sealed class SessionRuntime : IAsyncDisposable
             _estimatedTokens = TokenEstimator.EstimateMessages(BuildViewMessages(), _systemPrompt);
         }
 
+        FinishSteering();
         await SendTextAsync("\n[Stopped: maximum tool steps reached.]", ct).ConfigureAwait(false);
         return "max_turn_requests";
     }
