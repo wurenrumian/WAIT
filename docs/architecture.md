@@ -65,11 +65,23 @@
 - 能力声明：`initialize` 返回 `agentCapabilities.mcpCapabilities: { http: true }`，避免 Orca 过滤掉 HTTP MCP。
 - 生命周期：stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。
 
-## 启动 / 宿主接口（Orca 侧）
+## 交互入口
 
-- Orca 设置：`agentCmdOverrides.omp` = `w8.exe` 绝对路径；必要时配 `agentDefaultEnv.omp` / `agentDefaultArgs.omp`。
-- 实际 argv（来自 orcad-server.js）：`omp acp [--plugin-dir <dir>]... [--model <m>]`；`--plugin-dir` 可能是 Orca 插件或技能目录（v0 忽略/按技能目录读）；指令用 `--append-system-prompt=<file>`；env `PI_NO_PTY=1`、`PI_CODING_AGENT_DIR`；模型发现可能带 `--session-dir <dir>`。
-- 具体方言要求见 [Orca 兼容](./orca-compat.md)。
+- **主入口：ACP over stdio（`w8 acp`）**——NDJSON JSON-RPC 2.0，Orca 与任意 ACP 客户端均可直接拉起；核心逻辑与协议无关，全部在 `SessionManager`/`SessionRuntime` 里。
+- **Orca 接入**：
+  - 首选：Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
+  - 回退：`agentCmdOverrides.omp` 借 omp 壳（带 omp 专用 argv `--plugin-dir/--session-dir/--model/--append-system-prompt` 与 `vJm` 方言特判；方言层隔离在 `OrcaOmpDialect`）。
+- **可选入口（不提供 TUI/GUI）**：
+  - 本机 HTTP/SSE 入口（`w8 serve`）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
+  - MCP server 模式：把 `session/new|prompt|cancel|load|set_model` 作为 MCP 工具暴露，便于 Orca/其他宿主以 MCP 挂接。
+  - 设计取舍与推荐顺序见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
+- 具体 Orca 契约见 [Orca 兼容](./orca-compat.md)。
+
+## 启动 / 宿主接口（Orca 侧，供参考）
+
+- 自定义 ACP：`command` + `args` 固定；不传 `--session-dir`，会话落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖）；模型切换走 `session/set_model`。
+- omp 回退：`omp acp [--plugin-dir <dir>]... [--model <m>]`，`--append-system-prompt=<file>`，env `PI_NO_PTY=1`/`PI_CODING_AGENT_DIR`，可能带 `--session-dir <dir>`。
+- 方言差异见 [Orca 兼容](./orca-compat.md)。
 
 ## 内存测量口径与预算
 

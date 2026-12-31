@@ -8,14 +8,14 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 
 - 本机实测：4 个 omp 进程工作集合计约 **879 MB**、私有内存约 **1.25 GB**；`omp.exe` 单文件 388 MB；Rust 原生模块 `pi_natives.win32-x64.node` 174 MB、导出 208 个符号。
 - 208 个导出里大量是不做的方向：LSP、tree-sitter/AST 编辑、桌面自动化/Chromium/剪贴板/键盘、音频/TTS/WebRTC、PDF/sixel/mermaid/svg 渲染、向量索引、SQLite 家族等。
-- Orca 的 chat UI 只对少数内置 harness 支持好，Orca 1.4.327 的原生 chat（ACP）只认 22 个硬编码 agent id，不能注册自定义 ACP。
+- Orca 的 chat UI 只对少数内置 harness 支持好；早期 1.4.327 只认 22 个硬编码 agent id，不能注册自定义 ACP。2026-12-30 更新后的 Orca 已支持自定义 ACP agent（`customAcpAgents` 设置 / ACP Registry 安装），可以直接注册标准 ACP server。
 
-于是做一个「借壳」的极简运行时：以 Orca 的 omp 适配器接入 chat UI，行为与上下文策略学 omp，配置语义学 OpenCode，扩展只留 MCP，用 C# NativeAOT（必要时局部 C++）替换 TS + Rust，把内存打下一个量级。
+于是做一个极简运行时：以标准 ACP stdio 接入 Orca chat UI（自定义 ACP agent 为首选，omp 壳仅作回退），行为与上下文策略学 omp，配置语义学 OpenCode，扩展只留 MCP，用 C# NativeAOT（必要时局部 C++）替换 TS + Rust，把内存打下一个量级。
 
 ## 定位
 
-- **纯运行时**：无 TUI、无 GUI；一个 stdio 上的 ACP 服务端（`w8 acp`）。
-- **被 Orca chat UI 拉起**：借 `omp` 的 agent id 与方言层（`agentCmdOverrides.omp` 指向 w8）。
+- **纯运行时**：无 TUI、无 GUI；主入口是 stdio 上的 ACP 服务端（`w8 acp`），可另提供本地网络入口（HTTP/SSE 或 MCP server，如 `w8 serve`，见路线图），仍不提供 TUI/GUI。
+- **被 Orca chat UI 拉起**：首选「自定义 ACP agent」注册（`command=w8.exe, args=["acp"]`，通用 ACP 方言）；`omp` 借壳（`agentCmdOverrides.omp`）仅作回退。
 - **配置模型**：OpenCode 形状的 `config.jsonc`（JSONC + `$schema` + permissions + `mcp.servers`），分层合并。
 - **扩展能力**：只有 MCP（stdio / HTTP 服务器）。没有插件系统，没有进程内 JS/TS 扩展 API。
 - **上下文节省**：照搬 omp 的分层策略（截断/落盘、图片缩放与淘汰、每轮修剪、shake、soft compaction）。
@@ -31,7 +31,8 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - 桌面自动化、浏览器、音频/TTS/WebRTC、向量索引、图像生成、剪贴板、键盘解析
 - 强制 Git Bash；交互式 PTY；常驻 shell
 - SQLite 会话库；session 用 JSONL
-- 自建自定义 ACP agent 注册（等 Orca 上游发布；届时可直接注册，不再借壳）
+- ~~自建自定义 ACP agent 注册~~（已可用：Orca 已支持 `customAcpAgents` 注册，直接接入，不再需要借壳）
+- 网页界面 / 渲染型入口（网络入口若做，只做本机 HTTP/SSE 或 MCP，不做浏览器 UI）
 
 ## 成功标准（v0）
 

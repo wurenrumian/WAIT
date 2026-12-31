@@ -52,10 +52,18 @@
 
 验收：长会话触顶自动压缩，Orca 显示分隔条与摘要；恢复后上下文一致。
 
+## 交互入口扩展（M4 后半，2026-12-30 新增需求）
+
+- Orca「自定义 ACP agent」注册已成为默认接入路径（Orca 1.4.327 更新包已内置；通用 ACP 方言，不再借壳）；omp 壳保留为 fallback。
+- 可选本地网络入口（不做 TUI/GUI）：
+  - `w8 serve`：loopback HTTP/SSE 暴露 ACP JSON-RPC（`POST /rpc`、`GET /events`），可选 bearer token；可选 REST 外观（`/v1/sessions`、`/v1/sessions/{id}/prompt` 流式 SSE）。
+  - `w8 mcp`（可选）：以 MCP server（stdio / Streamable HTTP）暴露会话控制工具，便于其他 agent 挂接。
+- 验证：curl 起会话→prompt→SSE 收 update；无 TUI/GUI；文本交互面仍只有协议，不含渲染。
+
 ## v1 — 平台与宿主演进
 
 - 平台：linux-x64、osx-arm64（C++ 核心按平台编：setsid/killpg、flock、ImageIO/libjpeg-turbo）。
-- Orca 自定义 ACP 发布后：新增“自定义 ACP”注册方式（标准 ACP stdio + 通用方言），保留 omp 壳为 fallback；提交 ACP Registry（每平台 archive + sha256 + 入口路径）。
+- ACP Registry 上架（每平台 archive + sha256 + 入口路径）；Orca 自定义 ACP / omp fallback 双路径回归。
 - Magpie 集成：gateway 鉴权/模型目录、Library 的 instructions/MCP/skills 落位；如需要再写 Magpie 插件。
 - 可选：ConPTY/交互式终端、`websearch`、`/tree` 分支回放。
 
@@ -67,7 +75,7 @@
 
 | 项 | 现状 | 处理 |
 |---|---|---|
-| 借壳契约是 Orca 内部实现，无稳定性承诺 | 已在 1.4.327 核对 `QBm` 精确正则与状态机 | 方言层隔离；钉 Orca 版本测试；升级后回归 |
+| 借壳契约是 Orca 内部实现，无稳定性承诺 | 已在 1.4.327 核对 `QBm` 精确正则与状态机；2026-12-30 起 Orca 已支持自定义 ACP（`customAcpAgents`，通用方言 `WIt`），默认改走自定义 ACP | 方言层隔离；钉 Orca 版本测试；升级后回归 |
 | Orca 权限模式对 omp 的作用方式 | 源码确认 `omp` 无 `permissionModeConfig` | M0 实测记录，靠 `session/request_permission` 兜底 |
 | `--plugin-dir` 依赖 | 源码确认主要为 `skillRoots`（风险低） | M0 日志最终坐实，不实现 TS 扩展 |
 | Magpie gateway 协议多样性 | 已核实本机 `http://127.0.0.1:3425/v1`，含 4 种 `api` + `x-session-affinity` + HTTP MCP hub | M1 覆盖 Completions/Responses/Anthropic，M2 覆盖 HTTP MCP |

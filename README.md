@@ -6,10 +6,12 @@ A headless Agent Client Protocol (ACP) runtime for Orca's chat UI. No TUI, no GU
 no plugin system: a single stdio server with lean context handling, MCP as the
 only extension surface, and a small memory budget.
 
-- Binary: `w8` (`w8 acp` runs the ACP stdio server)
+- Binary: `w8` (`w8 acp` runs the ACP stdio server; also `config`, `doctor`, `memory`, `bench` subcommands)
 - Config: `~/.config/wait/config.jsonc` (OpenCode-shaped: JSONC, `$schema`,
   `permissions`, `mcp.servers`, …)
-- Shell contract borrowed from omp (`agentCmdOverrides.omp` → `w8.exe`)
+- Orca integration: register as a custom ACP agent (`command=w8.exe`, `args=["acp"]`);
+  the legacy `agentCmdOverrides.omp` shell is kept only as a fallback
+- Other entry points: local HTTP/SSE or MCP server mode (`w8 serve` / `w8 mcp`) is planned; no TUI, no GUI
 
 ## Docs
 

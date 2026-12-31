@@ -1,18 +1,44 @@
 # Orca 兼容契约
 
-Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad-server.js` 与 `app.asar.unpacked`，2026-12-29 发布）。Orca 是闭源 Electron 应用；以下契约来自直接读打包代码。
+Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad-server.js` 与 `app.asar`，2026-12-30 更新后的包；以下契约来自直接读打包代码）。Orca 是闭源 Electron 应用。
 
-## Orca 的 ACP 支持现状
+## Orca 的 ACP 支持现状（2026-12-30 复核）
 
-- **22 个内置 ACP 适配器**（硬编码 agent id，源码 `vot` 数组）：
-  `grok, opencode, opencode2, omp, copilot, kimi, cursor, hermes, kiro, goose, aug(auggie), kilo, mimo-code, minimax-code, gemini, droid, qwen-code, cline, devin, codebuddy, dsh, qoder-cn`（另 `dzr` 不是 ACP）。
-- agent id 是硬编码枚举；源码对未知 id 报 `"not a known agent"`。`customAgentCommand` 只用于 commit / PR / branch 单次操作，不是 chat agent。
-- 插件 manifest 的 `agentHarnesses` 字段被保留且**必须为空**（`"must be empty for now"`）；插件无法注册 agent。
-- **ACP Registry**（`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`）在本版只当**更新源**（cursor、devin 等内置 agent 的版本/二进制下载），不是安装任意新 agent 的入口。
-- 上游正在做自定义 ACP（仅从搜索到的 PR/issue 片段，合并状态未验证）：`#90052`（custom ACP/CLI agents 注册）、`#90066`（自定义 ACP 子代理 + CLI webhook）、`#65748`（设置页列出 ACP Registry 并可装/更新/删）、`#76854/#76858`（内置 Custom ACP agent + `agent.configureCustomAcp` 插件 API）、`#58166`（Bots 接受 `custom-acp-*`）、issue `#73749`（要求自定义 ACP）与 `#86276`（抱怨插件不能注册标准 ACP CLI）。
-- 结论：**现在只能借壳**；Orca 发布自定义 ACP 后可直接注册标准 ACP server，方言层改为通用，不再伪装。
+- **22 个内置 ACP 适配器**仍在（`grok, opencode, opencode2, omp, copilot, kimi, cursor, hermes, kiro, goose, aug, kilo, mimo-code, minimax-code, gemini, droid, qwen-code, cline, devin, codebuddy, dsh, qoder-cn`）。
+- **已支持自定义 ACP agent**：设置 schema 有 `customAcpAgents` 数组，注册的 `id` 直接作为 chat agent id 出现在 agent 列表（`(settings.customAcpAgents ?? []).map(m => ({ agent: m.id, displayName: m.name }))`）；也支持按 ACP Registry 条目安装自定义 ACP 运行时（落盘 `agent-runtimes/custom-acp/<registryId>`）。
+- 因此 **Orca 接入默认走「自定义 ACP agent」**，不再依赖 `omp` 壳；`agentCmdOverrides.omp` 借壳降级为回退方案（见下文「omp 适配器契约」）。
+- 限制（源码可见）：automations 里非内置 `agentId` 且非 `bot` 会报 `custom ACP agent "<id>" is only supported on bot automations.`；普通 chat 不受此限。渲染层 UI 入口（设置页文案）未在压缩的 renderer 包里核实，以实机为准。
 
-## 为什么借 omp 的壳
+## 自定义 ACP agent 注册（默认接入路径）
+
+配置形状（`orcad-server.js` 设置 schema，`.strict()`）：
+
+```jsonc
+// Orca settings 的 customAcpAgents 数组元素
+{
+  "id": "wait",                     // ^[A-Za-z][A-Za-z0-9_-]{0,63}$，且排除保留名
+  "name": "WAIT (w8)",              // ≤80 字符，显示名
+  "command": "D:\\Project\\WAIT\\out\\win-x64\\w8.exe", // ≤1024
+  "args": ["acp"],                  // ≤64 项，固定参数
+  "env": { "WAIT_SESSION_DIR": "..." }, // 可选；变量名受限（禁 __proto__/constructor/prototype），值 ≤4096
+  "fullAccessArgs": [],             // 可选 ≤32 项；未配置 permissionModes 且 fullAccess 时追加在 args 之后
+  "permissionModes": {},            // 可选；定义各权限模式对应的 ACP 参数/模式
+  "loginCommand": []                // 可选 ≤32 项
+}
+```
+
+适配器实际行为（`KAf(e)`）：
+
+- 启动：`command` + `[...args, ...(fullAccess && !permissionModes ? fullAccessArgs : [])]`，`env` 为配置值；**不会**注入 `--session-dir`、`--append-system-prompt`、`--plugin-dir`、`--model` 等内置参数。
+- 方言：`dialect = WIt`（**通用 ACP 方言**，不是 omp 的 `vJm`）。通用方言没有 `sessionSteering`、`planEndsReply`、`normalizeToolUpdate`、`compactionReply`、`contextReport`、`modelCommand`、`promptBusy(-32003)`、`promptFailure`、`authenticationRequired`、`sessionLost` 等 omp 专用逻辑；这些只对内置 omp 适配器生效。
+- 模型发现：`{ kind: "session", listingNamesConfiguredModel: false, listsOnDemand: true }` → 从 `session/new`（或 `session/load`）响应的 `models: { availableModels, currentModelId }` 读取；模型切换由 Orca 发 **标准 ACP `session/set_model`**（`{sessionId, modelId}`，响应 schema 为 looseObject，可回 `{modelId}` 或空）。
+- 会话恢复：`keepsEverySession: true`，`sessionHistory.parseResumeArgs = null`（不追加 resume 参数）；会走 `session/load`（`loadSession: true` 时）。请求带 `{sessionId, cwd, mcpServers}`，响应 `models?` 可选。
+- 权限：未配置 `permissionModes` 时按标准 ACP 走 `session/request_permission`（`allow_once/allow_always/reject_once/reject_always`）；`initialize` 的 `clientCapabilities` 含 `elicitation.form`。
+- 会话默认存储：`w8` 不依赖 Orca 传 `--session-dir`，默认落 `~/.config/wait/sessions`（`WAIT_SESSION_DIR` 可覆盖），因此跨重启可 `session/load`。
+
+**结论**：`w8 acp` 现有实现（标准 `initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_model` + 反向 `session/request_permission`，`models` 字段）即可直接注册使用；不需要为自定义 ACP 改协议。omp 方言专用的文本回执（`/model <id>` 正则、`/context` 进度条行、`compaction` 回执）在通用方言下退化为普通回复文本，不再被 Orca 特判解析，但不影响功能。
+
+## 为什么保留 omp 借壳（回退路径）
 
 - 版本门控、指令注入、技能注入、模型列表、会话历史全部已从源码摸清（见下）。
 - Orca 对 omp 的指令注入只靠一个参数 `--append-system-prompt=<tempfile>`（读文件即可），技能走 `--plugin-dir`；不像 opencode2 需要 `OPENCODE_CONFIG_CONTENT` JSON 环境变量合并 + 临时 `OPENCODE_CONFIG_DIR` overlay；不像 kimi/hermes/goose/gemini/qwen/cline/copilot 往仓库里写文件。
@@ -80,13 +106,20 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 ## 设置示例（Orca 侧）
 
+**首选（自定义 ACP agent）**：Orca 设置 → 自定义 ACP/Agent（或 settings 的 `customAcpAgents`）：
+
+```jsonc
+[{ "id": "wait", "name": "WAIT (w8)", "command": "D:\\Project\\WAIT\\out\\win-x64\\w8.exe", "args": ["acp"] }]
+```
+
+**回退（omp 壳，legacy）**：
 - `agentCmdOverrides.omp` = `D:\Project\WAIT\...\w8.exe`（或安装路径）
 - `agentDefaultEnv.omp`（按需）：`PI_CODING_AGENT_DIR`
 - `agentDefaultArgs.omp`（按需）：`["--no-update-check"]` 等（w8 接受并忽略未知参数）
 
-## 待验证（M0 spike）
+## 待验证（实机）
 
-1. Orca 启动 omp 时的真实 argv / env / stdin 消息（打日志，确认 `--append-system-prompt`、`--session-dir`、`--plugin-dir`、`--model`、`PI_CODING_AGENT_DIR` 与 `session/new.mcpServers` 实际内容）。
-2. `session/new` 返回 `models: { availableModels, currentModelId }` 与 `configOptions`（含 effort）在 Orca UI 下拉框中的渲染细节。
-3. Orca UI 切换权限模式（ask / accept-edits / auto / full-access）时对 omp 壳的实际影响（是否全在 Orca 侧拦截 `session/request_permission`）。
-4. `session/request_permission` 挂起期间用户点击 Cancel（`session/cancel`）的双工取消行为。
+1. 自定义 ACP 路径：Orca UI 里注册/选择 `wait` 后的真实 argv/env、`session/new.mcpServers`、`session/set_model` 往返、`session/load` 恢复、权限弹窗与 Cancel；确认 `usage_update`/`session_info_update`/`available_commands_update` 在通用方言下照常显示。
+2. `session/new` 返回的 `models` 在 Orca 模型下拉框的渲染与切换（自定义 ACP 走 `session/set_model`）。
+3. omp 回退路径：权限模式切换对 omp 壳的实际影响、`session/request_permission` 挂起期间 Cancel 的双工取消。
+4. 自定义 ACP agent 是否可用于子代理/automations（源码提示 non-bot automation 有限制）。
