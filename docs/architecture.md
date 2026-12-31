@@ -65,6 +65,18 @@
 - 能力声明：`initialize` 返回 `agentCapabilities.mcpCapabilities: { http: true }`，避免 Orca 过滤掉 HTTP MCP。
 - 生命周期：stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。
 
+## 对标基线（每个维度只认一个权威源）
+
+| 维度 | 权威源 | 说明 |
+|---|---|---|
+| 配置格式/键名/合并、权限规则与审批语义 | **OpenCode v2**（`https://opencode.ai/config.json`） | JSONC + `$schema`；`permissions` last-match-wins、`*`/`?`、基础 allow 策略；`mcp.servers`（local/remote、`disabled`、timeout 对象）；`compaction.buffer/keep.tokens`；`providers` package+settings 形状 |
+| 工具名/参数/分页与截断口径 | **OpenCode v2**（docs/tools） | read/write/edit/glob/grep/shell/execute；edit 用 camelCase；read 2000 行/50 KiB；权限 action 与工具对应 |
+| 指令/技能/命令发现 | **OpenCode v2** | `AGENTS.md`、`instructions`、`skills`（SKILL.md）、`commands`（config map + 文件） |
+| 上下文管理/压缩/剪枝/恢复 | **omp**（见 [`docs/context-policy.md`](./context-policy.md) 与移植计划） | 只搬机制，不搬 omp 的额外工具/路由 |
+| 协议/宿主交互 | **ACP 标准 + Orca 自定义 ACP 通用方言** | 自定义 ACP 唯一接入；omp 壳/方言退役 |
+| 会话存储 | **自定**（append-only JSONL） | 无外部标准；只读访问走 CLI/`wait://` 选择器 |
+| CLI 与自身命名 | **自定**（`w8`） | 不对外套用其他 CLI |
+
 ## 交互入口
 
 - **主入口：ACP over stdio（`w8 acp`）**——NDJSON JSON-RPC 2.0，Orca 与任意 ACP 客户端均可直接拉起；核心逻辑与协议无关，全部在 `SessionManager`/`SessionRuntime` 里。
