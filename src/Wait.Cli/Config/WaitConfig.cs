@@ -704,4 +704,5 @@ public sealed record ConfigLoadResult(
     ModelCatalog Catalog,
     PermissionEngine Permissions,
     IReadOnlyList<ConfigSource> Sources,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    OmpCompatSnapshot Compat);

@@ -762,12 +762,6 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 case UsageEvent eventUsage:
                     usage = ToSessionUsage(eventUsage);
                     break;
-                case ModelErrorEvent err:
-                    throw new ProviderRequestException(
-                        err.Message,
-                        errorCode: err.Code,
-                        retryable: err.Retryable,
-                        retryAfterMs: err.RetryAfterMs);
             }
         }
 

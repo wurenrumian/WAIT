@@ -137,7 +137,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         _overflow = new OverflowStore(store.LogsDirectory);
         var permissions = new PermissionCoordinator(services.Permissions);
         var truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
-        _images = new ImagePipeline(services.Config.Images!, services.ImageCodec, _overflow);
+        _images = new ImagePipeline(services.Config.Images!, services.ImageCodec);
         _planner = new ReductionPlanner(services.Config, _overflow);
         _time = services.TimeProvider ?? TimeProvider.System;
         _context = new SessionContextState();
@@ -708,8 +708,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                             case CompletedEvent done:
                                 stopReason = done.StopReason;
                                 break;
-                            case ModelErrorEvent err:
-                                throw new ProviderRequestException(err.Message, errorCode: err.Code, retryable: err.Retryable, retryAfterMs: err.RetryAfterMs);
                         }
                     }
                 }

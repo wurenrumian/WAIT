@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Wait.Cli.Config;
-using Wait.Cli.Protocol;
+using Wait.Cli.Tools.Builtin;
 using Xunit;
 
 namespace Wait.Tests.Tools;
@@ -33,7 +33,7 @@ public sealed class ShellToolTests
         Assert.Contains("hello", result.Output);
         Assert.NotNull(result.RawOutput);
 
-        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, AcpJsonContext.Default.ShellRawOutput);
+        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, BuiltinJsonContext.Default.ShellRawOutput);
         Assert.NotNull(raw);
         Assert.Equal(0, raw!.ExitCode);
         Assert.Contains("hello", raw.Stdout);
@@ -49,7 +49,7 @@ public sealed class ShellToolTests
 
         Assert.True(result.IsError);
         Assert.Contains("[exit code: 3]", result.Output);
-        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, AcpJsonContext.Default.ShellRawOutput);
+        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, BuiltinJsonContext.Default.ShellRawOutput);
         Assert.Equal(3, raw!.ExitCode);
     }
 
@@ -63,7 +63,7 @@ public sealed class ShellToolTests
         Assert.False(result.IsError);
         Assert.Contains("[stderr]", result.Output);
         Assert.Contains("oops", result.Output);
-        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, AcpJsonContext.Default.ShellRawOutput);
+        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, BuiltinJsonContext.Default.ShellRawOutput);
         Assert.Contains("oops", raw!.Stderr);
     }
 
@@ -79,7 +79,7 @@ public sealed class ShellToolTests
         Assert.True(result.IsError);
         Assert.Contains("[timed out after 300ms]", result.Output);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
-        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, AcpJsonContext.Default.ShellRawOutput);
+        var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, BuiltinJsonContext.Default.ShellRawOutput);
         Assert.NotNull(raw);
     }
 

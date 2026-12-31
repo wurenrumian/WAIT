@@ -33,7 +33,7 @@ public sealed partial class WebSearchTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"numResults":{"type":"integer","minimum":1,"maximum":10,"default":5,"description":"Number of results to return (1-10, default 5)"}},"required":["query"]}""";
 
-    public string PermissionAction => "websearch";
+    public string PermissionAction => ToolActions.WebSearch;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "query").Trim();

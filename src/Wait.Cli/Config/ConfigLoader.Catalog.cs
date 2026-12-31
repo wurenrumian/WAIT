@@ -498,60 +498,19 @@ public static partial class ConfigLoader
         foreach (var (name, pc) in cfg.Providers!)
         {
             var acc = GetProviderAcc(name);
-            var options = pc.Options;
+            // ConfigLoader.NormalizeProvider already flattened provider.options into the flat fields.
             if (pc.Api is not null) acc.Api = pc.Api;
-            if (pc.BaseUrl is not null)
-            {
-                acc.BaseUrl = pc.BaseUrl;
-            }
-            else if (options?.BaseUrl is not null)
-            {
-                acc.BaseUrl = options.BaseUrl;
-            }
-
+            if (pc.BaseUrl is not null) acc.BaseUrl = pc.BaseUrl;
             if (pc.Auth is not null) acc.Auth = pc.Auth;
             if (pc.ApiKeyEnv is not null) acc.ApiKeyEnv = pc.ApiKeyEnv;
-            if (pc.ApiKey is not null)
-            {
-                acc.ApiKey = pc.ApiKey;
-            }
-            else if (options?.ApiKey is not null)
-            {
-                acc.ApiKey = options.ApiKey;
-            }
-
+            if (pc.ApiKey is not null) acc.ApiKey = pc.ApiKey;
             if (pc.PromptCacheSessionHeader is not null) acc.PromptCacheSessionHeader = pc.PromptCacheSessionHeader;
             if (pc.Npm is not null) acc.Npm = pc.Npm;
             if (pc.Name is not null) acc.DisplayName = pc.Name;
-            if (pc.TimeoutMs is not null)
+            if (pc.TimeoutMs is not null) acc.TimeoutMs = pc.TimeoutMs;
+            if (pc.Headers is not null)
             {
-                acc.TimeoutMs = pc.TimeoutMs;
-            }
-            else if (options?.Timeout is > 0)
-            {
-                acc.TimeoutMs = options.Timeout;
-            }
-
-            if (options?.Headers is { Count: > 0 } || pc.Headers is not null)
-            {
-                var merged = new Dictionary<string, string>(StringComparer.Ordinal);
-                if (options?.Headers is not null)
-                {
-                    foreach (var (headerName, headerValue) in options.Headers)
-                    {
-                        merged[headerName] = headerValue;
-                    }
-                }
-
-                if (pc.Headers is not null)
-                {
-                    foreach (var (headerName, headerValue) in pc.Headers)
-                    {
-                        merged[headerName] = headerValue;
-                    }
-                }
-
-                acc.Headers = merged;
+                acc.Headers = new Dictionary<string, string>(pc.Headers, StringComparer.Ordinal);
             }
         }
 

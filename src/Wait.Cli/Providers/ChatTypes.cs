@@ -82,12 +82,6 @@ public sealed record UsageEvent(
 /// <summary>StopReason: "end_turn" | "tool_use" | "max_tokens".</summary>
 public sealed record CompletedEvent(string StopReason) : ModelStreamEvent;
 
-public sealed record ModelErrorEvent(
-    string Message,
-    string? Code = null,
-    bool Retryable = false,
-    int? RetryAfterMs = null) : ModelStreamEvent;
-
 public interface IModelClient
 {
     IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken ct = default);

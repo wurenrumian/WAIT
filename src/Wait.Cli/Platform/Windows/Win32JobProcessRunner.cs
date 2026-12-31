@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
-using Wait.Cli.Cli;
 using Wait.Cli.Config;
 
 namespace Wait.Cli.Platform.Windows;
@@ -596,106 +595,5 @@ public sealed partial class Win32JobProcessRunner : IProcessRunner
         public UIntPtr JobMemoryLimit;
         public UIntPtr PeakProcessMemoryUsed;
         public UIntPtr PeakJobMemoryUsed;
-    }
-}
-
-/// <summary>Resolves configured shell settings into a concrete executable + prefix argv + environment.</summary>
-public static class ShellResolver
-{
-    public static ShellPlan Resolve(ShellConfig config)
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            throw new PlatformNotSupportedException("WAIT v0 shell execution supports Windows only.");
-        }
-
-        var rawKind = string.IsNullOrWhiteSpace(config.Kind) ? "auto" : config.Kind.Trim();
-        var kind = rawKind.ToLowerInvariant();
-        var timeoutMs = config.TimeoutMs > 0 ? config.TimeoutMs : 120000;
-
-        switch (kind)
-        {
-            case "auto":
-            {
-                var (detectedKind, detectedPath) = DoctorCommand.DetectAutoShell();
-                if (string.Equals(detectedKind, "git-bash", StringComparison.OrdinalIgnoreCase))
-                {
-                    return BuildGitBash(config.Path ?? detectedPath, config.Args, timeoutMs);
-                }
-
-                return BuildCmd(config.Path ?? detectedPath, config.Args, timeoutMs);
-            }
-            case "git-bash":
-            {
-                var path = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : FindGitBash();
-                return BuildGitBash(path, config.Args, timeoutMs);
-            }
-            case "cmd":
-            {
-                var comspec = Environment.GetEnvironmentVariable("ComSpec");
-                var path = config.Path ?? (string.IsNullOrWhiteSpace(comspec) ? @"C:\Windows\System32\cmd.exe" : comspec);
-                return BuildCmd(path, config.Args, timeoutMs);
-            }
-            case "powershell":
-            {
-                var path = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : "powershell.exe";
-                return new ShellPlan(
-                    "powershell",
-                    path,
-                    AsArgs(config.Args, "-NoProfile", "-NonInteractive", "-Command"),
-                    timeoutMs);
-            }
-            case "pwsh":
-            {
-                var path = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : "pwsh.exe";
-                return new ShellPlan(
-                    "pwsh",
-                    path,
-                    AsArgs(config.Args, "-NoProfile", "-NonInteractive", "-Command"),
-                    timeoutMs);
-            }
-            default:
-            {
-                // Explicit executable path supplied as Kind (or Path).
-                var file = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : rawKind;
-                return new ShellPlan(
-                    "custom",
-                    file,
-                    AsArgs(config.Args, "-c"),
-                    timeoutMs);
-            }
-        }
-    }
-
-    private static IReadOnlyList<string> AsArgs(List<string>? args, params string[] fallback)
-    {
-        return args is not null ? args : fallback;
-    }
-
-    private static ShellPlan BuildGitBash(string? path, List<string>? args, int timeoutMs)
-    {
-        var file = string.IsNullOrWhiteSpace(path) ? FindGitBash() : path;
-        IReadOnlyDictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["MSYS_NO_PATHCONV"] = "1",
-            ["MSYS2_ARG_CONV_EXCL"] = "*",
-        };
-        return new ShellPlan("git-bash", file, AsArgs(args, "-c"), timeoutMs, env);
-    }
-
-    private static ShellPlan BuildCmd(string path, List<string>? args, int timeoutMs)
-    {
-        return new ShellPlan("cmd", path, AsArgs(args, "/d", "/s", "/c"), timeoutMs);
-    }
-
-    private static string FindGitBash()
-    {
-        var (kind, path) = DoctorCommand.DetectAutoShell();
-        if (string.Equals(kind, "git-bash", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
-        {
-            return path;
-        }
-
-        throw new InvalidOperationException("Git Bash was not found. Set shell.path explicitly.");
     }
 }

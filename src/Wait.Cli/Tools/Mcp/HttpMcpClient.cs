@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -101,30 +100,8 @@ public sealed class HttpMcpClient : IMcpTransport
         }
     }
 
-    private static byte[] BuildBody(long? id, string method, JsonElement? parameters)
-    {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("jsonrpc", "2.0");
-            if (id.HasValue)
-            {
-                writer.WriteNumber("id", id.Value);
-            }
-
-            writer.WriteString("method", method);
-            if (parameters.HasValue)
-            {
-                writer.WritePropertyName("params");
-                parameters.Value.WriteTo(writer);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        return buffer.WrittenSpan.ToArray();
-    }
+    private static byte[] BuildBody(long? id, string method, JsonElement? parameters) =>
+        McpJson.BuildRequest(id, method, parameters).WrittenSpan.ToArray();
 
     private HttpRequestMessage CreateRequest(byte[] body)
     {
@@ -419,19 +396,9 @@ public sealed class HttpMcpClient : IMcpTransport
             throw new McpTransportException("MCP HTTP response was not a JSON object.");
         }
 
-        if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind == JsonValueKind.Object)
+        if (McpJson.TryReadProtocolError(root, out var protocolError))
         {
-            var code = errorElement.TryGetProperty("code", out var codeElement) && codeElement.TryGetInt32(out var parsedCode)
-                ? parsedCode
-                : -32603;
-            var message = errorElement.TryGetProperty("message", out var messageElement) &&
-                          messageElement.ValueKind == JsonValueKind.String
-                ? messageElement.GetString() ?? "MCP error"
-                : "MCP error";
-            JsonElement? data = errorElement.TryGetProperty("data", out var dataElement)
-                ? dataElement.Clone()
-                : null;
-            throw new McpProtocolException(code, message, data);
+            throw protocolError;
         }
 
         if (root.TryGetProperty("result", out var resultElement))

@@ -28,7 +28,7 @@ public sealed class McpSearchTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"query":{"type":"string","description":"Keywords to match (case-insensitive; all words must match; empty returns all MCP tools)"},"server":{"type":"string","description":"Optional MCP server name filter"}},"required":["query"]}""";
 
-    public string PermissionAction => "read";
+    public string PermissionAction => ToolActions.Read;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "query");
@@ -39,17 +39,17 @@ public sealed class McpSearchTool : ITool
         var args = invocation.Arguments;
         if (!ToolArguments.IsObject(args))
         {
-            return Task.FromResult(new ToolResult("Arguments must be a JSON object.", IsError: true, Kind: Kind));
+            return Task.FromResult(ToolArguments.Error("Arguments must be a JSON object.", Kind));
         }
 
         if (!ToolArguments.TryGetOptionalString(args, "query", out var query, out var queryError))
         {
-            return Task.FromResult(new ToolResult(queryError, IsError: true, Kind: Kind));
+            return Task.FromResult(ToolArguments.Error(queryError, Kind));
         }
 
         if (!ToolArguments.TryGetOptionalString(args, "server", out var server, out var serverError))
         {
-            return Task.FromResult(new ToolResult(serverError, IsError: true, Kind: Kind));
+            return Task.FromResult(ToolArguments.Error(serverError, Kind));
         }
 
         var terms = (query ?? string.Empty).Split(
@@ -184,7 +184,7 @@ public sealed class CodeExecuteTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"code":{"type":"string","description":"JavaScript source to execute synchronously; call MCP tools as mcp.<server>.<tool>(args)"}},"required":["code"]}""";
 
-    public string PermissionAction => "execute";
+    public string PermissionAction => ToolActions.Execute;
 
     public string PermissionResource(JsonElement arguments, string cwd) => "*";
 
@@ -194,12 +194,12 @@ public sealed class CodeExecuteTool : ITool
         var args = invocation.Arguments;
         if (!ToolArguments.IsObject(args))
         {
-            return new ToolResult("Arguments must be a JSON object.", IsError: true, Kind: Kind);
+            return ToolArguments.Error("Arguments must be a JSON object.", Kind);
         }
 
         if (!ToolArguments.TryGetRequiredString(args, "code", out var code, out var codeError))
         {
-            return new ToolResult(codeError, IsError: true, Kind: Kind);
+            return ToolArguments.Error(codeError, Kind);
         }
 
         var bindings = BuildBindings(invocation);

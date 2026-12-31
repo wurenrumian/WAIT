@@ -22,14 +22,14 @@ public sealed class MemoryCommandTests
         foreach (var field in new[]
                  {
                      "pid", "working_set_mb", "private_bytes_mb", "managed_heap_mb", "gc_committed_mb",
-                     "gc_gen0", "gc_gen1", "gc_gen2", "jint_heap_mb",
+                     "gc_gen0", "gc_gen1", "gc_gen2",
                  })
         {
             Assert.True(root.TryGetProperty(field, out _), $"missing field {field}");
         }
 
         Assert.Equal(Environment.ProcessId, root.GetProperty("pid").GetInt32());
-        Assert.Equal(JsonValueKind.Null, root.GetProperty("jint_heap_mb").ValueKind);
+        Assert.False(root.TryGetProperty("jint_heap_mb", out _));
         Assert.True(root.GetProperty("working_set_mb").GetDouble() > 0);
         Assert.True(root.GetProperty("gc_gen0").GetInt32() >= 0);
     }

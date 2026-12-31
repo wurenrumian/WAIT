@@ -30,7 +30,7 @@ public sealed class EditTool : ITool, IToolDiffPreview
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd)"},"oldString":{"type":"string","description":"Exact text to replace"},"newString":{"type":"string","description":"Replacement text"},"replaceAll":{"type":"boolean","default":false,"description":"Replace every occurrence"}},"required":["path","oldString","newString"]}""";
 
-    public string PermissionAction => "edit";
+    public string PermissionAction => ToolActions.Edit;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "path");

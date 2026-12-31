@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Wait.Cli.Config;
 using Wait.Cli.Session;
 
@@ -76,23 +75,6 @@ public sealed class SessionPruneReportDto
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }
 
-/// <summary>Source-generated JSON metadata for w8 session CLI output (NativeAOT-safe, zero reflection).</summary>
-[JsonSourceGenerationOptions(
-    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    WriteIndented = true)]
-[JsonSerializable(typeof(SessionListReportDto))]
-[JsonSerializable(typeof(SessionShowData))]
-[JsonSerializable(typeof(SessionExportData))]
-[JsonSerializable(typeof(SessionCheckReportDto))]
-[JsonSerializable(typeof(SessionSearchReportDto))]
-[JsonSerializable(typeof(SessionPruneReportDto))]
-[JsonSerializable(typeof(SessionHeader))]
-[JsonSerializable(typeof(SessionLogEntry))]
-public sealed partial class SessionCliJsonContext : JsonSerializerContext
-{
-}
-
 public static class SessionCommand
 {
     private const string IsoFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
@@ -106,6 +88,11 @@ public static class SessionCommand
         {
             PrintUsage(stderr);
             return 2;
+        }
+
+        if (args[0] == "--" && args.Length > 1)
+        {
+            args = args[1..];
         }
 
         if (HasHelp(args, 0))
@@ -162,15 +149,45 @@ public static class SessionCommand
 
     // ---------------------------------------------------------------- list
 
+    private static readonly HashSet<string> RootLimitOptions = new(StringComparer.Ordinal) { "--root", "--limit" };
+
     private static int RunList(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args, RootLimitOptions);
         var json = false;
         string? rootOverride = null;
         string? cwd = null;
         int? limit = null;
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (!optionsEnded && CliOptionParser.TrySplitInline(arg, out var inlineName, out var inlineValue) &&
+                inlineName == "--cwd")
+            {
+                cwd = inlineValue.Length > 0 ? inlineValue : Directory.GetCurrentDirectory();
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                stderr.WriteLine($"Unknown option: {arg}");
+                return 2;
+            }
+
+            switch (arg)
             {
                 case "--json":
                     json = true;
@@ -203,7 +220,7 @@ public static class SessionCommand
                     limit = parsedLimit;
                     break;
                 default:
-                    stderr.WriteLine($"Unknown option: {args[i]}");
+                    stderr.WriteLine($"Unknown option: {arg}");
                     return 2;
             }
         }
@@ -260,14 +277,41 @@ public static class SessionCommand
 
     private static int RunShow(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         var json = false;
         var raw = false;
         string? rootOverride = null;
         int? limit = null;
         string? id = null;
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                if (id is not null)
+                {
+                    stderr.WriteLine($"Unknown option: {arg}");
+                    return 2;
+                }
+
+                id = arg;
+                continue;
+            }
+
+            switch (arg)
             {
                 case "--json":
                     json = true;
@@ -292,13 +336,13 @@ public static class SessionCommand
                     limit = parsedLimit;
                     break;
                 default:
-                    if (args[i].StartsWith("--", StringComparison.Ordinal) || id is not null)
+                    if (arg.StartsWith("--", StringComparison.Ordinal) || id is not null)
                     {
-                        stderr.WriteLine($"Unknown option: {args[i]}");
+                        stderr.WriteLine($"Unknown option: {arg}");
                         return 2;
                     }
 
-                    id = args[i];
+                    id = arg;
                     break;
             }
         }
@@ -382,13 +426,40 @@ public static class SessionCommand
 
     private static int RunExport(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         string? rootOverride = null;
         string? id = null;
         string? output = null;
         var format = "json";
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                if (id is not null)
+                {
+                    stderr.WriteLine($"Unknown option: {arg}");
+                    return 2;
+                }
+
+                id = arg;
+                continue;
+            }
+
+            switch (arg)
             {
                 case "--root":
                     if (!TryTakeValue(args, ref i, "--root", stderr, out rootOverride))
@@ -419,13 +490,13 @@ public static class SessionCommand
 
                     break;
                 default:
-                    if (args[i].StartsWith("--", StringComparison.Ordinal) || id is not null)
+                    if (arg.StartsWith("--", StringComparison.Ordinal) || id is not null)
                     {
-                        stderr.WriteLine($"Unknown option: {args[i]}");
+                        stderr.WriteLine($"Unknown option: {arg}");
                         return 2;
                     }
 
-                    id = args[i];
+                    id = arg;
                     break;
             }
         }
@@ -521,25 +592,40 @@ public static class SessionCommand
 
     private static int RunRename(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         string? rootOverride = null;
         var positionals = new List<string>();
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--root")
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (!optionsEnded && arg == "--root")
             {
                 if (!TryTakeValue(args, ref i, "--root", stderr, out rootOverride))
                 {
                     return 2;
                 }
             }
-            else if (args[i].StartsWith("--", StringComparison.Ordinal))
+            else if (!optionsEnded && arg.StartsWith("--", StringComparison.Ordinal))
             {
-                stderr.WriteLine($"Unknown option: {args[i]}");
+                stderr.WriteLine($"Unknown option: {arg}");
                 return 2;
             }
             else
             {
-                positionals.Add(args[i]);
+                positionals.Add(arg);
             }
         }
 
@@ -569,13 +655,40 @@ public static class SessionCommand
 
     private static int RunRm(string[] args, TextWriter stdout, TextWriter stderr, TextReader? stdin, bool? interactive)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         string? rootOverride = null;
         string? id = null;
         var purge = false;
         var yes = false;
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                if (id is not null)
+                {
+                    stderr.WriteLine($"Unknown option: {arg}");
+                    return 2;
+                }
+
+                id = arg;
+                continue;
+            }
+
+            switch (arg)
             {
                 case "--purge":
                     purge = true;
@@ -592,13 +705,13 @@ public static class SessionCommand
 
                     break;
                 default:
-                    if (args[i].StartsWith("--", StringComparison.Ordinal) || id is not null)
+                    if (arg.StartsWith("--", StringComparison.Ordinal) || id is not null)
                     {
-                        stderr.WriteLine($"Unknown option: {args[i]}");
+                        stderr.WriteLine($"Unknown option: {arg}");
                         return 2;
                     }
 
-                    id = args[i];
+                    id = arg;
                     break;
             }
         }
@@ -643,6 +756,13 @@ public static class SessionCommand
 
     private static int RunPrune(string[] args, TextWriter stdout, TextWriter stderr, TextReader? stdin, bool? interactive)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         string? rootOverride = null;
         var dryRun = false;
         var yes = false;
@@ -651,9 +771,23 @@ public static class SessionCommand
         int? maxPerDirectory = null;
         long? maxTotalMB = null;
         int? trashRetentionDays = null;
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                stderr.WriteLine($"Unknown option: {arg}");
+                return 2;
+            }
+
+            switch (arg)
             {
                 case "--dry-run":
                     dryRun = true;
@@ -818,12 +952,33 @@ public static class SessionCommand
 
     private static int RunCheck(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        if (args.Length > 0 && CliOptionParser.IsHelp(args[0]))
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        args = CliOptionParser.ExpandInlineValues(args);
         string? rootOverride = null;
         var fix = false;
         var json = false;
+        var optionsEnded = false;
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (!optionsEnded && CliOptionParser.IsTerminator(arg))
+            {
+                optionsEnded = true;
+                continue;
+            }
+
+            if (optionsEnded)
+            {
+                stderr.WriteLine($"Unknown option: {arg}");
+                return 2;
+            }
+
+            switch (arg)
             {
                 case "--fix":
                     fix = true;
@@ -890,6 +1045,7 @@ public static class SessionCommand
 
     private static int RunSearch(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        args = CliOptionParser.ExpandInlineValues(args, RootLimitOptions);
         string? rootOverride = null;
         int? limit = null;
         string? cwd = null;
@@ -897,7 +1053,18 @@ public static class SessionCommand
         var positionals = new List<string>();
         for (var i = 0; i < args.Length; i++)
         {
-            switch (args[i])
+            var arg = args[i];
+            if (arg == "--")
+            {
+                for (var j = i + 1; j < args.Length; j++)
+                {
+                    positionals.Add(args[j]);
+                }
+
+                break;
+            }
+
+            switch (arg)
             {
                 case "--json":
                     json = true;
@@ -922,13 +1089,13 @@ public static class SessionCommand
                     cwd = ParseSearchCwd(args, ref i, positionals);
                     break;
                 default:
-                    if (args[i].StartsWith("--", StringComparison.Ordinal))
+                    if (arg.StartsWith("--", StringComparison.Ordinal))
                     {
-                        stderr.WriteLine($"Unknown option: {args[i]}");
+                        stderr.WriteLine($"Unknown option: {arg}");
                         return 2;
                     }
 
-                    positionals.Add(args[i]);
+                    positionals.Add(arg);
                     break;
             }
         }
@@ -1016,15 +1183,14 @@ public static class SessionCommand
 
     private static bool TryTakeValue(string[] args, ref int index, string option, TextWriter stderr, out string? value)
     {
-        if (index + 1 >= args.Length)
+        if (CliOptionParser.TryConsumeValue(args, ref index, option, out value) && value is not null)
         {
-            stderr.WriteLine($"Option {option} requires a value.");
-            value = null;
-            return false;
+            return true;
         }
 
-        value = args[++index];
-        return true;
+        stderr.WriteLine($"Option {option} requires a value.");
+        value = null;
+        return false;
     }
 
     private static bool TryParseInt(string text, int min, string option, TextWriter stderr, out int value)

@@ -167,7 +167,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         var permissions = new PermissionCoordinator(new PermissionEngine(rules));
         var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
         var truncator = new ToolOutputTruncator(new ToolOutputConfig(), overflow);
-        var images = new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec(), overflow);
+        var images = new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec());
         var host = new TestHost();
         var s = session ?? new TestSession
         {
@@ -259,7 +259,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
             registry,
             new PermissionCoordinator(new PermissionEngine([new PermissionRule("read", "**", PermissionEffect.Ask)])),
             new ToolOutputTruncator(new ToolOutputConfig(), overflow),
-            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec(), overflow),
+            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec()),
             hostCancelled,
             cancelledSession,
             new TraceLogger(null));
@@ -290,7 +290,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
             registry,
             new PermissionCoordinator(new PermissionEngine(PermissionEngine.BasePolicy)),
             new ToolOutputTruncator(new ToolOutputConfig(), overflow),
-            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec(), overflow),
+            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec()),
             host,
             session,
             new TraceLogger(null));

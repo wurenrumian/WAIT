@@ -6,7 +6,7 @@ internal static class ToolArguments
 {
     public static bool IsObject(JsonElement arguments) => arguments.ValueKind == JsonValueKind.Object;
 
-    public static ToolResult Error(string message) => new(message, IsError: true);
+    public static ToolResult Error(string message, string? kind = null) => new(message, IsError: true, Kind: kind);
 
     public static bool TryGetRequiredString(JsonElement args, string name, out string value, out string error)
     {

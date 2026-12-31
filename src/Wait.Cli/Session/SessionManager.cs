@@ -5,6 +5,7 @@ using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
+using Wait.Cli.Tools.Builtin;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;

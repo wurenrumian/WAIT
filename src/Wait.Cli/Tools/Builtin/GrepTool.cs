@@ -3,7 +3,6 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
-using Wait.Cli.Session;
 
 namespace Wait.Cli.Tools.Builtin;
 
@@ -11,7 +10,7 @@ public sealed class GrepTool : ITool
 {
     private readonly ISearchEngine _searchEngine;
     private readonly WaitConfig _config;
-    private readonly string? _sessionRoot;
+    private readonly WaitSessionReader _waitReader;
 
     public GrepTool(ISearchEngine searchEngine, WaitConfig config) : this(searchEngine, config, sessionRoot: null)
     {
@@ -21,7 +20,7 @@ public sealed class GrepTool : ITool
     {
         _searchEngine = searchEngine;
         _config = config;
-        _sessionRoot = string.IsNullOrWhiteSpace(sessionRoot) ? null : sessionRoot;
+        _waitReader = new WaitSessionReader(sessionRoot);
     }
 
     public string Name => "grep";
@@ -32,7 +31,7 @@ public sealed class GrepTool : ITool
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression (or literal text when literal=true) to search for"},"path":{"type":"string","description":"Root directory (defaults to cwd)"},"include":{"type":"string","description":"Glob filter for file paths, e.g. *.cs"},"literal":{"type":"boolean","default":false,"description":"Treat pattern as literal text instead of a regular expression (default false)"},"caseSensitive":{"type":"boolean","default":true,"description":"Case-sensitive matching (default true)"},"limit":{"type":"integer","minimum":1,"default":100,"description":"Maximum matches to return (default 100)"},"context":{"type":"integer","minimum":0,"description":"Lines of context before and after each match"}},"required":["pattern"]}""";
 
-    public string PermissionAction => "grep";
+    public string PermissionAction => ToolActions.Grep;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "pattern");
@@ -271,23 +270,9 @@ public sealed class GrepTool : ITool
         int contextLines,
         int limit)
     {
-        var sessionRoot = ResolveSessionRoot(invocation);
-        var resolved = SessionSelector.Resolve(rawPath, sessionRoot, invocation.SessionId);
-        if (resolved.Status != SessionSelectorStatus.Ok)
+        if (!_waitReader.TryRead(invocation, rawPath, out var rendered, out var readError))
         {
-            return ToolArguments.Error(resolved.Error ?? $"Invalid wait://session URI: {rawPath}");
-        }
-
-        var store = SessionStore.Open(sessionRoot, resolved.SessionId);
-        if (store is null)
-        {
-            return ToolArguments.Error($"Session not found: {resolved.SessionId}");
-        }
-
-        string rendered;
-        using (store)
-        {
-            rendered = SessionSelector.RenderSessionText(store);
+            return ToolArguments.Error(readError!);
         }
 
         var regexPattern = literal ? Regex.Escape(pattern) : pattern;
@@ -366,38 +351,6 @@ public sealed class GrepTool : ITool
         }
 
         return new ToolResult(builder.ToString(), IsError: false, Kind: "search");
-    }
-
-    private string ResolveSessionRoot(ToolInvocation invocation)
-    {
-        if (!string.IsNullOrWhiteSpace(_sessionRoot))
-        {
-            return _sessionRoot!;
-        }
-
-        if (!string.IsNullOrWhiteSpace(invocation.LogsDirectory))
-        {
-            try
-            {
-                var logs = Path.GetFullPath(invocation.LogsDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var sessionDirectory = Path.GetDirectoryName(logs);
-                if (!string.IsNullOrEmpty(sessionDirectory))
-                {
-                    var root = Path.GetDirectoryName(sessionDirectory);
-                    if (!string.IsNullOrEmpty(root))
-                    {
-                        return root;
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Fall through to the configured/default session root.
-            }
-        }
-
-        return SessionStore.ResolveRoot(null);
     }
 
     private static string TrimCarriageReturn(string line) =>

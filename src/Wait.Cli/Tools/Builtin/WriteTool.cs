@@ -31,7 +31,7 @@ public sealed class WriteTool : ITool, IToolDiffPreview
     public string ParametersJsonSchema =>
         """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd)"},"content":{"type":"string","description":"Full file content"}},"required":["path","content"]}""";
 
-    public string PermissionAction => "edit";
+    public string PermissionAction => ToolActions.Edit;
 
     public string PermissionResource(JsonElement arguments, string cwd) =>
         ToolArguments.TryReadString(arguments, "path");

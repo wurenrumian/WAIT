@@ -259,7 +259,7 @@ public sealed class McpStdioTests
         Assert.Single(initializeParams);
         Assert.Equal("2025-03-26", initializeParams[0].GetProperty("protocolVersion").GetString());
         Assert.Equal("w8", initializeParams[0].GetProperty("clientInfo").GetProperty("name").GetString());
-        Assert.Equal("19.4.0", initializeParams[0].GetProperty("clientInfo").GetProperty("version").GetString());
+        Assert.Equal(McpConnection.ClientVersion, initializeParams[0].GetProperty("clientInfo").GetProperty("version").GetString());
     }
 
     [Fact]
