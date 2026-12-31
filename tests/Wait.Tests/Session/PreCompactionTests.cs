@@ -258,14 +258,18 @@ public sealed class PreCompactionTests
             "background pre-summary request should reach the model");
         await Task.Delay(200);
 
+        // [u1, a1] exceeds the summary input budget (window 40000), so the synchronous summary
+        // folds over two windows: the oversized u1 window, then the carried summary + a1.
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("FRESH-PART-1"));
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("FRESH-SUMMARY"));
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("SECOND-REPLY"));
         await h.SendAsync(PromptJson(8, sid, u2));
         var second = await h.ReadPromptResultAsync(8);
         Assert.Equal("SECOND-REPLY", second.Text);
 
-        // turn1 + stale background summary + synchronous recomputed summary + turn2 regular.
-        Assert.Equal(4, h.ModelServer.Requests.Count);
+        // turn1 + stale background summary + 2-window synchronous summary + turn2 regular.
+        Assert.Equal(5, h.ModelServer.Requests.Count);
+        Assert.Contains("FRESH-PART-1", h.ModelServer.Requests[^2].Body);
         var lastBody = h.ModelServer.Requests[^1].Body;
         Assert.Contains("FRESH-SUMMARY", lastBody);
         Assert.DoesNotContain("STALE-SUMMARY", lastBody);
