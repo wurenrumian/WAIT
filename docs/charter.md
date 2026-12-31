@@ -34,6 +34,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - ~~自建自定义 ACP agent 注册~~（已可用：Orca 已支持 `customAcpAgents` 注册，直接接入，不再需要借壳）
 - 网页界面 / 渲染型入口（网络入口若做，只做本机 HTTP/SSE，不做浏览器 UI）
 - omp 借壳兼容（omp 专用 argv/方言特判/omp 会话 JSONL 导出）；仅保留 `~/.omp/agent` 作为 Magpie 配置的只读输入
+- hashline / hash 编辑（omp 的 read/edit 行哈希锚点格式）：不做，`edit` 只做精确字符串替换（OpenCode v2 `oldString/newString/replaceAll`）
 - 把 WAIT 包装成 MCP server（明确不做：agent 宿主已有 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，不再反向套一层）
 - 当前不实现 `w8 serve`（记为后续，见路线图 / T-0020）
 
