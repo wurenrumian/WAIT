@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Context;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Transport;
@@ -76,6 +77,38 @@ public sealed class ResilienceTests : IDisposable
             id = doc.RootElement.Clone(),
             result = new { outcome = new { outcome = "selected", optionId } },
         });
+    }
+
+    [Fact]
+    public async Task OverflowStore_ConcurrentSessionsSameCwd_NeverCollide()
+    {
+        var logs = Path.Combine(_root, "shared-logs");
+        var stores = Enumerable.Range(0, 4).Select(_ => new OverflowStore(logs)).ToArray();
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tasks = stores.Select((store, index) => Task.Run(async () =>
+        {
+            await start.Task.ConfigureAwait(false);
+            for (var i = 0; i < 50; i++)
+            {
+                var uri = store.Write($"store-{index}-write-{i}");
+                Assert.Matches(@"^local://\d+\.log$", uri);
+            }
+        })).ToArray();
+
+        start.SetResult();
+        await Task.WhenAll(tasks);
+
+        Assert.Equal(200, Directory.GetFiles(logs, "*.log").Length);
+        Assert.Empty(Directory.GetFiles(logs, "*.tmp"));
+
+        var reader = new OverflowStore(logs);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < 200; i++)
+        {
+            Assert.True(reader.TryRead(OverflowStore.LocalUriFor(i), out var content), $"missing local://{i}.log");
+            Assert.Matches(@"^store-\d+-write-\d+$", content);
+            Assert.True(seen.Add(content), $"duplicate content {content}");
+        }
     }
 
     [Fact]

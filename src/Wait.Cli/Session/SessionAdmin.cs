@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
+using Wait.Cli.Context;
 
 namespace Wait.Cli.Session;
 
@@ -537,9 +538,9 @@ public static class SessionAdmin
         }
 
         var canonicalId = Path.GetFileNameWithoutExtension(file);
-        var lockStatus = SessionLock.Inspect(root, canonicalId);
-        if (lockStatus.Active)
+        if (!SessionLock.TryAcquire(canonicalId, root, out var sessionLock) || sessionLock is null)
         {
+            var lockStatus = SessionLock.Inspect(root, canonicalId);
             return new SessionOperationResult(
                 false,
                 1,
@@ -548,13 +549,20 @@ public static class SessionAdmin
 
         try
         {
-            using var store = SessionStore.OpenPath(file);
-            store.AppendTitleChange(trimmed, "manual");
-            return new SessionOperationResult(true, 0, $"Renamed session {canonicalId} to '{trimmed}'.");
+            try
+            {
+                using var store = SessionStore.OpenPath(file);
+                store.AppendTitleChange(trimmed, "manual");
+                return new SessionOperationResult(true, 0, $"Renamed session {canonicalId} to '{trimmed}'.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new SessionOperationResult(false, 1, $"Failed to rename session {canonicalId}: {ex.Message}");
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            return new SessionOperationResult(false, 1, $"Failed to rename session {canonicalId}: {ex.Message}");
+            sessionLock.Release();
         }
     }
 
@@ -579,63 +587,68 @@ public static class SessionAdmin
         }
 
         var canonicalId = Path.GetFileNameWithoutExtension(file);
-        var lockStatus = SessionLock.Inspect(root, canonicalId);
-        if (lockStatus.Active)
+        if (!SessionLock.TryAcquire(canonicalId, root, out var sessionLock) || sessionLock is null)
         {
+            var lockStatus = SessionLock.Inspect(root, canonicalId);
             return new SessionOperationResult(
                 false,
                 1,
                 $"Session is busy (locked by pid {lockStatus.Holder?.Pid.ToString(CultureInfo.InvariantCulture) ?? "?"}): {canonicalId}");
         }
 
-        if (!yes)
-        {
-            var prompt = purge
-                ? $"Permanently delete session {canonicalId}?"
-                : $"Move session {canonicalId} to trash?";
-            if (confirm is null)
-            {
-                return new SessionOperationResult(false, 2, $"Refusing to remove session {canonicalId} without --yes ({prompt})");
-            }
-
-            if (!confirm(prompt))
-            {
-                return new SessionOperationResult(false, 1, "Aborted.");
-            }
-        }
-
         try
         {
-            long size;
-            try
+            if (!yes)
             {
-                size = new FileInfo(file).Length;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                size = 0;
+                var prompt = purge
+                    ? $"Permanently delete session {canonicalId}?"
+                    : $"Move session {canonicalId} to trash?";
+                if (confirm is null)
+                {
+                    return new SessionOperationResult(false, 2, $"Refusing to remove session {canonicalId} without --yes ({prompt})");
+                }
+
+                if (!confirm(prompt))
+                {
+                    return new SessionOperationResult(false, 1, "Aborted.");
+                }
             }
 
-            if (purge)
+            try
             {
-                File.Delete(file);
-                SessionLock.Remove(root, canonicalId);
+                long size;
+                try
+                {
+                    size = new FileInfo(file).Length;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    size = 0;
+                }
+
+                if (purge)
+                {
+                    File.Delete(file);
+                    return new SessionOperationResult(
+                        true,
+                        0,
+                        $"Permanently deleted session {canonicalId} ({size.ToString(CultureInfo.InvariantCulture)} bytes).");
+                }
+
+                var (trashFile, _) = MoveToTrash(root, file, canonicalId, size, now ?? DateTimeOffset.UtcNow);
                 return new SessionOperationResult(
                     true,
                     0,
-                    $"Permanently deleted session {canonicalId} ({size.ToString(CultureInfo.InvariantCulture)} bytes).");
+                    $"Moved session {canonicalId} to trash: {trashFile}");
             }
-
-            var (trashFile, _) = MoveToTrash(root, file, canonicalId, size, now ?? DateTimeOffset.UtcNow);
-            SessionLock.Remove(root, canonicalId);
-            return new SessionOperationResult(
-                true,
-                0,
-                $"Moved session {canonicalId} to trash: {trashFile}");
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new SessionOperationResult(false, 1, $"Failed to remove session {canonicalId}: {ex.Message}");
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            return new SessionOperationResult(false, 1, $"Failed to remove session {canonicalId}: {ex.Message}");
+            sessionLock.Release();
         }
     }
 
@@ -865,10 +878,28 @@ public static class SessionAdmin
                             break;
                         }
 
-                        MoveToTrash(root, action.Path, action.Target, action.SizeBytes, now);
-                        SessionLock.Remove(root, action.Target);
-                        executed.Add(action);
-                        freed += action.SizeBytes;
+                        if (!SessionLock.TryAcquire(action.Target, root, out var sessionLock) || sessionLock is null)
+                        {
+                            warnings.Add($"skipped busy session during prune: {action.Target}");
+                            break;
+                        }
+
+                        try
+                        {
+                            if (!File.Exists(action.Path))
+                            {
+                                break;
+                            }
+
+                            MoveToTrash(root, action.Path, action.Target, action.SizeBytes, now);
+                            executed.Add(action);
+                            freed += action.SizeBytes;
+                        }
+                        finally
+                        {
+                            sessionLock.Release();
+                        }
+
                         break;
                     }
                     case "trash":
@@ -1054,6 +1085,16 @@ public static class SessionAdmin
                 issues.AddRange(fileIssues);
                 if (fix)
                 {
+                    if (!SessionLock.TryAcquire(id, root, out var fixLock) || fixLock is null)
+                    {
+                        issues.Add(new SessionCheckIssue(
+                            id,
+                            file,
+                            null,
+                            "cannot fix corrupt session: session is locked by a live process"));
+                        continue;
+                    }
+
                     try
                     {
                         MoveToCorrupt(root, id, file, now ?? DateTimeOffset.UtcNow);
@@ -1061,6 +1102,10 @@ public static class SessionAdmin
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
+                    }
+                    finally
+                    {
+                        fixLock.Release();
                     }
                 }
 
@@ -1118,7 +1163,7 @@ public static class SessionAdmin
                 return;
             }
 
-            if (SessionLock.IsLocked(root, sessionId))
+            if (!SessionLock.TryAcquire(sessionId, root, out var repairLock) || repairLock is null)
             {
                 issues.Add(new SessionCheckIssue(
                     sessionId,
@@ -1128,16 +1173,23 @@ public static class SessionAdmin
                 return;
             }
 
-            var result = SessionRepair.RepairIfNeeded(store);
-            if (!result.Repaired)
+            try
             {
-                return;
-            }
+                var result = SessionRepair.RepairIfNeeded(store);
+                if (!result.Repaired)
+                {
+                    return;
+                }
 
-            foreach (var action in result.Actions)
+                foreach (var action in result.Actions)
+                {
+                    repaired.Add($"{sessionId}: {action}");
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                }
+            }
+            finally
             {
-                repaired.Add($"{sessionId}: {action}");
-                issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                repairLock.Release();
             }
         }
     }
@@ -1556,7 +1608,7 @@ public static class SessionAdmin
         const int maxLength = 160;
         var start = Math.Max(0, index - window);
         var length = Math.Min(text.Length - start, Math.Min(maxLength, window * 2 + 24));
-        var slice = text.Substring(start, length);
+        var slice = SessionFormat.SafeSlice(text, start, length);
         var builder = new StringBuilder(slice.Length + 4);
         if (start > 0)
         {

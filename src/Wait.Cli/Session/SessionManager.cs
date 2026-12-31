@@ -24,6 +24,7 @@ public sealed class SessionManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, SessionRuntime> _runtimes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ProbeSession> _probes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PendingPrompt> _pending = new(StringComparer.Ordinal);
+    private readonly Lock _shutdownGate = new();
     private JsonRpcPeer? _peer;
     private int _sessionSeq;
     private int _shuttingDown;
@@ -141,7 +142,7 @@ public sealed class SessionManager : IAsyncDisposable
             existingSessionId: null,
             req?.McpServers ?? [],
             ct).ConfigureAwait(false);
-        _runtimes[runtime.SessionId] = runtime;
+        await RegisterRuntimeAsync(runtime).ConfigureAwait(false);
         try
         {
             await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
@@ -196,7 +197,7 @@ public sealed class SessionManager : IAsyncDisposable
             req.SessionId,
             req.McpServers ?? [],
             ct).ConfigureAwait(false);
-        _runtimes[runtime.SessionId] = runtime;
+        await RegisterRuntimeAsync(runtime).ConfigureAwait(false);
         try
         {
             await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
@@ -237,6 +238,7 @@ public sealed class SessionManager : IAsyncDisposable
 
         var pending = new PendingPrompt(turnCts);
         _pending[req.SessionId] = pending;
+        var turnGateHeld = false;
         try
         {
             if (Volatile.Read(ref _shuttingDown) != 0)
@@ -244,6 +246,10 @@ public sealed class SessionManager : IAsyncDisposable
                 turnCts.Cancel();
             }
 
+            // Serialize the whole turn (maintenance + model/tool loop) against idle compaction,
+            // model switches and session dispose.
+            await runtime.AcquireTurnGateAsync(turnCts.Token).ConfigureAwait(false);
+            turnGateHeld = true;
             // Idle flush / idle compaction run before the new turn's messages and model request.
             await runtime.RunPreTurnMaintenanceAsync(turnCts.Token).ConfigureAwait(false);
             var stopReason = await runtime.ExecuteTurnAsync(req.Prompt ?? [], turnCts.Token).ConfigureAwait(false);
@@ -251,7 +257,7 @@ public sealed class SessionManager : IAsyncDisposable
                 new SessionPromptResponse(stopReason),
                 AcpJsonContext.Default.SessionPromptResponse);
         }
-        catch (OperationCanceledException) when (turnCts.IsCancellationRequested && !peerCt.IsCancellationRequested)
+        catch (OperationCanceledException ex) when ((turnCts.IsCancellationRequested || ex is PermissionCancelledException) && !peerCt.IsCancellationRequested)
         {
             return AcpJsonContext.ToElement(
                 new SessionPromptResponse("cancelled"),
@@ -267,6 +273,11 @@ public sealed class SessionManager : IAsyncDisposable
         }
         finally
         {
+            if (turnGateHeld)
+            {
+                runtime.ReleaseTurnGate();
+            }
+
             _pending.TryRemove(req.SessionId, out _);
             runtime.EndTurn(turnCts);
             pending.Completion.TrySetResult();
@@ -333,9 +344,12 @@ public sealed class SessionManager : IAsyncDisposable
                 throw _dialect.CreateUnsupportedSessionError(req.SessionId);
             }
 
-            if (!runtime.TrySetModel(req.ModelId))
+            switch (runtime.TrySetModelForRequest(req.ModelId))
             {
-                throw _dialect.CreateUnknownAcpModelError(req.ModelId);
+                case SessionRuntime.ModelSetResult.Busy:
+                    throw _dialect.CreateSessionBusyError();
+                case SessionRuntime.ModelSetResult.UnknownModel:
+                    throw _dialect.CreateUnknownAcpModelError(req.ModelId);
             }
 
             return AcpJsonContext.ToElement(new SessionSetModelResponse(runtime.ModelId), AcpJsonContext.Default.SessionSetModelResponse);
@@ -403,9 +417,17 @@ public sealed class SessionManager : IAsyncDisposable
     /// </summary>
     public async Task ShutdownAsync(TimeSpan timeout, string reason = "eof", string kind = "normal")
     {
-        if (Interlocked.Exchange(ref _shuttingDown, 1) != 0)
+        SessionRuntime[] runtimes;
+        lock (_shutdownGate)
         {
-            return;
+            if (Volatile.Read(ref _shuttingDown) != 0)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _shuttingDown, 1);
+            runtimes = _runtimes.Values.ToArray();
+            _runtimes.Clear();
         }
 
         if (timeout < TimeSpan.Zero)
@@ -414,7 +436,7 @@ public sealed class SessionManager : IAsyncDisposable
         }
 
         var stopwatch = Stopwatch.StartNew();
-        foreach (var runtime in _runtimes.Values)
+        foreach (var runtime in runtimes)
         {
             try
             {
@@ -449,7 +471,6 @@ public sealed class SessionManager : IAsyncDisposable
             }
         }
 
-        var runtimes = _runtimes.Values.ToArray();
         if (runtimes.Length > 0)
         {
             var remaining = timeout - stopwatch.Elapsed;
@@ -476,6 +497,44 @@ public sealed class SessionManager : IAsyncDisposable
 
         _runtimes.Clear();
         _probes.Clear();
+    }
+
+    /// <summary>
+    /// Registers a freshly opened runtime unless shutdown raced the open (in which case the runtime
+    /// is disposed immediately instead of leaking). Replacing an existing runtime disposes the old one.
+    /// </summary>
+    private async Task RegisterRuntimeAsync(SessionRuntime runtime)
+    {
+        SessionRuntime? displaced = null;
+        var shuttingDown = false;
+        lock (_shutdownGate)
+        {
+            if (Volatile.Read(ref _shuttingDown) != 0)
+            {
+                shuttingDown = true;
+            }
+            else
+            {
+                if (_runtimes.TryGetValue(runtime.SessionId, out var existing)
+                    && !ReferenceEquals(existing, runtime))
+                {
+                    displaced = existing;
+                }
+
+                _runtimes[runtime.SessionId] = runtime;
+            }
+        }
+
+        if (shuttingDown)
+        {
+            await DisposeRuntimeSafeAsync(runtime, "shutdown", "normal").ConfigureAwait(false);
+            throw new JsonRpcException(-32603, "Server is shutting down.");
+        }
+
+        if (displaced is not null)
+        {
+            await DisposeRuntimeSafeAsync(displaced, "normal", "normal").ConfigureAwait(false);
+        }
     }
 
     private async Task DisposeRuntimeSafeAsync(SessionRuntime runtime, string reason, string kind)

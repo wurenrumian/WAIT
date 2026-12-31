@@ -184,6 +184,39 @@ public sealed class SummaryBuilderTests
     }
 
     [Fact]
+    public void CollectFileOps_AcceptsFilepathVariants()
+    {
+        var messages = new List<ChatMessage>
+        {
+            new("a1", ChatRole.Assistant, [
+                new ToolUsePart("c1", "read", """{"filePath":"src/a.cs"}"""),
+                new ToolUsePart("c2", "write", """{"file_path":"src/b.cs","content":"x"}"""),
+                new ToolUsePart("c3", "read", """{"file":"c.cs"}"""),
+            ]),
+        };
+
+        var ops = SummaryBuilder.CollectFileOps(messages);
+
+        Assert.Equal(
+            [new FileOp("src/a.cs", Read: true, Write: false), new FileOp("src/b.cs", Read: false, Write: true), new FileOp("c.cs", Read: true, Write: false)],
+            ops);
+    }
+
+    [Fact]
+    public void TruncateHeadTail_AndBuildWindows_DoNotSplitSurrogatePairs()
+    {
+        var emoji = string.Concat(Enumerable.Repeat("😀", 100));
+        var truncated = SummaryBuilder.TruncateHeadTail(emoji, 31, 0.5);
+        Assert.Equal(truncated, System.Text.Encoding.UTF8.GetString(System.Text.Encoding.UTF8.GetBytes(truncated)));
+        Assert.DoesNotContain('\uFFFD', truncated);
+
+        var windows = SummaryBuilder.BuildWindows([User(emoji)], 10);
+        var window = Assert.Single(windows);
+        Assert.Equal(window.Text, System.Text.Encoding.UTF8.GetString(System.Text.Encoding.UTF8.GetBytes(window.Text)));
+        Assert.DoesNotContain('\uFFFD', window.Text);
+    }
+
+    [Fact]
     public void FormatFilesSection_GroupsByDirectoryAndLabelsOps()
     {
         var ops = new List<FileOp>

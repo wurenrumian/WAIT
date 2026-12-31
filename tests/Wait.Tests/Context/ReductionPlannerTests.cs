@@ -473,7 +473,7 @@ public sealed class ReductionPlannerTests
             .ToList();
         var existing = new[]
         {
-            new ReductionEntry("red-existing", "prune", ["m0"], "replaced", null, null, 10, 2, 1),
+            new ReductionEntry("red-existing", "images", ["m0"], null, null, ["image"], 10, 2, 1),
         };
 
         // maxImages=2, step=0.25 => keep = 2 - ceil(0.5) = 1, evict oldest 3 (m0..m2), m0 already covered.
@@ -523,7 +523,11 @@ public sealed class ReductionPlannerTests
 
         var applied = ReductionReplayer.Apply(messages, entries);
         var use = applied[1].Parts.OfType<ToolUsePart>().Single();
-        Assert.Equal($"[tool args omitted: {System.Text.Encoding.UTF8.GetByteCount(bigArgs)} bytes]", use.ArgumentsJson);
+        Assert.Equal($"{{\"_omittedBytes\":{System.Text.Encoding.UTF8.GetByteCount(bigArgs)}}}", use.ArgumentsJson);
+        using (var json = System.Text.Json.JsonDocument.Parse(use.ArgumentsJson))
+        {
+            Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(bigArgs), json.RootElement.GetProperty("_omittedBytes").GetInt32());
+        }
         // Small arguments in the other message stay intact.
         Assert.Equal(smallArgs, applied[3].Parts.OfType<ToolUsePart>().Single().ArgumentsJson);
     }
@@ -634,6 +638,30 @@ public sealed class ReductionPlannerTests
 
         Assert.Empty(planner.PlanShake(messages, [], ShakeMode.All, protectRecentTokens: 0));
         Assert.Empty(planner.PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0));
+    }
+
+    [Fact]
+    public void PlanAuto_ExistingReduction_CoversOnlyItsTargetKind()
+    {
+        using var temp = new TempOverflow();
+        var big = new string('x', 40_000);
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go", new ImagePart("image/png", [1, 2], "local://u.png")),
+            AssistantToolUse("a1", "c1", "shell", thinking: new string('t', 200)),
+            ToolMessage("t1", "c1", big),
+            UserMessage("u2", "recent filler " + new string('f', 160_000)),
+        };
+        var existing = new[]
+        {
+            new ReductionEntry("red-images", "images", ["u1"], null, null, ["image"], 10, 2, 1),
+            new ReductionEntry("red-thinking", "thinking", ["a1"], null, null, ["thinking"], 100, 2, 2),
+        };
+
+        var entries = CreatePlanner(temp).PlanAuto(messages, existing, contextWindow: 200_000, nearLimit: true);
+
+        // Existing images/thinking reductions must not mask a later prune on the same messages.
+        Assert.Contains(entries, e => e.Kind == "prune" && e.TargetEventIds.SequenceEqual(["t1"]));
     }
 
     [Fact]

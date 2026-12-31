@@ -15,6 +15,30 @@ public enum ShakeMode
 }
 
 /// <summary>
+/// Pure in-memory automatic reduction plan. <see cref="OverflowContents"/> is aligned with
+/// <see cref="Entries"/>; non-null slots are only written to the overflow store by
+/// <see cref="ReductionPlanner.MaterializeOverflow"/> after the cache gate allows the rewrite.
+/// </summary>
+public sealed record AutoReductionPlan(
+    IReadOnlyList<ReductionEntry> Entries,
+    IReadOnlyList<string?> OverflowContents)
+{
+    public long TotalSavingsTokens
+    {
+        get
+        {
+            long total = 0;
+            foreach (var entry in Entries)
+            {
+                total += Math.Max(0, entry.TokensBefore - entry.TokensAfter);
+            }
+
+            return total;
+        }
+    }
+}
+
+/// <summary>
 /// Layer-3/4 reduction planner. Pure planning: raw messages are never modified; each planned
 /// <see cref="ReductionEntry"/> targets one message and is appended to the session log.
 /// </summary>
@@ -35,7 +59,10 @@ public sealed class ReductionPlanner
     /// <summary>Bytes kept at the head and tail of a folded fenced code block.</summary>
     public const int FenceKeepBytes = 1000;
 
-    private static readonly string[] PathKeys = ["path", "filePath", "file_path", "file"];
+    private const string CoveredContent = "content";
+    private const string CoveredThinking = "thinking";
+    private const string CoveredImages = "images";
+    private const string CoveredToolArgs = "toolArgs";
 
     private readonly OverflowStore _overflow;
     private readonly double _evictionStep;
@@ -57,7 +84,13 @@ public sealed class ReductionPlanner
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(existingReductions);
 
-        return Plan(messages, existingReductions, mode, Math.Max(0, protectRecentTokens), auto: false);
+        return PlanCore(
+            messages,
+            existingReductions,
+            mode,
+            Math.Max(0, protectRecentTokens),
+            auto: false,
+            materializeOverflow: true).Entries;
     }
 
     /// <summary>
@@ -76,7 +109,71 @@ public sealed class ReductionPlanner
         _ = contextWindow;
         _ = nearLimit;
 
-        return Plan(messages, existingReductions, ShakeMode.All, AutoProtectRecentTokens, auto: true);
+        return PlanCore(
+            messages,
+            existingReductions,
+            ShakeMode.All,
+            AutoProtectRecentTokens,
+            auto: true,
+            materializeOverflow: true).Entries;
+    }
+
+    /// <summary>
+    /// Pure in-memory automatic plan: identical selection/savings to <see cref="PlanAuto"/> but never
+    /// writes overflow logs. The caller runs the cache gate first and then calls
+    /// <see cref="MaterializeOverflow"/> only when the rewrite is allowed.
+    /// </summary>
+    public AutoReductionPlan ComputeAutoPlan(
+        IReadOnlyList<ChatMessage> messages,
+        IReadOnlyList<ReductionEntry> existingReductions,
+        long contextWindow,
+        bool nearLimit)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(existingReductions);
+
+        _ = contextWindow;
+        _ = nearLimit;
+
+        var (entries, overflows) = PlanCore(
+            messages,
+            existingReductions,
+            ShakeMode.All,
+            AutoProtectRecentTokens,
+            auto: true,
+            materializeOverflow: false);
+        return new AutoReductionPlan(entries, overflows);
+    }
+
+    /// <summary>Writes the overflow payloads of a computed plan and returns the final entries.</summary>
+    public IReadOnlyList<ReductionEntry> MaterializeOverflow(AutoReductionPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (plan.Entries.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new List<ReductionEntry>(plan.Entries.Count);
+        for (var i = 0; i < plan.Entries.Count; i++)
+        {
+            var entry = plan.Entries[i];
+            var content = i < plan.OverflowContents.Count ? plan.OverflowContents[i] : null;
+            if (content is null)
+            {
+                result.Add(entry);
+                continue;
+            }
+
+            var reference = _overflow.Write(content);
+            result.Add(entry with
+            {
+                ReplacementRef = reference,
+                ReplacementText = $"[Output stored at {reference} - use read to retrieve]",
+            });
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -139,7 +236,7 @@ public sealed class ReductionPlanner
         foreach (var messageIndex in affected)
         {
             var message = messages[messageIndex];
-            if (covered.Contains(message.Id))
+            if (IsCovered(covered, message.Id, CoveredImages))
             {
                 continue;
             }
@@ -161,17 +258,18 @@ public sealed class ReductionPlanner
         return entries;
     }
 
-    private List<ReductionEntry> Plan(
+    private (List<ReductionEntry> Entries, List<string?> OverflowContents) PlanCore(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ReductionEntry> existingReductions,
         ShakeMode mode,
         long protectRecentTokens,
-        bool auto)
+        bool auto,
+        bool materializeOverflow)
     {
         var count = messages.Count;
         if (count == 0)
         {
-            return [];
+            return ([], []);
         }
 
         var covered = CollectCovered(existingReductions);
@@ -185,18 +283,20 @@ public sealed class ReductionPlanner
         }
 
         var planned = new List<PlannedReduction>();
-        var plannedIds = new HashSet<string>(StringComparer.Ordinal);
+        var plannedKeys = new HashSet<(string Id, string Category)>();
         var baseOverflowNumber = _overflow.Count;
         var pruneOrdinal = 0;
 
-        bool CanPlan(int index)
+        bool CanPlan(int index, string category)
         {
             var message = messages[index];
             return !protectedFlags[index]
-                && !covered.Contains(message.Id)
-                && !plannedIds.Contains(message.Id)
+                && !IsCovered(covered, message.Id, category)
+                && !plannedKeys.Contains((message.Id, category))
                 && !IsProtectedToolMessage(message, usesByCallId);
         }
+
+        void MarkPlanned(string id, string category) => plannedKeys.Add((id, category));
 
         void AddToolReplacement(int index, string kind, string replacement)
         {
@@ -210,7 +310,7 @@ public sealed class ReductionPlanner
                 TokensBefore = TokenEstimator.EstimateMessage(message),
                 TokensAfter = EstimateAfterToolReplace(message, replacement),
             });
-            plannedIds.Add(message.Id);
+            MarkPlanned(message.Id, CoveredContent);
         }
 
         // Phase 1: dead weight (useless results + stale reads).
@@ -219,7 +319,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role != ChatRole.Tool || !CanPlan(i))
+                if (message.Role != ChatRole.Tool || !CanPlan(i, CoveredContent))
                 {
                     continue;
                 }
@@ -251,7 +351,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role != ChatRole.Tool || !CanPlan(i))
+                if (message.Role != ChatRole.Tool || !CanPlan(i, CoveredContent))
                 {
                     continue;
                 }
@@ -274,11 +374,12 @@ public sealed class ReductionPlanner
                     MessageIndex = i,
                     Kind = "prune",
                     TargetId = message.Id,
+                    PredictedRef = predictedRef,
                     OverflowContent = CollectToolContents(message),
                     TokensBefore = TokenEstimator.EstimateMessage(message),
                     TokensAfter = EstimateAfterToolReplace(message, predictedReplacement),
                 });
-                plannedIds.Add(message.Id);
+                MarkPlanned(message.Id, CoveredContent);
             }
         }
 
@@ -288,7 +389,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role != ChatRole.Tool || !CanPlan(i))
+                if (message.Role != ChatRole.Tool || !CanPlan(i, CoveredContent))
                 {
                     continue;
                 }
@@ -315,7 +416,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role != ChatRole.Assistant || !CanPlan(i))
+                if (message.Role != ChatRole.Assistant || !CanPlan(i, CoveredToolArgs))
                 {
                     continue;
                 }
@@ -334,7 +435,7 @@ public sealed class ReductionPlanner
                     TokensBefore = TokenEstimator.EstimateMessage(message),
                     TokensAfter = EstimateAfterToolArgsFold(message),
                 });
-                plannedIds.Add(message.Id);
+                MarkPlanned(message.Id, CoveredToolArgs);
             }
         }
 
@@ -344,7 +445,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role != ChatRole.Assistant || !CanPlan(i))
+                if (message.Role != ChatRole.Assistant || !CanPlan(i, CoveredThinking))
                 {
                     continue;
                 }
@@ -363,7 +464,7 @@ public sealed class ReductionPlanner
                     TokensBefore = TokenEstimator.EstimateMessage(message),
                     TokensAfter = EstimateAfterDrop(message, dropThinking: true, dropImages: false),
                 });
-                plannedIds.Add(message.Id);
+                MarkPlanned(message.Id, CoveredThinking);
             }
         }
 
@@ -373,7 +474,7 @@ public sealed class ReductionPlanner
             for (var i = 0; i < count; i++)
             {
                 var message = messages[i];
-                if (message.Role is not (ChatRole.User or ChatRole.Tool) || !CanPlan(i))
+                if (message.Role is not (ChatRole.User or ChatRole.Tool) || !CanPlan(i, CoveredImages))
                 {
                     continue;
                 }
@@ -392,13 +493,13 @@ public sealed class ReductionPlanner
                     TokensBefore = TokenEstimator.EstimateMessage(message),
                     TokensAfter = EstimateAfterDrop(message, dropThinking: false, dropImages: true),
                 });
-                plannedIds.Add(message.Id);
+                MarkPlanned(message.Id, CoveredImages);
             }
         }
 
         if (planned.Count == 0)
         {
-            return [];
+            return ([], []);
         }
 
         if (auto)
@@ -411,7 +512,7 @@ public sealed class ReductionPlanner
 
             if (totalSavings < AutoMinSavingsTokens)
             {
-                return [];
+                return ([], []);
             }
 
             // Rank old messages by lexical overlap with the latest user message + recency; least
@@ -427,19 +528,31 @@ public sealed class ReductionPlanner
         }
 
         var entries = new List<ReductionEntry>(planned.Count);
+        var overflowContents = new List<string?>(planned.Count);
         foreach (var candidate in planned)
         {
             string? replacementText = candidate.ReplacementText;
             string? replacementRef = candidate.ReplacementRef;
             var tokensAfter = candidate.TokensAfter;
+            string? pendingOverflow = null;
 
             if (candidate.OverflowContent is not null)
             {
-                replacementRef = _overflow.Write(candidate.OverflowContent);
-                replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
-                tokensAfter = EstimateAfterToolReplace(messages[candidate.MessageIndex], replacementText);
+                if (materializeOverflow)
+                {
+                    replacementRef = _overflow.Write(candidate.OverflowContent);
+                    replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
+                    tokensAfter = EstimateAfterToolReplace(messages[candidate.MessageIndex], replacementText);
+                }
+                else
+                {
+                    replacementRef = candidate.PredictedRef ?? OverflowStore.LocalUriFor(baseOverflowNumber);
+                    replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
+                    pendingOverflow = candidate.OverflowContent;
+                }
             }
 
+            overflowContents.Add(pendingOverflow);
             entries.Add(new ReductionEntry(
                 NewId(),
                 candidate.Kind,
@@ -452,7 +565,7 @@ public sealed class ReductionPlanner
                 NowMs()));
         }
 
-        return entries;
+        return (entries, overflowContents);
     }
 
     private static bool[] ComputeProtectedFlags(IReadOnlyList<ChatMessage> messages, long protectRecentTokens)
@@ -473,9 +586,9 @@ public sealed class ReductionPlanner
         return flags;
     }
 
-    private static HashSet<string> CollectCovered(IReadOnlyList<ReductionEntry> existingReductions)
+    private static Dictionary<string, HashSet<string>> CollectCovered(IReadOnlyList<ReductionEntry> existingReductions)
     {
-        var covered = new HashSet<string>(StringComparer.Ordinal);
+        var covered = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var reduction in existingReductions)
         {
             if (reduction?.TargetEventIds is not { Count: > 0 } targets)
@@ -483,17 +596,94 @@ public sealed class ReductionPlanner
                 continue;
             }
 
+            var categories = CoveredCategories(reduction);
             foreach (var target in targets)
             {
-                if (!string.IsNullOrEmpty(target))
+                if (string.IsNullOrEmpty(target))
                 {
-                    covered.Add(target);
+                    continue;
+                }
+
+                if (!covered.TryGetValue(target, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    covered[target] = set;
+                }
+
+                foreach (var category in categories)
+                {
+                    set.Add(category);
                 }
             }
         }
 
         return covered;
     }
+
+    private static HashSet<string> CoveredCategories(ReductionEntry reduction)
+    {
+        var categories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (reduction.DropPartKinds is { Count: > 0 } drops)
+        {
+            foreach (var drop in drops)
+            {
+                if (string.IsNullOrEmpty(drop))
+                {
+                    continue;
+                }
+
+                if (string.Equals(drop, "thinking", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredThinking);
+                }
+                else if (string.Equals(drop, "image", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(drop, "images", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredImages);
+                }
+                else if (string.Equals(drop, "toolArguments", StringComparison.OrdinalIgnoreCase))
+                {
+                    categories.Add(CoveredToolArgs);
+                }
+                else
+                {
+                    categories.Add(CoveredContent);
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(reduction.Kind))
+        {
+            if (string.Equals(reduction.Kind, "thinking", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredThinking);
+            }
+            else if (string.Equals(reduction.Kind, "images", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredImages);
+            }
+            else if (string.Equals(reduction.Kind, "toolArgs", StringComparison.OrdinalIgnoreCase))
+            {
+                categories.Add(CoveredToolArgs);
+            }
+            else
+            {
+                categories.Add(CoveredContent);
+            }
+        }
+        else if (reduction.ReplacementText is not null || reduction.ReplacementRef is not null)
+        {
+            categories.Add(CoveredContent);
+        }
+
+        return categories;
+    }
+
+    private static bool IsCovered(
+        Dictionary<string, HashSet<string>> covered,
+        string messageId,
+        string category) =>
+        covered.TryGetValue(messageId, out var set) && set.Contains(category);
 
     private static Dictionary<string, ToolUsePart>? CollectToolUses(IReadOnlyList<ChatMessage> messages)
     {
@@ -572,41 +762,8 @@ public sealed class ReductionPlanner
         return false;
     }
 
-    private static string? TryGetPathArgument(string? argumentsJson)
-    {
-        if (string.IsNullOrWhiteSpace(argumentsJson))
-        {
-            return null;
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(argumentsJson);
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            foreach (var key in PathKeys)
-            {
-                if (document.RootElement.TryGetProperty(key, out var value)
-                    && value.ValueKind == JsonValueKind.String)
-                {
-                    var path = value.GetString();
-                    if (!string.IsNullOrWhiteSpace(path))
-                    {
-                        return path;
-                    }
-                }
-            }
-
-            return null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
+    private static string? TryGetPathArgument(string? argumentsJson) =>
+        SessionFormat.TryExtractToolPath(argumentsJson, out var path) ? path : null;
 
     private static bool IsProtectedToolMessage(ChatMessage message, Dictionary<string, ToolUsePart>? usesByCallId)
     {
@@ -865,8 +1022,9 @@ public sealed class ReductionPlanner
         return false;
     }
 
-    /// <summary>Builds the marker replacing oversized tool-call arguments.</summary>
-    public static string FormatOmittedToolArgs(int bytes) => $"[tool args omitted: {bytes} bytes]";
+    /// <summary>Builds the valid JSON placeholder replacing oversized tool-call arguments.</summary>
+    public static string FormatOmittedToolArgs(int bytes) =>
+        $"{{\"_omittedBytes\":{bytes.ToString(System.Globalization.CultureInfo.InvariantCulture)}}}";
 
     /// <summary>Folds fenced code blocks larger than <see cref="FenceElideThresholdBytes"/> to head+marker+tail.</summary>
     public static string? FoldLargeFences(string content)
@@ -1109,6 +1267,7 @@ public sealed class ReductionPlanner
         public string TargetId { get; init; } = string.Empty;
         public string? ReplacementText { get; init; }
         public string? ReplacementRef { get; init; }
+        public string? PredictedRef { get; init; }
         public string? OverflowContent { get; init; }
         public IReadOnlyList<string>? DropPartKinds { get; init; }
         public long TokensBefore { get; init; }

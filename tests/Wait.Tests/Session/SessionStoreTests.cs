@@ -510,20 +510,25 @@ public sealed class SessionStoreTests : IDisposable
     }
 
     [Fact]
-    public void Dispose_ThenAppend_ThrowsObjectDisposed()
+    public void Dispose_ThenAppend_IsIgnoredSafely()
     {
         var cwd = CreateCwd("proj-dispose");
         var sessionsRoot = Path.Combine(_root, "sessions");
         var store = SessionStore.Create(sessionsRoot, cwd);
+        var bytesBefore = File.ReadAllBytes(store.FilePath);
         store.Dispose();
-        Assert.Throws<ObjectDisposedException>(() => store.AppendUserMessage("nope"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendAssistantMessage("nope"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendToolResult("c", "t", "o"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendTitleChange("nope"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendModelChange("fake/test"));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendModelUsage("title", "fake/test", null, 1));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendReduction(new ReductionEntry("r", "shake", ["x"], null, null, null, 0, 0, 0)));
-        Assert.Throws<ObjectDisposedException>(() => store.AppendCompaction("s", 0, 0));
+        Assert.Equal(string.Empty, store.AppendUserMessage("nope"));
+        Assert.Equal(string.Empty, store.AppendAssistantMessage("nope"));
+        Assert.Equal(string.Empty, store.AppendToolResult("c", "t", "o"));
+        Assert.Equal(string.Empty, store.AppendTitleChange("nope"));
+        Assert.Equal(string.Empty, store.AppendModelChange("fake/test"));
+        Assert.Equal(string.Empty, store.AppendModelUsage("title", "fake/test", null, 1));
+        Assert.Equal(string.Empty, store.AppendReduction(new ReductionEntry("r", "shake", ["x"], null, null, null, 0, 0, 0)));
+        Assert.Equal(string.Empty, store.AppendCompaction("s", 0, 0));
+        Assert.Equal(string.Empty, store.AppendToolExecutionStart("c", "shell", 1));
+        Assert.Equal(string.Empty, store.AppendSessionExit("normal", "normal"));
+        Assert.Empty(store.Entries);
+        Assert.Equal(bytesBefore, File.ReadAllBytes(store.FilePath));
     }
 
     private static void AssertRawEqual(IReadOnlyList<ChatMessage> expected, IReadOnlyList<ChatMessage> actual)

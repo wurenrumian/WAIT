@@ -315,12 +315,14 @@ public static class SummaryBuilder
         var remaining = maxChars - marker.Length;
         if (remaining <= 0)
         {
-            return marker.Length <= maxChars ? marker : marker[..maxChars];
+            return marker.Length <= maxChars ? marker : SessionFormat.SafePrefix(marker, maxChars);
         }
 
         var ratio = double.IsNaN(headRatio) ? 0.6 : Math.Clamp(headRatio, 0.0, 1.0);
-        var head = (int)Math.Floor(remaining * ratio);
-        var tail = remaining - head;
+        var rawHead = (int)Math.Floor(remaining * ratio);
+        var tail = remaining - rawHead;
+        var head = SessionFormat.SafeCutEnd(text, rawHead);
+        var tailStart = SessionFormat.SafeTailStart(text, tail);
         var sb = new StringBuilder(maxChars);
         if (head > 0)
         {
@@ -328,9 +330,9 @@ public static class SummaryBuilder
         }
 
         sb.Append(marker);
-        if (tail > 0)
+        if (tailStart < text.Length)
         {
-            sb.Append(text, text.Length - tail, tail);
+            sb.Append(text, tailStart, text.Length - tailStart);
         }
 
         return sb.ToString();
@@ -576,7 +578,8 @@ public static class SummaryBuilder
         while (lo < hi)
         {
             var mid = lo + ((hi - lo + 1) / 2);
-            if (TokenEstimator.Estimate(block[..mid]) <= budget)
+            var safeMid = SessionFormat.SafeCutEnd(block, mid);
+            if (TokenEstimator.Estimate(block[..safeMid]) <= budget)
             {
                 lo = mid;
             }
@@ -586,6 +589,7 @@ public static class SummaryBuilder
             }
         }
 
+        lo = SessionFormat.SafeCutEnd(block, lo);
         return lo <= 0 ? TruncatedMarker : block[..lo] + marker;
     }
 
@@ -675,38 +679,13 @@ public static class SummaryBuilder
 
     private static string? ExtractToolPath(string? argumentsJson)
     {
-        if (string.IsNullOrWhiteSpace(argumentsJson))
+        if (!SessionFormat.TryExtractToolPath(argumentsJson, out var path) || path is null)
         {
             return null;
         }
 
-        try
-        {
-            using var doc = JsonDocument.Parse(argumentsJson);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            if (!doc.RootElement.TryGetProperty("path", out var pathElement)
-                || pathElement.ValueKind != JsonValueKind.String)
-            {
-                return null;
-            }
-
-            var path = pathElement.GetString();
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return null;
-            }
-
-            var normalized = NormalizePath(path);
-            return normalized.Length == 0 ? null : normalized;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
+        var normalized = NormalizePath(path);
+        return normalized.Length == 0 ? null : normalized;
     }
 
     private static string NormalizePath(string path)
