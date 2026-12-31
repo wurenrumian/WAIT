@@ -225,4 +225,56 @@ public sealed class AnthropicMessagesClientTests
             Assert.Equal("authentication_error", ex.ErrorCode);
         }
     }
+
+    [Fact]
+    public async Task RedactedThinking_IsReplayedOnNextTurn()
+    {
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        using var router = new ModelRouter(handler);
+        const string redacted = "{\"type\":\"redacted_thinking\",\"data\":\"ENCRYPTED_BLOB\"}";
+        var messages = new List<ChatMessage>
+        {
+            ProviderFixtures.User("secret question"),
+            ProviderFixtures.Assistant(
+                new ThinkingPart(string.Empty, EncryptedData: redacted),
+                new TextPart("answer")),
+        };
+        var request = ProviderFixtures.Request(
+            "anthropic-messages",
+            messages,
+            systemPrompt: string.Empty,
+            provider: ProviderFixtures.Provider("anthropic-messages", auth: null, apiKey: "sk-ant"));
+
+        await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var outbound = handler.Requests[0].Json().GetProperty("messages");
+        var assistantBlocks = outbound[1].GetProperty("content");
+        Assert.Equal("redacted_thinking", assistantBlocks[0].GetProperty("type").GetString());
+        Assert.Equal("ENCRYPTED_BLOB", assistantBlocks[0].GetProperty("data").GetString());
+        Assert.Equal("answer", assistantBlocks[1].GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task ToolCallEndEvent_PrecedesCompletedEvent()
+    {
+        var builder = new StringBuilder();
+        builder.Append(SseEvent("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_9\",\"name\":\"read\",\"input\":{}}}"));
+        builder.Append(SseEvent("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}"));
+        builder.Append(SseEvent("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}"));
+        builder.Append(SseEvent("message_stop", "{\"type\":\"message_stop\"}"));
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(builder.ToString()));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "anthropic-messages",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("anthropic-messages", auth: null, apiKey: "sk-ant"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var endIndex = events.FindIndex(e => e is ToolCallEndEvent);
+        var completedIndex = events.FindIndex(e => e is CompletedEvent);
+        Assert.True(endIndex >= 0);
+        Assert.True(completedIndex > endIndex);
+        Assert.Single(events.OfType<ToolCallEndEvent>());
+    }
 }

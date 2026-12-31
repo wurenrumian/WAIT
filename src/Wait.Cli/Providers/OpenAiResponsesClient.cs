@@ -17,9 +17,11 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
 
         var apiKey = ProviderHttp.ResolveApiKey(request, ProviderHttp.OpenAiResponsesApi);
         var baseUrl = ProviderHttp.ResolveBaseUrl(request.Provider, ProviderHttp.DefaultOpenAiBaseUrl);
-        var uri = new Uri(baseUrl + "/responses");
-        using var message = ProviderHttp.CreateRequest(
+        var uri = ProviderHttp.ParseUri(baseUrl + "/responses");
+        using var response = await ProviderHttp.SendAsync(
+            _http,
             request,
+            apiKey,
             uri,
             writer => WriteRequestBody(writer, request),
             (req, content) =>
@@ -28,10 +30,9 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
                 {
                     ProviderHttp.SetHeader(req, content, "Authorization", "Bearer " + apiKey);
                 }
-            });
-
-        using var response = await ProviderHttp.SendAsync(_http, message, ct).ConfigureAwait(false);
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
 
         var providerLabel = ProviderHttp.ProviderLabel(request);
         var reader = new SseReader(stream);
@@ -412,31 +413,20 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
 
         if (response.TryGetProperty("output", out var output) && output.ValueKind == JsonValueKind.Array)
         {
-            var position = 0;
             foreach (var item in output.EnumerateArray())
             {
-                var index = position++;
                 if (item.ValueKind != JsonValueKind.Object)
                 {
                     continue;
                 }
 
+                var index = ResolveItemIndex(root, item, state);
                 var itemType = ProviderHttp.TryGetString(item, "type");
                 if (itemType == "function_call")
                 {
                     state.HasToolCall = true;
                     var tool = GetOrCreateTool(state, index);
-                    if (index >= state.NextIndex)
-                    {
-                        state.NextIndex = index + 1;
-                    }
-
                     var itemId = ProviderHttp.TryGetString(item, "id");
-                    if (!string.IsNullOrEmpty(itemId))
-                    {
-                        state.ItemToIndex[itemId] = index;
-                    }
-
                     var callId = ProviderHttp.TryGetString(item, "call_id") ?? itemId;
                     if (!string.IsNullOrEmpty(callId))
                     {
@@ -755,7 +745,34 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
         writer.WriteStartObject();
         writer.WriteString("type", "function_call_output");
         writer.WriteString("call_id", result.CallId);
-        writer.WriteString("output", result.Content ?? string.Empty);
+        if (result.Images is { Count: > 0 })
+        {
+            writer.WritePropertyName("output");
+            writer.WriteStartArray();
+            var text = ProviderHttp.ToolResultText(result);
+            if (text.Length > 0)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("type", "input_text");
+                writer.WriteString("text", text);
+                writer.WriteEndObject();
+            }
+
+            foreach (var image in result.Images)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("type", "input_image");
+                writer.WriteString("image_url", ProviderHttp.DataUrl(image));
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+        }
+        else
+        {
+            writer.WriteString("output", ProviderHttp.ToolResultText(result));
+        }
+
         writer.WriteEndObject();
     }
 
