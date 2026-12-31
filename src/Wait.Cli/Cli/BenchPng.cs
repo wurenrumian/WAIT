@@ -32,31 +32,31 @@ internal static class BenchPng
             red[x] = (byte)((x * 255) / maxX);
         }
 
-        byte[] compressed;
-        using (var compressedStream = new MemoryStream())
+        using var compressedStream = new MemoryStream();
+        using (var zlib = new ZLibStream(compressedStream, CompressionLevel.Fastest, leaveOpen: true))
         {
-            using (var zlib = new ZLibStream(compressedStream, CompressionLevel.Fastest, leaveOpen: true))
+            var row = new byte[1 + (width * 3)];
+            var maxY = Math.Max(1, height - 1);
+            var blueSeed = seed * 37;
+            for (var y = 0; y < height; y++)
             {
-                var row = new byte[1 + (width * 3)];
-                var maxY = Math.Max(1, height - 1);
-                var blueSeed = seed * 37;
-                for (var y = 0; y < height; y++)
+                var offset = 0;
+                row[offset++] = 0; // filter type: None
+                var green = (byte)((y * 255) / maxY);
+                for (var x = 0; x < width; x++)
                 {
-                    var offset = 0;
-                    row[offset++] = 0; // filter type: None
-                    var green = (byte)((y * 255) / maxY);
-                    for (var x = 0; x < width; x++)
-                    {
-                        row[offset++] = red[x];
-                        row[offset++] = green;
-                        row[offset++] = (byte)((x + y + blueSeed) & 0xFF);
-                    }
-
-                    zlib.Write(row, 0, row.Length);
+                    row[offset++] = red[x];
+                    row[offset++] = green;
+                    row[offset++] = (byte)((x + y + blueSeed) & 0xFF);
                 }
-            }
 
-            compressed = compressedStream.ToArray();
+                zlib.Write(row, 0, row.Length);
+            }
+        }
+
+        if (!compressedStream.TryGetBuffer(out var compressed))
+        {
+            throw new InvalidOperationException("Compressed PNG buffer is not accessible.");
         }
 
         using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -72,7 +72,7 @@ internal static class BenchPng
         ihdr[12] = 0; // interlace
 
         WriteChunk(fs, "IHDR"u8, ihdr);
-        WriteChunk(fs, "IDAT"u8, compressed);
+        WriteChunk(fs, "IDAT"u8, compressed.AsSpan());
         WriteChunk(fs, "IEND"u8, ReadOnlySpan<byte>.Empty);
     }
 

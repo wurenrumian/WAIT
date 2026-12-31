@@ -12,7 +12,56 @@ public sealed class Win32AtomicFileStore : IAtomicFileStore
 
     public void WriteAllText(string path, string content)
     {
-        WriteAllBytes(path, Utf8NoBom.GetBytes(content));
+        WriteAtomic(path, stream =>
+        {
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 4096, leaveOpen: true);
+            writer.Write(content);
+            writer.Flush();
+        });
+    }
+
+    private static void WriteAtomic(string path, Action<FileStream> write)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempPath = $"{fullPath}.tmp-{Guid.NewGuid():N}";
+        try
+        {
+            using (var stream = new FileStream(
+                       tempPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None,
+                       bufferSize: 4096,
+                       FileOptions.WriteThrough))
+            {
+                write(stream);
+                stream.Flush(flushToDisk: true);
+            }
+
+            MoveWithRetry(tempPath, fullPath);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best effort cleanup of temp file.
+            }
+
+            throw;
+        }
     }
 
     public void WriteAllBytes(string path, ReadOnlySpan<byte> content)

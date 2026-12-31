@@ -67,7 +67,13 @@ public sealed record GrepMatch(string Path, int LineNumber, string Line);
 
 public interface ISearchEngine
 {
-    IReadOnlyList<string> Glob(string root, string pattern, int maxResults = 300, bool includeHidden = false);
+    IReadOnlyList<string> Glob(
+        string root,
+        string pattern,
+        int maxResults = 300,
+        bool includeHidden = false,
+        CancellationToken ct = default);
+
     IReadOnlyList<GrepMatch> Grep(
         string root,
         string pattern,
@@ -75,5 +81,6 @@ public interface ISearchEngine
         bool isRegex,
         bool caseSensitive,
         int contextLines,
-        int maxResults = 300);
+        int maxResults = 300,
+        CancellationToken ct = default);
 }

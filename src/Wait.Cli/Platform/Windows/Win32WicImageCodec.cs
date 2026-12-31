@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace Wait.Cli.Platform.Windows;
@@ -6,9 +7,11 @@ namespace Wait.Cli.Platform.Windows;
 /// WIC-backed image codec (Windows Imaging Component). Decodes the first frame, scales with
 /// high-quality cubic interpolation, flattens alpha onto white, and re-encodes as JPEG while
 /// stepping quality and (when required) dimensions until the result fits maxBytes.
-/// No unsafe code and no reflection: COM is invoked through manually indexed vtables.
+/// The source frame is decoded once and each size tier is scaled once, reusing a pooled pixel
+/// buffer across quality steps. COM is invoked through raw vtables and unmanaged function
+/// pointers (no managed delegates, no reflection).
 /// </summary>
-public sealed class Win32WicImageCodec : IImageCodec
+public sealed unsafe class Win32WicImageCodec : IImageCodec
 {
     private const int MinDimension = 256;
     private static readonly int[] Qualities = { 85, 60, 40 };
@@ -22,6 +25,11 @@ public sealed class Win32WicImageCodec : IImageCodec
     private static readonly IntPtr JpegFormatPtr = AllocGuid(ContainerFormatJpeg);
     private static readonly IntPtr Pixel24BgrPtr = AllocGuid(PixelFormat24BppBgr);
     private static readonly IntPtr Pixel32BgraPtr = AllocGuid(PixelFormat32BppBgra);
+
+    // Per-call work counters observable by tests (guards against per-quality re-decode regressions).
+    internal static int LastResizeDecodeCount;
+    internal static int LastResizeScaleCount;
+    internal static int LastResizeEncodeCount;
 
     public ResizedImage ResizeToFit(byte[] source, string sourceMime, int maxDimension, int maxBytes)
     {
@@ -40,34 +48,63 @@ public sealed class Win32WicImageCodec : IImageCodec
             maxBytes = 524288;
         }
 
+        LastResizeDecodeCount = 0;
+        LastResizeScaleCount = 0;
+        LastResizeEncodeCount = 0;
+
         var comInitialized = EnterCom();
         var factory = IntPtr.Zero;
+        var sourceHandle = default(GCHandle);
+        var hasSource = false;
+        var stream = IntPtr.Zero;
+        var decoder = IntPtr.Zero;
+        var frame = IntPtr.Zero;
         try
         {
             factory = CreateFactory();
-            var (sourceWidth, sourceHeight) = GetDimensionsWithFactory(factory, source);
-            if (sourceWidth <= 0 || sourceHeight <= 0)
+            sourceHandle = GCHandle.Alloc(source, GCHandleType.Pinned);
+            hasSource = true;
+            frame = OpenFrame(
+                factory,
+                sourceHandle.AddrOfPinnedObject(),
+                source.Length,
+                out stream,
+                out decoder);
+            LastResizeDecodeCount = 1;
+
+            GetFrameSize(frame, out var sourceWidth, out var sourceHeight);
+            if (sourceWidth == 0 || sourceHeight == 0)
             {
                 throw new InvalidOperationException("Image has invalid dimensions.");
             }
 
-            var (width, height) = FitWithin(sourceWidth, sourceHeight, maxDimension);
+            var (width, height) = FitWithin((int)sourceWidth, (int)sourceHeight, maxDimension);
             byte[]? last = null;
             var lastWidth = width;
             var lastHeight = height;
 
             while (true)
             {
-                foreach (var quality in Qualities)
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(checked(width * height * 4));
+                try
                 {
-                    var encoded = EncodeJpeg(factory, source, width, height, quality);
-                    last = encoded;
-                    lastWidth = width;
-                    lastHeight = height;
-                    if (encoded.Length <= maxBytes)
+                    var bgrLength = DecodeScaledBgr(factory, frame, width, height, buffer);
+                    foreach (var quality in Qualities)
                     {
-                        return new ResizedImage("image/jpeg", encoded, width, height);
+                        var encoded = EncodeJpegFromBgr(factory, buffer, width, height, bgrLength, quality);
+                        LastResizeEncodeCount++;
+                        last = encoded;
+                        lastWidth = width;
+                        lastHeight = height;
+                        if (encoded.Length <= maxBytes)
+                        {
+                            return new ResizedImage("image/jpeg", encoded, width, height);
+                        }
                     }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
 
                 if (Math.Max(width, height) <= MinDimension)
@@ -104,6 +141,14 @@ public sealed class Win32WicImageCodec : IImageCodec
         }
         finally
         {
+            Release(frame);
+            Release(decoder);
+            Release(stream);
+            if (hasSource)
+            {
+                sourceHandle.Free();
+            }
+
             Release(factory);
             if (comInitialized)
             {
@@ -121,13 +166,35 @@ public sealed class Win32WicImageCodec : IImageCodec
 
         var comInitialized = EnterCom();
         var factory = IntPtr.Zero;
+        var sourceHandle = default(GCHandle);
+        var hasSource = false;
+        var stream = IntPtr.Zero;
+        var decoder = IntPtr.Zero;
+        var frame = IntPtr.Zero;
         try
         {
             factory = CreateFactory();
-            return GetDimensionsWithFactory(factory, source);
+            sourceHandle = GCHandle.Alloc(source, GCHandleType.Pinned);
+            hasSource = true;
+            frame = OpenFrame(
+                factory,
+                sourceHandle.AddrOfPinnedObject(),
+                source.Length,
+                out stream,
+                out decoder);
+            GetFrameSize(frame, out var width, out var height);
+            return ((int)width, (int)height);
         }
         finally
         {
+            Release(frame);
+            Release(decoder);
+            Release(stream);
+            if (hasSource)
+            {
+                sourceHandle.Free();
+            }
+
             Release(factory);
             if (comInitialized)
             {
@@ -155,185 +222,208 @@ public sealed class Win32WicImageCodec : IImageCodec
         }
     }
 
-    private static (int Width, int Height) GetDimensionsWithFactory(IntPtr factory, byte[] source)
+    private static IntPtr OpenFrame(
+        IntPtr factory,
+        IntPtr sourcePtr,
+        int sourceLength,
+        out IntPtr stream,
+        out IntPtr decoder)
     {
-        var sourceHandle = GCHandle.Alloc(source, GCHandleType.Pinned);
-        var stream = IntPtr.Zero;
-        var decoder = IntPtr.Zero;
+        stream = IntPtr.Zero;
+        decoder = IntPtr.Zero;
+        var localStream = IntPtr.Zero;
+        var localDecoder = IntPtr.Zero;
         var frame = IntPtr.Zero;
         try
         {
-            var sourcePtr = sourceHandle.AddrOfPinnedObject();
-            var hr = GetFn<CreateStreamFn>(factory, 14)(factory, out stream);
+            var hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)GetFnPtr(factory, 14))(factory, &localStream);
             CheckHr(hr, "CreateStream");
-            hr = GetFn<StreamInitializeFromMemoryFn>(stream, 16)(stream, sourcePtr, (uint)source.Length);
+            stream = localStream;
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)GetFnPtr(localStream, 16))(localStream, sourcePtr, (uint)sourceLength);
             CheckHr(hr, "IWICStream.InitializeFromMemory");
-            hr = GetFn<CreateDecoderFromStreamFn>(factory, 4)(factory, stream, IntPtr.Zero, 0, out decoder);
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int, IntPtr*, int>)GetFnPtr(factory, 4))(
+                factory,
+                localStream,
+                IntPtr.Zero,
+                0,
+                &localDecoder);
             CheckHr(hr, "CreateDecoderFromStream");
-            hr = GetFn<DecoderGetFrameFn>(decoder, 13)(decoder, 0, out frame);
+            decoder = localDecoder;
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)GetFnPtr(localDecoder, 13))(localDecoder, 0, &frame);
             CheckHr(hr, "IWICBitmapDecoder.GetFrame");
-            hr = GetFn<SourceGetSizeFn>(frame, 3)(frame, out var width, out var height);
-            CheckHr(hr, "IWICBitmapSource.GetSize");
-            return ((int)width, (int)height);
+            return frame;
         }
-        finally
+        catch
         {
-            Release(frame);
-            Release(decoder);
-            Release(stream);
-            sourceHandle.Free();
+            Release(localDecoder);
+            Release(localStream);
+            decoder = IntPtr.Zero;
+            stream = IntPtr.Zero;
+            throw;
         }
     }
 
-    private static byte[] EncodeJpeg(IntPtr factory, byte[] source, int width, int height, int quality)
+    private static void GetFrameSize(IntPtr frame, out uint width, out uint height)
     {
-        var bgr = DecodeScaledBgr(factory, source, width, height);
+        uint localWidth = 0;
+        uint localHeight = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint*, uint*, int>)GetFnPtr(frame, 3))(frame, &localWidth, &localHeight);
+        CheckHr(hr, "IWICBitmapSource.GetSize");
+        width = localWidth;
+        height = localHeight;
+    }
 
-        var pixelHandle = GCHandle.Alloc(bgr, GCHandleType.Pinned);
-        var formatSeed = PixelFormat24BppBgr;
-        var formatHandle = GCHandle.Alloc(formatSeed, GCHandleType.Pinned);
-
+    private static byte[] EncodeJpegFromBgr(
+        IntPtr factory,
+        byte[] bgr,
+        int width,
+        int height,
+        int bgrLength,
+        int quality)
+    {
         var bitmap = IntPtr.Zero;
         var stream = IntPtr.Zero;
         var encoder = IntPtr.Zero;
         var frameEncode = IntPtr.Zero;
         var propBag = IntPtr.Zero;
         var namePtr = IntPtr.Zero;
-        try
+        fixed (byte* pixels = bgr)
         {
-            var hr = GetFn<CreateBitmapFromMemoryFn>(factory, 20)(
-                factory,
-                (uint)width,
-                (uint)height,
-                Pixel24BgrPtr,
-                (uint)(width * 3),
-                (uint)bgr.Length,
-                pixelHandle.AddrOfPinnedObject(),
-                out bitmap);
-            CheckHr(hr, "CreateBitmapFromMemory");
-
-            hr = CreateStreamOnHGlobal(IntPtr.Zero, 1 /* fDeleteOnRelease */, out stream);
-            CheckHr(hr, "CreateStreamOnHGlobal");
-
-            hr = GetFn<CreateEncoderFn>(factory, 8)(factory, JpegFormatPtr, IntPtr.Zero, out encoder);
-            CheckHr(hr, "CreateEncoder");
-            hr = GetFn<EncoderInitializeFn>(encoder, 3)(encoder, stream, 2 /* WICBitmapEncoderNoCache */);
-            CheckHr(hr, "IWICBitmapEncoder.Initialize");
-            hr = GetFn<EncoderCreateNewFrameFn>(encoder, 10)(encoder, out frameEncode, out propBag);
-            CheckHr(hr, "IWICBitmapEncoder.CreateNewFrame");
-
-            if (propBag != IntPtr.Zero)
-            {
-                namePtr = Marshal.StringToHGlobalUni("ImageQuality");
-                var bag = new PropBag2 { pstrName = namePtr, vt = 0 };
-                var variant = new Variant
-                {
-                    vt = 4, // VT_R4
-                    data = BitConverter.SingleToUInt32Bits(quality / 100f),
-                };
-                try
-                {
-                    GetFn<PropBagWriteFn>(propBag, 4)(propBag, 1, ref bag, ref variant);
-                }
-                catch
-                {
-                    // Quality property is best effort; WIC default quality applies if unsupported.
-                }
-            }
-
-            hr = GetFn<FrameEncodeInitializeFn>(frameEncode, 3)(frameEncode, propBag);
-            CheckHr(hr, "IWICBitmapFrameEncode.Initialize");
-            hr = GetFn<FrameEncodeSetSizeFn>(frameEncode, 4)(frameEncode, (uint)width, (uint)height);
-            CheckHr(hr, "IWICBitmapFrameEncode.SetSize");
-            hr = GetFn<FrameEncodeSetResolutionFn>(frameEncode, 5)(frameEncode, 96.0, 96.0);
-            CheckHr(hr, "IWICBitmapFrameEncode.SetResolution");
-            hr = GetFn<FrameEncodeSetPixelFormatFn>(frameEncode, 6)(frameEncode, formatHandle.AddrOfPinnedObject());
-            CheckHr(hr, "IWICBitmapFrameEncode.SetPixelFormat");
-            hr = GetFn<FrameEncodeWriteSourceFn>(frameEncode, 11)(frameEncode, bitmap, IntPtr.Zero);
-            CheckHr(hr, "IWICBitmapFrameEncode.WriteSource");
-            hr = GetFn<FrameEncodeCommitFn>(frameEncode, 12)(frameEncode);
-            CheckHr(hr, "IWICBitmapFrameEncode.Commit");
-            hr = GetFn<EncoderCommitFn>(encoder, 11)(encoder);
-            CheckHr(hr, "IWICBitmapEncoder.Commit");
-
-            hr = GetFn<StreamSeekFn>(stream, 5)(stream, 0, 2 /* STREAM_SEEK_END */, out var length);
-            CheckHr(hr, "IStream.Seek(END)");
-            if (length <= 0)
-            {
-                return Array.Empty<byte>();
-            }
-
-            hr = GetFn<StreamSeekFn>(stream, 5)(stream, 0, 0 /* STREAM_SEEK_SET */, out _);
-            CheckHr(hr, "IStream.Seek(SET)");
-            var result = new byte[(int)length];
-            var resultHandle = GCHandle.Alloc(result, GCHandleType.Pinned);
             try
             {
-                hr = GetFn<StreamReadFn>(stream, 3)(
-                    stream,
-                    resultHandle.AddrOfPinnedObject(),
-                    (uint)result.Length,
-                    out var read);
-                CheckHr(hr, "IStream.Read");
-                if (read < result.Length)
+                var hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr, uint, uint, IntPtr, IntPtr*, int>)GetFnPtr(factory, 20))(
+                    factory,
+                    (uint)width,
+                    (uint)height,
+                    Pixel24BgrPtr,
+                    (uint)checked(width * 3),
+                    (uint)bgrLength,
+                    (IntPtr)pixels,
+                    &bitmap);
+                CheckHr(hr, "CreateBitmapFromMemory");
+
+                hr = CreateStreamOnHGlobal(IntPtr.Zero, 1 /* fDeleteOnRelease */, out stream);
+                CheckHr(hr, "CreateStreamOnHGlobal");
+
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)GetFnPtr(factory, 8))(
+                    factory,
+                    JpegFormatPtr,
+                    IntPtr.Zero,
+                    &encoder);
+                CheckHr(hr, "CreateEncoder");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int, int>)GetFnPtr(encoder, 3))(encoder, stream, 2 /* WICBitmapEncoderNoCache */);
+                CheckHr(hr, "IWICBitmapEncoder.Initialize");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, IntPtr*, int>)GetFnPtr(encoder, 10))(encoder, &frameEncode, &propBag);
+                CheckHr(hr, "IWICBitmapEncoder.CreateNewFrame");
+
+                if (propBag != IntPtr.Zero)
                 {
-                    Array.Resize(ref result, (int)read);
+                    namePtr = Marshal.StringToHGlobalUni("ImageQuality");
+                    var bag = new PropBag2 { pstrName = namePtr, vt = 0 };
+                    var variant = new Variant
+                    {
+                        vt = 4, // VT_R4
+                        data = BitConverter.SingleToUInt32Bits(quality / 100f),
+                    };
+                    try
+                    {
+                        ((delegate* unmanaged[Stdcall]<IntPtr, uint, PropBag2*, Variant*, int>)GetFnPtr(propBag, 4))(propBag, 1, &bag, &variant);
+                    }
+                    catch
+                    {
+                        // Quality property is best effort; WIC default quality applies if unsupported.
+                    }
                 }
+
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)GetFnPtr(frameEncode, 3))(frameEncode, propBag);
+                CheckHr(hr, "IWICBitmapFrameEncode.Initialize");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)GetFnPtr(frameEncode, 4))(frameEncode, (uint)width, (uint)height);
+                CheckHr(hr, "IWICBitmapFrameEncode.SetSize");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, double, double, int>)GetFnPtr(frameEncode, 5))(frameEncode, 96.0, 96.0);
+                CheckHr(hr, "IWICBitmapFrameEncode.SetResolution");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)GetFnPtr(frameEncode, 6))(frameEncode, Pixel24BgrPtr);
+                CheckHr(hr, "IWICBitmapFrameEncode.SetPixelFormat");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)GetFnPtr(frameEncode, 11))(frameEncode, bitmap, IntPtr.Zero);
+                CheckHr(hr, "IWICBitmapFrameEncode.WriteSource");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, int>)GetFnPtr(frameEncode, 12))(frameEncode);
+                CheckHr(hr, "IWICBitmapFrameEncode.Commit");
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, int>)GetFnPtr(encoder, 11))(encoder);
+                CheckHr(hr, "IWICBitmapEncoder.Commit");
+
+                long length;
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, long, uint, long*, int>)GetFnPtr(stream, 5))(stream, 0, 2 /* STREAM_SEEK_END */, &length);
+                CheckHr(hr, "IStream.Seek(END)");
+                if (length <= 0)
+                {
+                    return Array.Empty<byte>();
+                }
+
+                if (length > int.MaxValue)
+                {
+                    throw new InvalidOperationException("Encoded image is too large.");
+                }
+
+                long newPosition = 0;
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, long, uint, long*, int>)GetFnPtr(stream, 5))(stream, 0, 0 /* STREAM_SEEK_SET */, &newPosition);
+                CheckHr(hr, "IStream.Seek(SET)");
+                var result = new byte[(int)length];
+                fixed (byte* resultPtr = result)
+                {
+                    uint read;
+                    hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int>)GetFnPtr(stream, 3))(
+                        stream,
+                        (IntPtr)resultPtr,
+                        (uint)result.Length,
+                        &read);
+                    CheckHr(hr, "IStream.Read");
+                    if (read < result.Length)
+                    {
+                        Array.Resize(ref result, (int)read);
+                    }
+                }
+
+                return result;
             }
             finally
             {
-                resultHandle.Free();
-            }
+                if (namePtr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(namePtr);
+                }
 
-            return result;
-        }
-        finally
-        {
-            if (namePtr != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(namePtr);
+                Release(frameEncode);
+                Release(propBag);
+                Release(encoder);
+                Release(stream);
+                Release(bitmap);
             }
-
-            Release(frameEncode);
-            Release(propBag);
-            Release(encoder);
-            Release(stream);
-            Release(bitmap);
-            formatHandle.Free();
-            pixelHandle.Free();
         }
     }
 
-    private static byte[] DecodeScaledBgr(IntPtr factory, byte[] source, int width, int height)
+    /// <summary>
+    /// Scales the already-open source frame to width x height, converts to BGRA into the pooled
+    /// buffer, then compacts BGRA to BGR in place (alpha flattened onto white). Returns the BGR
+    /// byte length; the caller reuses the same buffer for every quality step.
+    /// </summary>
+    private static int DecodeScaledBgr(IntPtr factory, IntPtr frame, int width, int height, byte[] buffer)
     {
-        var sourceHandle = GCHandle.Alloc(source, GCHandleType.Pinned);
-        var pixelHandle = default(GCHandle);
-        var hasPixels = false;
-        var stream = IntPtr.Zero;
-        var decoder = IntPtr.Zero;
-        var frame = IntPtr.Zero;
         var scaler = IntPtr.Zero;
         var converter = IntPtr.Zero;
         try
         {
-            var sourcePtr = sourceHandle.AddrOfPinnedObject();
-            var hr = GetFn<CreateStreamFn>(factory, 14)(factory, out stream);
-            CheckHr(hr, "CreateStream");
-            hr = GetFn<StreamInitializeFromMemoryFn>(stream, 16)(stream, sourcePtr, (uint)source.Length);
-            CheckHr(hr, "IWICStream.InitializeFromMemory");
-            hr = GetFn<CreateDecoderFromStreamFn>(factory, 4)(factory, stream, IntPtr.Zero, 0, out decoder);
-            CheckHr(hr, "CreateDecoderFromStream");
-            hr = GetFn<DecoderGetFrameFn>(decoder, 13)(decoder, 0, out frame);
-            CheckHr(hr, "IWICBitmapDecoder.GetFrame");
-
-            hr = GetFn<CreateBitmapScalerFn>(factory, 11)(factory, out scaler);
+            var hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)GetFnPtr(factory, 11))(factory, &scaler);
             CheckHr(hr, "CreateBitmapScaler");
-            hr = GetFn<ScalerInitializeFn>(scaler, 8)(scaler, frame, (uint)width, (uint)height, 4 /* HighQualityCubic */);
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, int, int>)GetFnPtr(scaler, 8))(
+                scaler,
+                frame,
+                (uint)width,
+                (uint)height,
+                4 /* HighQualityCubic */);
             CheckHr(hr, "IWICBitmapScaler.Initialize");
 
-            hr = GetFn<CreateFormatConverterFn>(factory, 10)(factory, out converter);
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)GetFnPtr(factory, 10))(factory, &converter);
             CheckHr(hr, "CreateFormatConverter");
-            hr = GetFn<ConverterInitializeFn>(converter, 8)(
+            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int, IntPtr, double, int, int>)GetFnPtr(converter, 8))(
                 converter,
                 scaler,
                 Pixel32BgraPtr,
@@ -343,60 +433,52 @@ public sealed class Win32WicImageCodec : IImageCodec
                 0 /* WICBitmapPaletteTypeCustom */);
             CheckHr(hr, "IWICFormatConverter.Initialize");
 
-            var bgra = new byte[checked(width * height * 4)];
-            pixelHandle = GCHandle.Alloc(bgra, GCHandleType.Pinned);
-            hasPixels = true;
-            hr = GetFn<SourceCopyPixelsFn>(converter, 7)(
-                converter,
-                IntPtr.Zero,
-                (uint)(width * 4),
-                (uint)bgra.Length,
-                pixelHandle.AddrOfPinnedObject());
-            CheckHr(hr, "IWICBitmapSource.CopyPixels");
-
-            var bgr = new byte[checked(width * height * 3)];
-            var src = 0;
-            var dst = 0;
-            var count = width * height;
-            for (var i = 0; i < count; i++)
+            var pixelCount = checked(width * height);
+            var byteCount = checked(pixelCount * 4);
+            fixed (byte* pixels = buffer)
             {
-                var b = bgra[src];
-                var g = bgra[src + 1];
-                var r = bgra[src + 2];
-                var a = bgra[src + 3];
-                src += 4;
-                if (a == 255)
-                {
-                    bgr[dst] = b;
-                    bgr[dst + 1] = g;
-                    bgr[dst + 2] = r;
-                }
-                else
-                {
-                    var inv = 255 - a;
-                    bgr[dst] = (byte)((b * a + 255 * inv + 127) / 255);
-                    bgr[dst + 1] = (byte)((g * a + 255 * inv + 127) / 255);
-                    bgr[dst + 2] = (byte)((r * a + 255 * inv + 127) / 255);
-                }
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, IntPtr, int>)GetFnPtr(converter, 7))(
+                    converter,
+                    IntPtr.Zero,
+                    (uint)checked(width * 4),
+                    (uint)byteCount,
+                    (IntPtr)pixels);
+                CheckHr(hr, "IWICBitmapSource.CopyPixels");
 
-                dst += 3;
+                var src = 0;
+                var dst = 0;
+                for (var i = 0; i < pixelCount; i++)
+                {
+                    var b = pixels[src];
+                    var g = pixels[src + 1];
+                    var r = pixels[src + 2];
+                    var a = pixels[src + 3];
+                    src += 4;
+                    if (a == 255)
+                    {
+                        pixels[dst] = b;
+                        pixels[dst + 1] = g;
+                        pixels[dst + 2] = r;
+                    }
+                    else
+                    {
+                        var inv = 255 - a;
+                        pixels[dst] = (byte)((b * a + 255 * inv + 127) / 255);
+                        pixels[dst + 1] = (byte)((g * a + 255 * inv + 127) / 255);
+                        pixels[dst + 2] = (byte)((r * a + 255 * inv + 127) / 255);
+                    }
+
+                    dst += 3;
+                }
             }
 
-            return bgr;
+            LastResizeScaleCount++;
+            return checked(pixelCount * 3);
         }
         finally
         {
-            if (hasPixels)
-            {
-                pixelHandle.Free();
-            }
-
             Release(converter);
             Release(scaler);
-            Release(frame);
-            Release(decoder);
-            Release(stream);
-            sourceHandle.Free();
         }
     }
 
@@ -439,7 +521,7 @@ public sealed class Win32WicImageCodec : IImageCodec
 
         try
         {
-            GetFn<ComReleaseFn>(comObject, 2)(comObject);
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint>)GetFnPtr(comObject, 2))(comObject);
         }
         catch
         {
@@ -447,12 +529,10 @@ public sealed class Win32WicImageCodec : IImageCodec
         }
     }
 
-    private static T GetFn<T>(IntPtr comObject, int slot)
-        where T : Delegate
+    private static void* GetFnPtr(IntPtr comObject, int slot)
     {
-        var vtbl = Marshal.ReadIntPtr(comObject);
-        var fn = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
-        return Marshal.GetDelegateForFunctionPointer<T>(fn);
+        var vtbl = *(IntPtr*)comObject;
+        return (void*)(*(IntPtr*)((byte*)vtbl + (slot * IntPtr.Size)));
     }
 
     private static IntPtr AllocGuid(Guid value)
@@ -479,101 +559,6 @@ public sealed class Win32WicImageCodec : IImageCodec
 
     [DllImport("ole32.dll", ExactSpelling = true)]
     private static extern int CreateStreamOnHGlobal(IntPtr hGlobal, int fDeleteOnRelease, out IntPtr ppstm);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint ComReleaseFn(IntPtr self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateStreamFn(IntPtr self, out IntPtr stream);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateDecoderFromStreamFn(
-        IntPtr self,
-        IntPtr stream,
-        IntPtr vendor,
-        int metadataOptions,
-        out IntPtr decoder);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateEncoderFn(IntPtr self, IntPtr containerFormat, IntPtr vendor, out IntPtr encoder);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateFormatConverterFn(IntPtr self, out IntPtr converter);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateBitmapScalerFn(IntPtr self, out IntPtr scaler);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateBitmapFromMemoryFn(
-        IntPtr self,
-        uint width,
-        uint height,
-        IntPtr pixelFormat,
-        uint stride,
-        uint bufferSize,
-        IntPtr buffer,
-        out IntPtr bitmap);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int StreamInitializeFromMemoryFn(IntPtr self, IntPtr buffer, uint size);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int StreamReadFn(IntPtr self, IntPtr buffer, uint count, out uint bytesRead);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int StreamSeekFn(IntPtr self, long move, uint origin, out long newPosition);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int DecoderGetFrameFn(IntPtr self, uint index, out IntPtr frame);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int SourceGetSizeFn(IntPtr self, out uint width, out uint height);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int SourceCopyPixelsFn(IntPtr self, IntPtr rect, uint stride, uint bufferSize, IntPtr buffer);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ScalerInitializeFn(IntPtr self, IntPtr source, uint width, uint height, int mode);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ConverterInitializeFn(
-        IntPtr self,
-        IntPtr source,
-        IntPtr destinationFormat,
-        int dither,
-        IntPtr palette,
-        double alphaThresholdPercent,
-        int paletteTranslate);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int EncoderInitializeFn(IntPtr self, IntPtr stream, int cacheOption);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int EncoderCreateNewFrameFn(IntPtr self, out IntPtr frameEncode, out IntPtr propBag);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int EncoderCommitFn(IntPtr self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeInitializeFn(IntPtr self, IntPtr propBag);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeSetSizeFn(IntPtr self, uint width, uint height);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeSetResolutionFn(IntPtr self, double dpiX, double dpiY);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeSetPixelFormatFn(IntPtr self, IntPtr pixelFormat);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeWriteSourceFn(IntPtr self, IntPtr source, IntPtr rect);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FrameEncodeCommitFn(IntPtr self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int PropBagWriteFn(IntPtr self, uint count, ref PropBag2 bag, ref Variant value);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PropBag2

@@ -155,6 +155,52 @@ public sealed class ManagedSearchEngineTests
     }
 
     [Fact]
+    public void Grep_LargeFile_FirstFiveMatches_AllocatesUnderTwoMegabytes()
+    {
+        using var temp = new TempDirectory("w8-grep-alloc-");
+        var line = new string('a', 62) + "\n";
+
+        // Streaming scan target: near the 5 MiB per-file grep cap, five matches at the very end.
+        var scan = new StringBuilder(5 * 1024 * 1024);
+        while (scan.Length < (5 * 1024 * 1024) - 512)
+        {
+            scan.Append(line);
+        }
+
+        for (var i = 0; i < 5; i++)
+        {
+            scan.Append("needle ").Append(line);
+        }
+
+        WriteFile(temp.Root, "a-scan.txt", scan.ToString());
+
+        // Oversized file above the 5 MiB grep cap: skipped without reading (existing behavior).
+        var huge = new StringBuilder(10 * 1024 * 1024);
+        while (huge.Length < 10 * 1024 * 1024)
+        {
+            huge.Append("needle ").Append(line);
+        }
+
+        WriteFile(temp.Root, "b-huge-10mb.txt", huge.ToString());
+        var engine = new ManagedSearchEngine();
+
+        // Warm up JIT and regex runner caches outside the measured window.
+        var warm = engine.Grep(temp.Root, "needle", null, isRegex: false, caseSensitive: true, contextLines: 0, maxResults: 5);
+        Assert.Equal(5, warm.Count);
+        Assert.All(warm, m => Assert.Equal("a-scan.txt", m.Path));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var matches = engine.Grep(temp.Root, "needle", null, isRegex: false, caseSensitive: true, contextLines: 0, maxResults: 5);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(5, matches.Count);
+        Assert.All(matches, m => Assert.Contains("needle", m.Line));
+        Assert.True(
+            allocated < 2 * 1024 * 1024,
+            $"Grep over ~15MB of files allocated {allocated} bytes; expected streaming scan under 2MB.");
+    }
+
+    [Fact]
     public void Glob_IncludeHidden_IncludesDotEntriesButStillExcludesVcsDirectories()
     {
         using var temp = new TempDirectory("w8-hidden-");

@@ -7,11 +7,22 @@ namespace Wait.Cli.Tools.Builtin;
 public sealed class WriteTool : ITool, IToolDiffPreview
 {
     private readonly IAtomicFileStore _fileStore;
+    private CachedWritePreview? _cachedPreview;
 
     public WriteTool(IAtomicFileStore fileStore)
     {
         _fileStore = fileStore;
     }
+
+    private readonly record struct FileStamp(long Length, DateTime LastWriteUtc);
+
+    private sealed record CachedWritePreview(
+        string RawPath,
+        string FullPath,
+        string Content,
+        string? OldContent,
+        bool CanDiff,
+        FileStamp Stamp);
 
     public string Name => "write";
 
@@ -33,7 +44,24 @@ public sealed class WriteTool : ITool, IToolDiffPreview
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        var oldContent = TryReadOldContent(fullPath, out var canDiff);
+        string? oldContent;
+        bool canDiff;
+        var cached = _cachedPreview;
+        if (cached is not null &&
+            string.Equals(cached.RawPath, rawPath, StringComparison.Ordinal) &&
+            string.Equals(cached.FullPath, fullPath, StringComparison.Ordinal) &&
+            string.Equals(cached.Content, content, StringComparison.Ordinal) &&
+            cached.Stamp == GetStamp(fullPath))
+        {
+            oldContent = cached.OldContent;
+            canDiff = cached.CanDiff;
+        }
+        else
+        {
+            oldContent = TryReadOldContent(fullPath, out canDiff);
+        }
+
+        _cachedPreview = null;
         try
         {
             _fileStore.WriteAllText(fullPath, content);
@@ -57,15 +85,31 @@ public sealed class WriteTool : ITool, IToolDiffPreview
 
     public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
     {
-        if (!TryParse(arguments, cwd, out _, out var fullPath, out var content, out _))
+        if (!TryParse(arguments, cwd, out var rawPath, out var fullPath, out var content, out _))
         {
+            _cachedPreview = null;
             return null;
         }
 
+        var stamp = GetStamp(fullPath);
         var oldContent = TryReadOldContent(fullPath, out var canDiff);
+        _cachedPreview = new CachedWritePreview(rawPath, fullPath, content, oldContent, canDiff, stamp);
         return canDiff && !string.Equals(oldContent, content, StringComparison.Ordinal)
             ? [new ToolDiff(fullPath, oldContent, content)]
             : null;
+    }
+
+    private static FileStamp GetStamp(string fullPath)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            return info.Exists ? new FileStamp(info.Length, info.LastWriteTimeUtc) : default;
+        }
+        catch
+        {
+            return default;
+        }
     }
 
     private static bool TryParse(

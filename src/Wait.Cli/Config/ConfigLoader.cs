@@ -208,6 +208,9 @@ public static partial class ConfigLoader
     /// then direct wait.jsonc (then wait.json). Reversing gives OpenCode's merge order:
     /// all direct files far -> near, then all .wait files far -> near (.wait wins).
     /// </summary>
+    private static readonly string[] WaitDirConfigFileNames = ["config.jsonc", "config.json"];
+    private static readonly string[] WaitConfigFileNames = ["wait.jsonc", "wait.json"];
+
     private static IEnumerable<string> FindProjectConfigs(string cwd)
     {
         var dirs = new List<string>();
@@ -226,12 +229,9 @@ public static partial class ConfigLoader
 
         foreach (var d in dirs)
         {
-            foreach (var candidate in new[]
-                     {
-                         Path.Combine(d, ".wait", "config.jsonc"),
-                         Path.Combine(d, ".wait", "config.json"),
-                     })
+            foreach (var name in WaitDirConfigFileNames)
             {
+                var candidate = Path.Combine(d, ".wait", name);
                 if (File.Exists(candidate))
                 {
                     yield return candidate;
@@ -241,12 +241,9 @@ public static partial class ConfigLoader
 
         foreach (var d in dirs)
         {
-            foreach (var candidate in new[]
-                     {
-                         Path.Combine(d, "wait.jsonc"),
-                         Path.Combine(d, "wait.json"),
-                     })
+            foreach (var name in WaitConfigFileNames)
             {
+                var candidate = Path.Combine(d, name);
                 if (File.Exists(candidate))
                 {
                     yield return candidate;

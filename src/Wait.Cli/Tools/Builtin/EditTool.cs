@@ -11,11 +11,16 @@ public sealed class EditTool : ITool, IToolDiffPreview
     private const int MaxDiffHunks = 20;
 
     private readonly IAtomicFileStore _fileStore;
+    private CachedEdit? _cachedEdit;
 
     public EditTool(IAtomicFileStore fileStore)
     {
         _fileStore = fileStore;
     }
+
+    private readonly record struct FileStamp(long Length, DateTime LastWriteUtc);
+
+    private sealed record CachedEdit(EditPlan Plan, FileStamp Stamp);
 
     public string Name => "edit";
 
@@ -33,11 +38,14 @@ public sealed class EditTool : ITool, IToolDiffPreview
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
         var args = invocation.Arguments;
-        if (!TryPrepare(args, invocation.Cwd, out var plan, out var error))
+        EditPlan plan;
+        if (!TryReuseCachedPlan(args, invocation.Cwd, out plan) &&
+            !TryPrepare(args, invocation.Cwd, out plan, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
+        _cachedEdit = null;
         try
         {
             _fileStore.WriteAllText(plan.FullPath, plan.Updated);
@@ -58,9 +66,79 @@ public sealed class EditTool : ITool, IToolDiffPreview
 
     public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
     {
-        return TryPrepare(arguments, cwd, out var plan, out _)
-            ? [new ToolDiff(plan.FullPath, plan.Content, plan.Updated)]
-            : null;
+        if (!TryPrepare(arguments, cwd, out var plan, out _))
+        {
+            _cachedEdit = null;
+            return null;
+        }
+
+        _cachedEdit = new CachedEdit(plan, plan.Stamp);
+        return [new ToolDiff(plan.FullPath, plan.Content, plan.Updated)];
+    }
+
+    private bool TryReuseCachedPlan(JsonElement args, string cwd, out EditPlan plan)
+    {
+        plan = default;
+        var cached = _cachedEdit;
+        if (cached is null || !ToolArguments.IsObject(args))
+        {
+            return false;
+        }
+
+        var existing = cached.Plan;
+        if (!string.Equals(ToolArguments.TryReadString(args, "path"), existing.RawPath, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!ToolArguments.TryGetRequiredStringAlias(args, "oldString", "old_string", out var oldString, out _) ||
+            !ToolArguments.TryGetRequiredStringAlias(args, "newString", "new_string", out var newString, out _) ||
+            !ToolArguments.TryGetOptionalBoolAlias(args, "replaceAll", "replace_all", out var replaceAllOpt, out _))
+        {
+            return false;
+        }
+
+        if (!string.Equals(oldString, existing.OldString, StringComparison.Ordinal) ||
+            !string.Equals(newString, existing.NewString, StringComparison.Ordinal) ||
+            (replaceAllOpt ?? false) != existing.ReplaceAll)
+        {
+            return false;
+        }
+
+        if (!ToolArguments.TryResolvePath(cwd, existing.RawPath, out var fullPath, out _) ||
+            !string.Equals(fullPath, existing.FullPath, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!TryGetStamp(fullPath, out var stamp) || stamp != cached.Stamp)
+        {
+            return false;
+        }
+
+        plan = existing;
+        return true;
+    }
+
+    private static bool TryGetStamp(string fullPath, out FileStamp stamp)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (!info.Exists)
+            {
+                stamp = default;
+                return false;
+            }
+
+            stamp = new FileStamp(info.Length, info.LastWriteTimeUtc);
+            return true;
+        }
+        catch
+        {
+            stamp = default;
+            return false;
+        }
     }
 
     private readonly record struct EditPlan(
@@ -71,7 +149,9 @@ public sealed class EditTool : ITool, IToolDiffPreview
         string NewString,
         string Updated,
         int FirstLine,
-        List<int> Indices);
+        List<int> Indices,
+        bool ReplaceAll,
+        FileStamp Stamp);
 
     private bool TryPrepare(JsonElement args, string cwd, out EditPlan plan, out string error)
     {
@@ -119,6 +199,12 @@ public sealed class EditTool : ITool, IToolDiffPreview
             return false;
         }
 
+        if (!TryGetStamp(fullPath, out var stamp))
+        {
+            error = $"File not found: {rawPath}";
+            return false;
+        }
+
         string? content;
         try
         {
@@ -153,9 +239,9 @@ public sealed class EditTool : ITool, IToolDiffPreview
         var firstLine = LineNumberAt(content, indices[0]);
         var updated = replaceAll
             ? ReplaceAll(content, oldString, newString, indices)
-            : content.Remove(indices[0], oldString.Length).Insert(indices[0], newString);
+            : ReplaceOnce(content, oldString, newString, indices[0]);
 
-        plan = new EditPlan(rawPath, fullPath, content, oldString, newString, updated, firstLine, indices);
+        plan = new EditPlan(rawPath, fullPath, content, oldString, newString, updated, firstLine, indices, replaceAll, stamp);
         error = string.Empty;
         return true;
     }
@@ -177,6 +263,22 @@ public sealed class EditTool : ITool, IToolDiffPreview
         }
 
         return indices;
+    }
+
+    private static string ReplaceOnce(string content, string oldString, string newString, int index)
+    {
+        var prefixLength = index;
+        var suffixStart = index + oldString.Length;
+        var suffixLength = content.Length - suffixStart;
+        return string.Create(
+            prefixLength + newString.Length + suffixLength,
+            (content, oldString, newString, index),
+            static (span, state) =>
+            {
+                state.content.AsSpan(0, state.index).CopyTo(span);
+                state.newString.AsSpan().CopyTo(span[state.index..]);
+                state.content.AsSpan(state.index + state.oldString.Length).CopyTo(span[(state.index + state.newString.Length)..]);
+            });
     }
 
     private static string ReplaceAll(string content, string oldString, string newString, List<int> indices)
@@ -213,10 +315,20 @@ public sealed class EditTool : ITool, IToolDiffPreview
     {
         var builder = new StringBuilder();
         var count = Math.Min(indices.Count, MaxDiffHunks);
+        var lineCursor = 0;
+        var lineNumber = 1;
         for (var h = 0; h < count; h++)
         {
             var index = indices[h];
-            var lineNumber = LineNumberAt(content, index);
+            for (var i = lineCursor; i < index; i++)
+            {
+                if (content[i] == '\n')
+                {
+                    lineNumber++;
+                }
+            }
+
+            lineCursor = index;
             var lineStart = content.LastIndexOf('\n', Math.Max(0, index - 1));
             lineStart = index == 0 ? 0 : lineStart + 1;
             if (lineStart > index)
@@ -242,8 +354,11 @@ public sealed class EditTool : ITool, IToolDiffPreview
 
             var oldSegment = content[lineStart..lineEnd];
             var relativeIndex = index - lineStart;
-            var newSegment = oldSegment.Remove(relativeIndex, Math.Min(oldString.Length, oldSegment.Length - relativeIndex))
-                .Insert(relativeIndex, newString);
+            var newSegment = ReplaceSegment(
+                oldSegment,
+                relativeIndex,
+                Math.Min(oldString.Length, oldSegment.Length - relativeIndex),
+                newString);
 
             if (builder.Length > 0)
             {
@@ -266,18 +381,51 @@ public sealed class EditTool : ITool, IToolDiffPreview
         return builder.ToString();
     }
 
+    private static string ReplaceSegment(string segment, int index, int removeLength, string replacement)
+    {
+        var tailLength = segment.Length - index - removeLength;
+        return string.Create(
+            index + replacement.Length + tailLength,
+            (segment, index, removeLength, replacement),
+            static (span, state) =>
+            {
+                state.segment.AsSpan(0, state.index).CopyTo(span);
+                state.replacement.AsSpan().CopyTo(span[state.index..]);
+                state.segment.AsSpan(state.index + state.removeLength).CopyTo(span[(state.index + state.replacement.Length)..]);
+            });
+    }
+
     private static void AppendSegmentLines(StringBuilder builder, char prefix, string segment)
     {
-        var lines = segment.Split('\n');
-        foreach (var raw in lines)
+        var span = segment.AsSpan();
+        var start = 0;
+        while (true)
         {
-            var line = raw.EndsWith('\r') ? raw[..^1] : raw;
-            if (line.Length > MaxDiffLineChars)
+            var relativeNewline = span[start..].IndexOf('\n');
+            var line = relativeNewline < 0 ? span[start..] : span[start..(start + relativeNewline)];
+            if (line.Length > 0 && line[^1] == '\r')
             {
-                line = line[..MaxDiffLineChars] + "...";
+                line = line[..^1];
+            }
+
+            var truncated = line.Length > MaxDiffLineChars;
+            if (truncated)
+            {
+                line = line[..MaxDiffLineChars];
             }
 
             builder.Append('\n').Append(prefix).Append(' ').Append(line);
+            if (truncated)
+            {
+                builder.Append("...");
+            }
+
+            if (relativeNewline < 0)
+            {
+                break;
+            }
+
+            start += relativeNewline + 1;
         }
     }
 }

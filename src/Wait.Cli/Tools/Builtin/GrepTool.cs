@@ -170,7 +170,8 @@ public sealed class GrepTool : ITool
                     isRegex: !literal,
                     caseSensitive: caseSensitiveOpt ?? true,
                     context,
-                    maxResults);
+                    maxResults,
+                    ct);
             }
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)

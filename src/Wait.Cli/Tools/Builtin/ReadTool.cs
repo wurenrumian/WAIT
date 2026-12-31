@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.IO.Enumeration;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
@@ -349,18 +351,17 @@ public sealed class ReadTool : ITool
                 Locations: locations);
         }
 
-        byte[] probe = new byte[BinaryProbeBytes];
-        int probeLength;
+        var probe = ArrayPool<byte>.Shared.Rent(BinaryProbeBytes);
         try
         {
-            await using var stream = new FileStream(
+            using var stream = new FileStream(
                 fullPath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite,
                 bufferSize: 4096,
-                useAsync: true);
-            probeLength = await stream.ReadAsync(probe.AsMemory(0, BinaryProbeBytes), ct).ConfigureAwait(false);
+                useAsync: false);
+            var probeLength = stream.Read(probe, 0, BinaryProbeBytes);
             if (probeLength == 0)
             {
                 return new ToolResult("(empty file)", IsError: false, Kind: "read", Locations: locations);
@@ -400,30 +401,50 @@ public sealed class ReadTool : ITool
         {
             return ToolArguments.Error($"Failed to read file '{rawPath}': {ex.Message}");
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(probe);
+        }
     }
 
     private static ToolResult ReadDirectory(string fullPath, string rawPath)
     {
         try
         {
-            var entries = Directory.GetFileSystemEntries(fullPath);
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                AttributesToSkip = 0,
+                ReturnSpecialDirectories = false,
+                MatchType = MatchType.Simple,
+            };
+            var entries = new List<(string Name, bool IsDirectory)>();
+            foreach (var entry in new FileSystemEnumerable<(string Name, bool IsDirectory)>(
+                         fullPath,
+                         (ref FileSystemEntry e) => (e.FileName.ToString(), e.IsDirectory),
+                         options))
+            {
+                entries.Add(entry);
+            }
+
             var locations = new[] { new ToolLocation(fullPath) };
-            if (entries.Length == 0)
+            if (entries.Count == 0)
             {
                 return new ToolResult("(empty directory)", IsError: false, Kind: "read", Locations: locations);
             }
 
-            Array.Sort(entries, StringComparer.Ordinal);
+            entries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
             var builder = new StringBuilder();
-            for (var i = 0; i < entries.Length; i++)
+            for (var i = 0; i < entries.Count; i++)
             {
                 if (i > 0)
                 {
                     builder.Append('\n');
                 }
 
-                builder.Append(Path.GetFileName(entries[i]));
-                if (Directory.Exists(entries[i]))
+                builder.Append(entries[i].Name);
+                if (entries[i].IsDirectory)
                 {
                     builder.Append('/');
                 }
@@ -462,24 +483,35 @@ public sealed class ReadTool : ITool
         var lastShown = 0;
         var pageBytes = 0;
         var pageFull = false;
-        foreach (var (line, truncatedLine) in ReadLinesBounded(reader, maxLineChars))
+        var line = new StringBuilder();
+        var truncated = false;
+
+        void EndLine()
         {
             lineNumber++;
-            if (lineNumber < offset || shown >= limit || pageFull)
+            if (pageFull || lineNumber < offset)
             {
-                continue;
+                line.Clear();
+                return;
             }
 
-            var display = truncatedLine
-                ? string.Concat(line.AsSpan(0, Math.Min(line.Length, maxLineChars)), LineTruncatedSuffix)
-                : line;
+            if (shown >= limit)
+            {
+                pageFull = true;
+                line.Clear();
+                return;
+            }
+
+            var lineText = line.ToString();
+            var display = truncated ? lineText + LineTruncatedSuffix : lineText;
             var prefix = lineNumber.ToString("0", CultureInfo.InvariantCulture).PadLeft(4) + "| ";
             var separatorBytes = shown > 0 ? 1 : 0;
             var renderedBytes = prefix.Length + Encoding.UTF8.GetByteCount(display);
             if (shown > 0 && pageBytes + separatorBytes + renderedBytes > maxPageBytes)
             {
                 pageFull = true;
-                continue;
+                line.Clear();
+                return;
             }
 
             if (shown == 0)
@@ -496,6 +528,79 @@ public sealed class ReadTool : ITool
             pageBytes += separatorBytes + renderedBytes;
             shown++;
             lastShown = lineNumber;
+            line.Clear();
+        }
+
+        var buffer = ArrayPool<char>.Shared.Rent(4096);
+        try
+        {
+            var pendingCr = false;
+            var sawLine = false;
+            while (true)
+            {
+                var read = reader.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                for (var idx = 0; idx < read; idx++)
+                {
+                    var c = buffer[idx];
+                    if (pendingCr)
+                    {
+                        pendingCr = false;
+                        EndLine();
+                        truncated = false;
+                        sawLine = false;
+                        if (c == '\n')
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (c == '\r')
+                    {
+                        pendingCr = true;
+                        sawLine = true;
+                        continue;
+                    }
+
+                    if (c == '\n')
+                    {
+                        EndLine();
+                        truncated = false;
+                        sawLine = false;
+                        continue;
+                    }
+
+                    sawLine = true;
+                    if (!pageFull && shown < limit && lineNumber + 1 >= offset)
+                    {
+                        if (line.Length < maxLineChars)
+                        {
+                            line.Append(c);
+                        }
+                        else
+                        {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+
+            if (pendingCr)
+            {
+                EndLine();
+            }
+            else if (sawLine || line.Length > 0 || truncated)
+            {
+                EndLine();
+            }
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer);
         }
 
         if (lineNumber == 0)
@@ -523,75 +628,6 @@ public sealed class ReadTool : ITool
         }
 
         return (builder.ToString(), null);
-    }
-
-    private static IEnumerable<(string Text, bool Truncated)> ReadLinesBounded(TextReader reader, int maxLineChars)
-    {
-        var buffer = new char[4096];
-        var line = new StringBuilder();
-        var truncated = false;
-        var sawLine = false;
-        var pendingCr = false;
-        while (true)
-        {
-            var read = reader.Read(buffer, 0, buffer.Length);
-            if (read <= 0)
-            {
-                break;
-            }
-
-            for (var i = 0; i < read; i++)
-            {
-                var c = buffer[i];
-                if (pendingCr)
-                {
-                    pendingCr = false;
-                    yield return (line.ToString(), truncated);
-                    line.Clear();
-                    truncated = false;
-                    sawLine = false;
-                    if (c == '\n')
-                    {
-                        continue;
-                    }
-                }
-
-                if (c == '\r')
-                {
-                    pendingCr = true;
-                    sawLine = true;
-                    continue;
-                }
-
-                if (c == '\n')
-                {
-                    yield return (line.ToString(), truncated);
-                    line.Clear();
-                    truncated = false;
-                    sawLine = false;
-                    continue;
-                }
-
-                sawLine = true;
-                if (line.Length < maxLineChars)
-                {
-                    line.Append(c);
-                }
-                else
-                {
-                    truncated = true;
-                }
-            }
-        }
-
-        if (pendingCr)
-        {
-            yield return (line.ToString(), truncated);
-        }
-        else if (sawLine || line.Length > 0 || truncated)
-        {
-            yield return (line.ToString(), truncated);
-        }
     }
 
     private static bool TryGetImageMime(string path, out string mime)

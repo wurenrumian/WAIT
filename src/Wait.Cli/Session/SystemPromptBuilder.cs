@@ -410,6 +410,7 @@ public static class SystemPromptBuilder
         var suffixPattern = string.Join('/', suffixSegments);
         var recursive = suffixPattern.Contains("**", StringComparison.Ordinal) ||
                         suffixPattern.Contains('/', StringComparison.Ordinal);
+        var ignoreCase = OperatingSystem.IsWindows();
 
         var matches = new List<string>();
         IEnumerable<string> files;
@@ -418,7 +419,13 @@ public static class SystemPromptBuilder
             files = Directory.EnumerateFiles(
                 baseDirectory,
                 "*",
-                recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly);
+                new EnumerationOptions
+                {
+                    RecurseSubdirectories = recursive,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = 0,
+                    ReturnSpecialDirectories = false,
+                });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -441,7 +448,7 @@ public static class SystemPromptBuilder
                 }
 
                 var relative = Path.GetRelativePath(baseDirectory, file).Replace('\\', '/');
-                if (GlobMatch(suffixPattern, relative))
+                if (PermissionEngine.GlobMatch(suffixPattern, relative, ignoreCase))
                 {
                     matches.Add(file);
                 }
@@ -461,20 +468,26 @@ public static class SystemPromptBuilder
 
     private static IEnumerable<string> EnumerateInstructionFiles(string directory, bool topOnly)
     {
-        string[] files;
+        List<string> files;
         try
         {
-            files = Directory.GetFiles(
+            files = new List<string>(Directory.EnumerateFiles(
                 directory,
                 "*",
-                topOnly ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories);
+                new EnumerationOptions
+                {
+                    RecurseSubdirectories = !topOnly,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = 0,
+                    ReturnSpecialDirectories = false,
+                }));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             yield break;
         }
 
-        Array.Sort(files, StringComparer.Ordinal);
+        files.Sort(StringComparer.Ordinal);
         foreach (var file in files)
         {
             if (IsInstructionExtension(file))
@@ -493,7 +506,4 @@ public static class SystemPromptBuilder
 
     private static bool HasWildcard(string value) =>
         value.Contains('*', StringComparison.Ordinal) || value.Contains('?', StringComparison.Ordinal);
-
-    private static bool GlobMatch(string pattern, string relativePath) =>
-        PermissionEngine.GlobMatch(pattern, relativePath, ignoreCase: OperatingSystem.IsWindows());
 }

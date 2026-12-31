@@ -87,7 +87,7 @@ public sealed class GlobTool : ITool
         IReadOnlyList<string> matches;
         try
         {
-            matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false);
+            matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false, ct);
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)
         {
