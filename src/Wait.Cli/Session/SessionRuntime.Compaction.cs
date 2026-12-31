@@ -1,0 +1,984 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Wait.Cli.Config;
+using Wait.Cli.Context;
+using Wait.Cli.Dialect;
+using Wait.Cli.Protocol;
+using Wait.Cli.Providers;
+using Wait.Cli.Tools;
+using Wait.Cli.Tools.CodeMode;
+using Wait.Cli.Tools.Mcp;
+using Wait.Cli.Transport;
+
+namespace Wait.Cli.Session;
+
+public sealed partial class SessionRuntime
+{
+    private async Task MaybeAutoReduceAsync(ResolvedModel model, CancellationToken ct)
+    {
+        var cfg = _svc.Config.Compaction!;
+        var window = model.ContextWindow;
+        var trigger = ComputeAutoCompactTrigger(cfg, window);
+        var view = BuildViewMessages();
+
+        // Prompt-cache suffix guard: pure appends keep the cached prefix hot; only a changed
+        // prefix / context epoch (compaction, reduction, image eviction, model/system switch) allows
+        // an automatic rewrite.
+        var currentFingerprints = CacheSuffixGuard.Fingerprint(view);
+        var contextChanged = _modelOrSystemChanged || _lastRequestEpoch != _contextEpoch;
+        if (!CacheSuffixGuard.AllowsAutoReduction(_lastRequestFingerprints, currentFingerprints, contextChanged))
+        {
+            return;
+        }
+
+        var currentTokens = ContextTokenEstimator.Estimate(
+            view,
+            _systemEstimateTokens,
+            ToolsEstimateTokens(),
+            _usageAnchor,
+            _contextEpoch);
+        var nearLimit = currentTokens >= trigger * 0.9;
+        // Pure in-memory planning first: overflow logs are only materialized once the cache gate
+        // allows the rewrite, so a hot cache never leaks orphan local://N.log files.
+        var plan = _planner.ComputeAutoPlan(view, _reductions, window, nearLimit);
+        if (plan.Entries.Count == 0)
+        {
+            return;
+        }
+
+        var plannedSavings = plan.TotalSavingsTokens;
+        var gateInput = new CacheGateInput(
+            _time.GetUtcNow(),
+            _lastModelRequestAt,
+            _modelOrSystemChanged,
+            currentTokens,
+            window,
+            _lastReductionAt,
+            _lastAutoReductionSavedTokens,
+            plannedSavings);
+        if (!_gate.ShouldRunAuto(gateInput))
+        {
+            return;
+        }
+
+        var planned = _planner.MaterializeOverflow(plan);
+        foreach (var entry in planned)
+        {
+            _store.AppendReduction(entry);
+            _reductions.Add(entry);
+        }
+
+        if (planned.Count > 0)
+        {
+            _lastReductionAt = _time.GetUtcNow();
+            _lastAutoReductionSavedTokens = plannedSavings;
+            InvalidateContextAnchor();
+            MarkActivity();
+            _svc.Trace.Log("context", $"auto reduction: {planned.Count} entries");
+            await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
+    {
+        var cfg = _svc.Config.Compaction!;
+        if (!cfg.Auto || model.ContextWindow <= 0)
+        {
+            return false;
+        }
+
+        if (_autoCompactCooldown > 0)
+        {
+            _autoCompactCooldown--;
+            _svc.Trace.Log("context", $"auto-compact skipped: cooldown ({_autoCompactCooldown} remaining)");
+            return false;
+        }
+
+        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var tokens = EstimateCurrentContextTokens();
+        if (tokens < trigger)
+        {
+            return false;
+        }
+
+        var outcome = await CompactCoreAsync(
+            manual: false,
+            focus: null,
+            method: "auto",
+            allowPreSummaryCache: true,
+            ct).ConfigureAwait(false);
+        return outcome.Applied;
+    }
+
+    private static long ComputeAutoCompactTrigger(CompactionConfig cfg, long window) =>
+        Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
+
+    private static double EffectivePreSummaryPercent(CompactionConfig cfg) =>
+        cfg.PreSummaryAtPercent > 0 ? Math.Min(cfg.PreSummaryAtPercent, 1.0) : 0.8;
+
+    /// <summary>
+    /// Effective keepRecentTokens bounded so a compacted view lands inside the 0.8*trigger band:
+    /// min(KeepRecentTokens, max(1, floor(0.8*trigger) - reserveFloor)), using floor(band/2) when
+    /// band &lt;= reserveFloor. reserveFloor = min(reserve, ReserveMinTokens).
+    /// </summary>
+    private static long ComputeEffectiveKeep(CompactionConfig cfg, long contextWindow)
+    {
+        var window = contextWindow > 0 ? contextWindow : SummaryBuilder.DefaultContextWindow;
+        var reserve = Math.Max(cfg.ReserveMinTokens, (long)Math.Floor(window * cfg.ReservePercent / 100.0));
+        var trigger = Math.Min(cfg.MaxTokens, window - reserve);
+        var band = (long)Math.Floor(0.8 * trigger);
+        var reserveFloor = Math.Min(reserve, cfg.ReserveMinTokens);
+        var bound = band <= reserveFloor ? band / 2 : band - reserveFloor;
+        bound = Math.Max(1, bound);
+        return Math.Min(Math.Max(1, cfg.KeepRecentTokens), bound);
+    }
+
+    /// <summary>
+    /// Builds a validated compaction plan from the current view: cut selection via
+    /// <see cref="CompactionPlanner"/> (tool exchanges stay intact), split-turn split, previous
+    /// summary extraction and entry-id mapping. In manual mode an invalid cut is reported as an
+    /// error; in auto mode it falls back once to the nearest earlier user boundary.
+    /// </summary>
+    private CompactionPlan? BuildCompactionPlan(bool manual, out string? error)
+    {
+        error = null;
+        var cfg = _svc.Config.Compaction!;
+        var view = BuildViewMessages();
+        var summaryCount = view.Count > 0 && IsCompactionEntryId(view[0].Id) ? 1 : 0;
+        var realCount = view.Count - summaryCount;
+        if (realCount < 2)
+        {
+            return null;
+        }
+
+        var real = new List<ChatMessage>(realCount);
+        for (var i = 0; i < realCount; i++)
+        {
+            real.Add(view[summaryCount + i]);
+        }
+
+        var keep = ComputeEffectiveKeep(cfg, _model?.ContextWindow ?? SummaryBuilder.DefaultContextWindow);
+        var cut = CompactionPlanner.PlanCut(real, keep);
+        if (cut is null)
+        {
+            return null;
+        }
+
+        if (!TryValidateCut(real, cut, out var violations))
+        {
+            var message = string.Join("; ", violations);
+            if (manual)
+            {
+                error = "compaction would break tool pairing: " + message;
+                return null;
+            }
+
+            _svc.Trace.Log("context", $"compaction cut invalid ({message}); retrying at previous user boundary");
+            var userBoundary = CompactionPlanner.FindTurnStartIndex(real, cut.FirstKeptIndex);
+            if (userBoundary <= 0)
+            {
+                _svc.Trace.Log("context", "compaction cut invalid: no earlier user boundary; skipping");
+                return null;
+            }
+
+            cut = new CompactionCut(userBoundary, false, userBoundary);
+            if (!TryValidateCut(real, cut, out violations))
+            {
+                _svc.Trace.Log("context", $"compaction cut invalid after fallback: {string.Join("; ", violations)}");
+                return null;
+            }
+        }
+
+        var previousSummary = summaryCount == 1 ? ExtractPreviousSummary(view[0]) : null;
+        var summarized = new List<ChatMessage>(cut.FirstKeptIndex);
+        var summarizedIds = new List<string>(cut.FirstKeptIndex);
+        for (var i = 0; i < cut.FirstKeptIndex; i++)
+        {
+            summarized.Add(real[i]);
+            summarizedIds.Add(real[i].Id);
+        }
+
+        List<ChatMessage> main;
+        List<ChatMessage> turnPrefix;
+        if (cut.IsSplitTurn && cut.TurnStartIndex >= 0 && cut.TurnStartIndex < cut.FirstKeptIndex)
+        {
+            main = new List<ChatMessage>(cut.TurnStartIndex);
+            for (var i = 0; i < cut.TurnStartIndex; i++)
+            {
+                main.Add(real[i]);
+            }
+
+            turnPrefix = new List<ChatMessage>(cut.FirstKeptIndex - cut.TurnStartIndex);
+            for (var i = cut.TurnStartIndex; i < cut.FirstKeptIndex; i++)
+            {
+                turnPrefix.Add(real[i]);
+            }
+        }
+        else
+        {
+            main = summarized;
+            turnPrefix = [];
+        }
+
+        var tail = new List<ChatMessage>(realCount - cut.FirstKeptIndex);
+        for (var i = cut.FirstKeptIndex; i < realCount; i++)
+        {
+            tail.Add(view[summaryCount + i]);
+        }
+
+        var beforeTokens = TokenEstimator.EstimateMessages(view, _systemPrompt);
+        return new CompactionPlan(
+            summarized,
+            main,
+            turnPrefix,
+            tail,
+            summarizedIds,
+            beforeTokens,
+            real[cut.FirstKeptIndex].Id,
+            cut.IsSplitTurn,
+            cut.TurnStartIndex,
+            previousSummary);
+    }
+
+    private static bool TryValidateCut(
+        List<ChatMessage> real,
+        CompactionCut cut,
+        out IReadOnlyList<string> violations)
+    {
+        var preview = new List<ChatMessage>(1 + (real.Count - cut.FirstKeptIndex))
+        {
+            new("compaction-preview", ChatRole.User, [new TextPart("[Conversation summary of earlier turns]\nsummary")]),
+        };
+        for (var i = cut.FirstKeptIndex; i < real.Count; i++)
+        {
+            preview.Add(real[i]);
+        }
+
+        violations = ReductionReplayer.FindInvariantViolations(preview);
+        return violations.Count == 0;
+    }
+
+    private bool IsCompactionEntryId(string id)
+    {
+        foreach (var entry in _store.Entries)
+        {
+            if (entry.Type == SessionEventTypes.Compaction && string.Equals(entry.Id, id, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private string? ExtractPreviousSummary(ChatMessage summaryMessage)
+    {
+        foreach (var entry in _store.Entries)
+        {
+            if (entry.Type == SessionEventTypes.Compaction
+                && string.Equals(entry.Id, summaryMessage.Id, StringComparison.Ordinal))
+            {
+                return entry.Summary;
+            }
+        }
+
+        foreach (var part in summaryMessage.Parts)
+        {
+            if (part is TextPart text)
+            {
+                const string prefix = "[Conversation summary of earlier turns]\n";
+                return text.Text.StartsWith(prefix, StringComparison.Ordinal) ? text.Text[prefix.Length..] : text.Text;
+            }
+        }
+
+        return null;
+    }
+
+    private ModelRequest BuildSummaryRequest(
+        ResolvedModel model,
+        ResolvedProvider provider,
+        string serializedConversation,
+        string? focus,
+        bool splitTurnPrefix,
+        string? previousSummary,
+        int maxOutputTokens)
+    {
+        var system = SummaryBuilder.BuildSummarySystemPrompt(
+            _svc.Config.Compaction,
+            focus,
+            splitTurnPrefix,
+            previousSummary);
+        var messages = new List<ChatMessage>(1)
+        {
+            new("compact-request", ChatRole.User, [new TextPart(serializedConversation)]),
+        };
+
+        return new ModelRequest(
+            model,
+            provider,
+            system,
+            messages,
+            [],
+            SessionId,
+            _effort,
+            MaxOutputTokens: Math.Max(1, maxOutputTokens));
+    }
+
+    /// <summary>Runs one summary call for <paramref name="messages"/>, windowing and retrying on overflow.</summary>
+    private async Task<SummaryCallResult> SummarizeAsync(
+        ResolvedModel model,
+        ResolvedProvider provider,
+        IReadOnlyList<ChatMessage> messages,
+        string? previousSummary,
+        string? focus,
+        bool splitTurnPrefix,
+        string? compactionId,
+        CancellationToken ct)
+    {
+        var cfg = _svc.Config.Compaction!;
+        var budget = SummaryBuilder.ComputeBudget(cfg, model.ContextWindow);
+        var minWindowBudget = SummaryBuilder.MinimumWindowBudget(budget);
+        var options = new SummarySerializeOptions();
+        var maxOutput = (int)Math.Min(budget.SummaryMaxTokens, int.MaxValue);
+        var totals = new SessionUsage();
+        var totalMs = 0L;
+
+        var pending = messages as List<ChatMessage> ?? [.. messages];
+        string? carried = previousSummary;
+        string? result = null;
+        var windowIndex = 0;
+
+        while (pending.Count > 0 && windowIndex < SummaryBuilder.MaxSummaryWindows)
+        {
+            var lastAllowed = windowIndex == SummaryBuilder.MaxSummaryWindows - 1;
+            var carriedTokens = SummaryBuilder.EstimateCarriedTokens(carried);
+            var windowBudget = Math.Max(minWindowBudget, budget.InputBudgetTokens - carriedTokens);
+            var overflowRetries = 0;
+            SummaryWindow? window = null;
+            string? windowSummary = null;
+            SessionUsage windowUsage = new();
+            long windowMs = 0;
+
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var windows = SummaryBuilder.BuildWindows(
+                    pending,
+                    windowBudget,
+                    options,
+                    lastAllowed ? 1 : int.MaxValue);
+                window = windows[0];
+                var request = BuildSummaryRequest(
+                    model,
+                    provider,
+                    window.Text,
+                    focus,
+                    splitTurnPrefix,
+                    carried,
+                    maxOutput);
+                var stopwatch = Stopwatch.StartNew();
+                try
+                {
+                    var (summaryText, usage) = await StreamSummaryAsync(request, compactionId, ct).ConfigureAwait(false);
+                    stopwatch.Stop();
+                    windowMs = stopwatch.ElapsedMilliseconds;
+                    windowUsage = usage;
+                    if (summaryText.Length == 0)
+                    {
+                        throw new InvalidOperationException("empty summary");
+                    }
+
+                    windowSummary = summaryText;
+                    break;
+                }
+                catch (ProviderRequestException ex) when (ProviderErrors.IsContextOverflow(ex) && overflowRetries < 3)
+                {
+                    stopwatch.Stop();
+                    var halved = Math.Max(minWindowBudget, windowBudget / 2);
+                    if (halved >= windowBudget)
+                    {
+                        // Already at the minimum window budget: retrying the same payload cannot
+                        // make progress, so surface the provider error instead of looping.
+                        throw;
+                    }
+
+                    overflowRetries++;
+                    _svc.Trace.Log("context", $"summary window overflow: budget {windowBudget} -> {halved} (retry {overflowRetries}/3)");
+                    windowBudget = halved;
+                }
+            }
+
+            AddUsage(totals, windowUsage);
+            totalMs += windowMs;
+            result = windowSummary;
+            carried = windowSummary;
+            pending = pending.GetRange(window!.MessageCount, pending.Count - window.MessageCount);
+            windowIndex++;
+            if (window.ElidedMessages > 0)
+            {
+                break;
+            }
+        }
+
+        if (string.IsNullOrEmpty(result))
+        {
+            throw new InvalidOperationException("empty summary");
+        }
+
+        return new SummaryCallResult(result, totals, totalMs);
+    }
+
+    private async Task<(string Text, SessionUsage Usage)> StreamSummaryAsync(
+        ModelRequest request,
+        string? compactionId,
+        CancellationToken ct)
+    {
+        var summary = new StringBuilder();
+        var usage = new SessionUsage();
+        await foreach (var ev in _svc.Router.StreamAsync(request, ct).ConfigureAwait(false))
+        {
+            ct.ThrowIfCancellationRequested();
+            switch (ev)
+            {
+                case TextDeltaEvent td:
+                    summary.Append(td.Text);
+                    if (compactionId is not null)
+                    {
+                        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                            SessionUpdate: "compaction_summary_chunk",
+                            CompactionId: compactionId,
+                            Content: new AcpContentBlock("text", Text: td.Text)), ct).ConfigureAwait(false);
+                    }
+
+                    break;
+                case UsageEvent eventUsage:
+                    usage = ToSessionUsage(eventUsage);
+                    break;
+                case ModelErrorEvent err:
+                    throw new ProviderRequestException(
+                        err.Message,
+                        errorCode: err.Code,
+                        retryable: err.Retryable,
+                        retryAfterMs: err.RetryAfterMs);
+            }
+        }
+
+        return (summary.ToString().Trim(), usage);
+    }
+
+    private static void AddUsage(SessionUsage target, SessionUsage add)
+    {
+        target.Input += add.Input;
+        target.Output += add.Output;
+        target.CacheRead += add.CacheRead;
+        target.CacheWrite += add.CacheWrite;
+        target.TotalTokens += add.TotalTokens;
+    }
+
+    private static string AppendFilesSection(string summary, string filesSection) =>
+        string.IsNullOrEmpty(filesSection) ? summary : summary + "\n\n" + filesSection;
+
+    private async Task<(string Summary, SessionUsage Usage, long DurationMs)> GenerateSummaryAsync(
+        ResolvedModel model,
+        ResolvedProvider provider,
+        CompactionPlan plan,
+        string? focus,
+        string? compactionId,
+        CancellationToken ct)
+    {
+        var filesSection = SummaryBuilder.FormatFilesSection(SummaryBuilder.CollectFileOps(plan.SummarizedMessages));
+        var usage = new SessionUsage();
+        long durationMs = 0;
+        var hasMain = plan.MainMessages.Count > 0;
+        string? mainSummary = null;
+        string? turnPrefixSummary = null;
+
+        if (hasMain)
+        {
+            var main = await SummarizeAsync(
+                model,
+                provider,
+                plan.MainMessages,
+                plan.PreviousSummary,
+                focus,
+                splitTurnPrefix: false,
+                compactionId,
+                ct).ConfigureAwait(false);
+            mainSummary = main.Text;
+            AddUsage(usage, main.Usage);
+            durationMs += main.DurationMs;
+        }
+
+        if (plan.IsSplitTurn && plan.TurnPrefixMessages.Count > 0)
+        {
+            var prefix = await SummarizeAsync(
+                model,
+                provider,
+                plan.TurnPrefixMessages,
+                hasMain ? null : plan.PreviousSummary,
+                focus,
+                splitTurnPrefix: true,
+                compactionId,
+                ct).ConfigureAwait(false);
+            turnPrefixSummary = prefix.Text;
+            AddUsage(usage, prefix.Usage);
+            durationMs += prefix.DurationMs;
+        }
+
+        if (mainSummary is null && turnPrefixSummary is null)
+        {
+            throw new InvalidOperationException("empty summary");
+        }
+
+        string combined;
+        if (turnPrefixSummary is not null)
+        {
+            combined = mainSummary is not null
+                ? AppendFilesSection(mainSummary, filesSection) + "\n\n---\n\n**Turn Context (split turn):**\n\n" + turnPrefixSummary
+                : AppendFilesSection(turnPrefixSummary, filesSection);
+        }
+        else
+        {
+            combined = AppendFilesSection(mainSummary!, filesSection);
+        }
+
+        return (combined.Trim(), usage, durationMs);
+    }
+
+    private void CheckProgressGate(string method, ResolvedModel model, long tokensBefore, long tokensAfter)
+    {
+        var cfg = _svc.Config.Compaction!;
+        if (model.ContextWindow <= 0)
+        {
+            return;
+        }
+
+        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var band = (long)Math.Floor(0.8 * trigger);
+        if (tokensAfter > band || tokensAfter >= tokensBefore)
+        {
+            _svc.Trace.Log("warn", $"{method} compaction made insufficient progress: tokens {tokensBefore} -> {tokensAfter} (band {band}); auto-compact cooldown {AutoCompactCooldownSteps} steps");
+            _autoCompactCooldown = AutoCompactCooldownSteps;
+        }
+    }
+
+    private bool TryTakeMatchingPreSummary(CompactionPlan plan, out PreSummaryCache? cache)
+    {
+        lock (_preSummaryGate)
+        {
+            cache = _preSummaryCache;
+            _preSummaryCache = null;
+        }
+
+        if (cache is null)
+        {
+            return false;
+        }
+
+        if (!plan.SummarizedIds.SequenceEqual(cache.TargetEventIds, StringComparer.Ordinal))
+        {
+            _svc.Trace.Log("context", "pre-summary cache discarded: context changed");
+            return false;
+        }
+
+        return true;
+    }
+
+    private async Task<CompactionOutcome> ApplyCachedPreSummaryAsync(
+        ResolvedModel model,
+        CompactionPlan plan,
+        PreSummaryCache cache,
+        string compactionId,
+        CancellationToken ct)
+    {
+        var summaryMessageText = "[Conversation summary of earlier turns]\n" + cache.SummaryText;
+        var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
+        {
+            new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
+        };
+        preview.AddRange(plan.TailMessages);
+        var violations = ReductionReplayer.FindInvariantViolations(preview);
+        if (violations.Count > 0)
+        {
+            _svc.Trace.Log("context", "pre-summary cache discarded: " + string.Join("; ", violations));
+            return new CompactionOutcome(false, null, "invalid pre-summary");
+        }
+
+        var beforeTokens = plan.TokensBefore;
+        var afterTokens = TokenEstimator.EstimateMessages(preview, _systemPrompt);
+        _store.AppendCompaction(
+            cache.SummaryText,
+            beforeTokens,
+            afterTokens,
+            plan.SummarizedIds,
+            plan.FirstKeptEntryId,
+            "pre-summary");
+        _store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
+        _lastReductionAt = _time.GetUtcNow();
+        InvalidateContextAnchor();
+        MarkActivity();
+        CheckProgressGate("pre-summary", model, beforeTokens, afterTokens);
+        _svc.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "compaction_update",
+            CompactionId: compactionId,
+            Status: "completed",
+            Summary: [new AcpCompactionSummaryEntry("text", cache.SummaryText)]), ct).ConfigureAwait(false);
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+        return new CompactionOutcome(true, null, null);
+    }
+
+    private async Task TrySendCompactionFailedAsync(string compactionId, string reason)
+    {
+        try
+        {
+            await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+                SessionUpdate: "compaction_update",
+                CompactionId: compactionId,
+                Status: "failed",
+                Error: reason), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _svc.Trace.Log("warn", $"compaction failed update could not be sent: {ex.Message}");
+        }
+    }
+
+    private async Task<CompactionOutcome> CompactCoreAsync(
+        bool manual,
+        string? focus,
+        string method,
+        bool allowPreSummaryCache,
+        CancellationToken ct)
+    {
+        if (_model is null)
+        {
+            throw _svc.Dialect.CreateNoModelSelectedError();
+        }
+
+        var model = _model;
+        var provider = _svc.Catalog.ProviderFor(model)
+            ?? throw _svc.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
+        var plan = BuildCompactionPlan(manual, out var planError);
+        if (plan is null)
+        {
+            if (planError is not null)
+            {
+                if (manual)
+                {
+                    return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(planError), planError);
+                }
+
+                _svc.Trace.Log("context", $"auto compaction skipped: {planError}");
+                _autoCompactCooldown = AutoCompactCooldownSteps;
+                return new CompactionOutcome(false, null, planError);
+            }
+
+            var skipped = manual ? "Nothing to compact (nothing old enough outside keepRecentTokens)." : null;
+            return new CompactionOutcome(false, skipped, null);
+        }
+
+        var compactionId = $"cmp-{Guid.NewGuid():N}"[..12];
+        if (!manual && allowPreSummaryCache && TryTakeMatchingPreSummary(plan, out var cached) && cached is not null)
+        {
+            var cachedOutcome = await ApplyCachedPreSummaryAsync(model, plan, cached, compactionId, ct).ConfigureAwait(false);
+            if (cachedOutcome.Applied)
+            {
+                return cachedOutcome;
+            }
+        }
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "compaction_update",
+            CompactionId: compactionId,
+            Status: "in_progress"), ct).ConfigureAwait(false);
+
+        string finalSummary;
+        SessionUsage usage;
+        long durationMs;
+        try
+        {
+            (finalSummary, usage, durationMs) = await GenerateSummaryAsync(model, provider, plan, focus, compactionId, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(finalSummary))
+            {
+                throw new InvalidOperationException("empty summary");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await TrySendCompactionFailedAsync(compactionId, ex.Message).ConfigureAwait(false);
+            if (manual)
+            {
+                return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(ex.Message), ex.Message);
+            }
+
+            _svc.Trace.Log("context", $"{method} compaction failed: {ex.Message}");
+            _autoCompactCooldown = AutoCompactCooldownSteps;
+            return new CompactionOutcome(false, null, ex.Message);
+        }
+
+        var summaryMessageText = "[Conversation summary of earlier turns]\n" + finalSummary;
+        var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
+        {
+            new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
+        };
+        preview.AddRange(plan.TailMessages);
+        var violations = ReductionReplayer.FindInvariantViolations(preview);
+        if (violations.Count > 0)
+        {
+            var reason = "compaction result would break tool pairing: " + string.Join("; ", violations);
+            await TrySendCompactionFailedAsync(compactionId, reason).ConfigureAwait(false);
+            if (manual)
+            {
+                return new CompactionOutcome(false, _svc.Dialect.FormatCompactionFailed(reason), reason);
+            }
+
+            _svc.Trace.Log("context", $"auto compaction rejected: {reason}");
+            _autoCompactCooldown = AutoCompactCooldownSteps;
+            return new CompactionOutcome(false, null, reason);
+        }
+
+        var beforeTokens = plan.TokensBefore;
+        var afterTokens = TokenEstimator.EstimateMessages(preview, _systemPrompt);
+        _store.AppendCompaction(
+            finalSummary,
+            beforeTokens,
+            afterTokens,
+            plan.SummarizedIds,
+            plan.FirstKeptEntryId,
+            method);
+        _store.AppendModelUsage(
+            method == "manual" ? "compaction:manual" : $"compaction:{method}",
+            model.Id,
+            usage,
+            durationMs);
+        _lastReductionAt = _time.GetUtcNow();
+        InvalidateContextAnchor();
+        MarkActivity();
+        CheckProgressGate(method, model, beforeTokens, afterTokens);
+
+        await _manager.SendUpdateRawAsync(SessionId, new AcpSessionUpdate(
+            SessionUpdate: "compaction_update",
+            CompactionId: compactionId,
+            Status: "completed",
+            Summary: [new AcpCompactionSummaryEntry("text", finalSummary)]), ct).ConfigureAwait(false);
+        await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
+
+        if (manual)
+        {
+            return new CompactionOutcome(
+                true,
+                _svc.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {plan.SummarizedIds.Count} messages."),
+                null);
+        }
+
+        return new CompactionOutcome(true, null, null);
+    }
+
+    /// <summary>Summarize the oldest turns with the model and record a compaction entry.</summary>
+    private async Task<string?> CompactAsync(bool manual, string? focus, CancellationToken ct)
+    {
+        var outcome = await CompactCoreAsync(
+            manual,
+            focus,
+            manual ? "manual" : "auto",
+            allowPreSummaryCache: !manual,
+            ct).ConfigureAwait(false);
+        return outcome.Reply;
+    }
+
+    // ---------------- background pre-summary ----------------
+
+    /// <summary>
+    /// Called when a turn ends while the session is idle. Starts a background summary when the
+    /// estimated context reaches the warning level, caching the result for the next threshold hit.
+    /// Background work only computes text: store writes and ACP updates stay on the main loop.
+    /// </summary>
+    private void MaybeStartPreSummary()
+    {
+        var cfg = _svc.Config.Compaction!;
+        if (!cfg.Auto || !cfg.PreSummary || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var model = _model;
+        if (model is null)
+        {
+            return;
+        }
+
+        var provider = _svc.Catalog.ProviderFor(model);
+        if (provider is null)
+        {
+            return;
+        }
+
+        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var warm = (long)Math.Ceiling(trigger * EffectivePreSummaryPercent(cfg));
+        var tokens = EstimateCurrentContextTokens();
+        if (tokens < warm)
+        {
+            return;
+        }
+
+        var plan = BuildCompactionPlan(manual: false, out var planError);
+        if (plan is null)
+        {
+            if (planError is not null)
+            {
+                _svc.Trace.Log("context", $"pre-summary skipped: {planError}");
+            }
+
+            return;
+        }
+
+        CancellationTokenSource? previousCts = null;
+        Task? previousTask = null;
+        lock (_preSummaryGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_preSummaryCache is not null &&
+                _preSummaryCache.TargetEventIds.SequenceEqual(plan.SummarizedIds, StringComparer.Ordinal))
+            {
+                return;
+            }
+
+            _preSummaryGeneration++;
+            var generation = _preSummaryGeneration;
+            previousCts = _preSummaryCts;
+            previousTask = _preSummaryTask;
+            _preSummaryCts = null;
+            _preSummaryCache = null;
+            var cts = new CancellationTokenSource();
+            _preSummaryCts = cts;
+            _preSummaryTask = Task.Run(async () =>
+            {
+                // Chain any still-running earlier pre-summary so DisposeAsync waits for both.
+                if (previousTask is not null)
+                {
+                    try
+                    {
+                        await previousTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                await RunPreSummaryAsync(generation, model, provider, plan, cts).ConfigureAwait(false);
+            });
+        }
+
+        if (previousCts is not null)
+        {
+            try
+            {
+                previousCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private async Task RunPreSummaryAsync(
+        int generation,
+        ResolvedModel model,
+        ResolvedProvider provider,
+        CompactionPlan plan,
+        CancellationTokenSource cts)
+    {
+        try
+        {
+            var ct = cts.Token;
+            var stopwatch = Stopwatch.StartNew();
+            var (text, callUsage, _) = await GenerateSummaryAsync(
+                model,
+                provider,
+                plan,
+                focus: null,
+                compactionId: null,
+                ct).ConfigureAwait(false);
+            stopwatch.Stop();
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return;
+            }
+
+            lock (_preSummaryGate)
+            {
+                if (Volatile.Read(ref _disposed) == 0 && _preSummaryGeneration == generation)
+                {
+                    _preSummaryCache = new PreSummaryCache(
+                        text,
+                        plan.SummarizedIds,
+                        plan.TokensBefore,
+                        model.Id,
+                        callUsage,
+                        stopwatch.ElapsedMilliseconds);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by a new turn, session/cancel or dispose: discard silently.
+        }
+        catch (Exception ex)
+        {
+            // Provider failures never surface to the user and never persist a stale summary.
+            _svc.Trace.Log("context", $"pre-summary failed: {ex.Message}");
+        }
+        finally
+        {
+            lock (_preSummaryGate)
+            {
+                if (_preSummaryGeneration == generation)
+                {
+                    _preSummaryCts = null;
+                    _preSummaryTask = null;
+                }
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void CancelPreSummary(bool clearCache)
+    {
+        CancellationTokenSource? cts;
+        lock (_preSummaryGate)
+        {
+            _preSummaryGeneration++;
+            cts = _preSummaryCts;
+            _preSummaryCts = null;
+            if (clearCache)
+            {
+                _preSummaryCache = null;
+            }
+        }
+
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+}

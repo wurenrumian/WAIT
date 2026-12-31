@@ -26,10 +26,12 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
         var prefix = baseUrl == ProviderHttp.DefaultGoogleBaseUrl
             ? baseUrl + "/v1beta"
             : baseUrl;
-        var uri = new Uri($"{prefix}/models/{Uri.EscapeDataString(rawModel)}:streamGenerateContent?alt=sse");
+        var uri = ProviderHttp.ParseUri($"{prefix}/models/{Uri.EscapeDataString(rawModel)}:streamGenerateContent?alt=sse");
 
-        using var message = ProviderHttp.CreateRequest(
+        using var response = await ProviderHttp.SendAsync(
+            _http,
             request,
+            apiKey,
             uri,
             writer => WriteRequestBody(writer, request),
             (req, content) =>
@@ -38,16 +40,17 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                 {
                     ProviderHttp.SetHeader(req, content, "x-goog-api-key", apiKey);
                 }
-            });
-
-        using var response = await ProviderHttp.SendAsync(_http, message, ct).ConfigureAwait(false);
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
 
         var providerLabel = ProviderHttp.ProviderLabel(request);
         var reader = new SseReader(stream);
         var toolCallCounter = 0;
         var hasToolCall = false;
         var completed = false;
+        UsageEvent? pendingUsage = null;
+        string? finishReason = null;
 
         await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
         {
@@ -105,7 +108,8 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                             var argumentsJson = GetArgumentsJson(functionCall);
                             var index = toolCallCounter++;
                             hasToolCall = true;
-                            yield return new ToolCallStartEvent(index, $"call_{index}", name);
+                            var callId = $"call_{Guid.NewGuid():N}"[..16];
+                            yield return new ToolCallStartEvent(index, callId, name);
                             yield return new ToolCallArgsDeltaEvent(index, argumentsJson);
                             yield return new ToolCallEndEvent(index);
                         }
@@ -115,24 +119,40 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                 chunkFinishReason = ProviderHttp.TryGetString(candidate, "finishReason");
             }
 
-            if (root.TryGetProperty("usageMetadata", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            if (!completed && root.TryGetProperty("usageMetadata", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
                 var input = ProviderHttp.TryGetLong(usage, "promptTokenCount") ?? 0;
                 var output = ProviderHttp.TryGetLong(usage, "candidatesTokenCount") ?? 0;
                 var cached = ProviderHttp.TryGetLong(usage, "cachedContentTokenCount");
-                yield return new UsageEvent(input, output, cached);
+                pendingUsage = new UsageEvent(input, output, cached);
             }
 
             if (!completed && !string.IsNullOrEmpty(chunkFinishReason))
             {
+                finishReason = chunkFinishReason;
+            }
+
+            // Emit usage strictly before completion. If the finish chunk carries no usage yet,
+            // wait for the trailing usage chunk (or EOF) before closing the stream.
+            if (!completed && finishReason is not null && pendingUsage is not null)
+            {
+                yield return pendingUsage;
+                pendingUsage = null;
                 completed = true;
-                yield return new CompletedEvent(MapFinishReason(chunkFinishReason, hasToolCall));
+                yield return new CompletedEvent(MapFinishReason(finishReason, hasToolCall));
             }
         }
 
         if (!completed)
         {
-            yield return new CompletedEvent(hasToolCall ? "tool_use" : "end_turn");
+            if (pendingUsage is not null)
+            {
+                yield return pendingUsage;
+            }
+
+            yield return new CompletedEvent(finishReason is not null
+                ? MapFinishReason(finishReason, hasToolCall)
+                : hasToolCall ? "tool_use" : "end_turn");
         }
     }
 
@@ -218,7 +238,32 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
 
         var maxTokens = ProviderHttp.ResolveMaxTokens(request);
         var hasEffort = ProviderHttp.TryGetReasoningEffort(request, out var effort);
-        if (maxTokens is not null || hasEffort)
+        long? thinkingBudget = null;
+        if (hasEffort)
+        {
+            var desired = effort.ToLowerInvariant() switch
+            {
+                "low" => 1024L,
+                "medium" => 4096L,
+                "high" => 8192L,
+                "max" => 16384L,
+                _ => 4096L,
+            };
+            if (maxTokens is { } cap)
+            {
+                // Match Anthropic's constraint: thinking budget must stay below max output.
+                if (cap > 1024)
+                {
+                    thinkingBudget = Math.Min(cap - 1, Math.Max(1024L, desired));
+                }
+            }
+            else
+            {
+                thinkingBudget = desired;
+            }
+        }
+
+        if (maxTokens is not null || thinkingBudget is not null)
         {
             writer.WriteStartObject("generationConfig");
             if (maxTokens is { } max)
@@ -226,16 +271,8 @@ public sealed class GoogleGenAiClient(HttpClient http) : IModelClient
                 writer.WriteNumber("maxOutputTokens", max);
             }
 
-            if (hasEffort)
+            if (thinkingBudget is { } budget)
             {
-                var budget = effort.ToLowerInvariant() switch
-                {
-                    "low" => 1024L,
-                    "medium" => 4096L,
-                    "high" => 8192L,
-                    "max" => 16384L,
-                    _ => 4096L,
-                };
                 writer.WriteStartObject("thinkingConfig");
                 writer.WriteBoolean("includeThoughts", true);
                 writer.WriteNumber("thinkingBudget", budget);

@@ -122,7 +122,10 @@ public sealed record AcpToolLocation(
 
 public sealed record AcpToolContentItem(
     string Type,
-    AcpContentBlock? Content = null);
+    AcpContentBlock? Content = null,
+    string? Path = null,
+    string? OldText = null,
+    string? NewText = null);
 
 public sealed record AcpCommandInfo(
     string Name,
@@ -139,9 +142,8 @@ public sealed record AcpSessionUpdate(
     string? Title = null,
     string? Kind = null,
     string? Status = null,
-    JsonElement? RawInput = null,
+    JsonElement?     RawInput = null,
     JsonElement? RawOutput = null,
-    List<AcpToolContentItem>? ToolContent = null,
     List<AcpToolLocation>? Locations = null,
     long? Used = null,
     long? Size = null,
@@ -152,9 +154,24 @@ public sealed record AcpSessionUpdate(
     string? Error = null,
     List<AcpCompactionSummaryEntry>? Summary = null);
 
+public sealed record AcpToolCallUpdate(
+    string SessionUpdate,
+    string? ToolCallId = null,
+    string? Title = null,
+    string? Kind = null,
+    string? Status = null,
+    JsonElement? RawInput = null,
+    JsonElement? RawOutput = null,
+    List<AcpToolContentItem>? Content = null,
+    List<AcpToolLocation>? Locations = null);
+
 public sealed record SessionUpdateNotification(
     string SessionId,
     AcpSessionUpdate Update);
+
+public sealed record ToolSessionUpdateNotification(
+    string SessionId,
+    AcpToolCallUpdate Update);
 
 public sealed record AcpPermissionOption(
     string OptionId,
@@ -166,7 +183,9 @@ public sealed record AcpPermissionToolCall(
     string? Title = null,
     string? Kind = null,
     string? Status = null,
-    JsonElement? RawInput = null);
+    JsonElement? RawInput = null,
+    List<AcpToolContentItem>? Content = null,
+    List<AcpToolLocation>? Locations = null);
 
 public sealed record RequestPermissionParams(
     string SessionId,

@@ -19,9 +19,11 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
         var apiKey = ProviderHttp.ResolveApiKey(request, ProviderHttp.OpenAiCompletionsApi);
         var baseUrl = ProviderHttp.ResolveBaseUrl(request.Provider, ProviderHttp.DefaultOpenAiBaseUrl);
-        var uri = new Uri(baseUrl + "/chat/completions");
-        using var message = ProviderHttp.CreateRequest(
+        var uri = ProviderHttp.ParseUri(baseUrl + "/chat/completions");
+        using var response = await ProviderHttp.SendAsync(
+            _http,
             request,
+            apiKey,
             uri,
             writer => WriteRequestBody(writer, request),
             (req, content) =>
@@ -30,10 +32,9 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                 {
                     ProviderHttp.SetHeader(req, content, "Authorization", "Bearer " + apiKey);
                 }
-            });
-
-        using var response = await ProviderHttp.SendAsync(_http, message, ct).ConfigureAwait(false);
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
 
         var providerLabel = ProviderHttp.ProviderLabel(request);
         var reader = new SseReader(stream);
@@ -235,7 +236,10 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             return fragment;
         }
 
-        if (existing.EndsWith(fragment, StringComparison.Ordinal))
+        // Some compatible servers resend the complete id/name in a later chunk; ignore only an
+        // exact repeat. Never deduplicate a partial suffix: streaming fragments are incremental
+        // and may legitimately repeat characters ("she"+"l"+"l", "call_1"+"1").
+        if (string.Equals(existing, fragment, StringComparison.Ordinal))
         {
             return existing;
         }
@@ -342,6 +346,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
 
     private static void WriteToolResults(Utf8JsonWriter writer, IReadOnlyList<ContentPart> parts)
     {
+        List<ImagePart>? images = null;
         foreach (var part in parts)
         {
             if (part is not ToolResultPart result)
@@ -352,9 +357,39 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             writer.WriteStartObject();
             writer.WriteString("role", "tool");
             writer.WriteString("tool_call_id", result.CallId);
-            writer.WriteString("content", result.Content ?? string.Empty);
+            writer.WriteString("content", ProviderHttp.ToolResultText(result));
+            writer.WriteEndObject();
+
+            if (result.Images is { Count: > 0 })
+            {
+                images ??= [];
+                images.AddRange(result.Images);
+            }
+        }
+
+        if (images is not { Count: > 0 })
+        {
+            return;
+        }
+
+        // Chat Completions tool messages are text-only; follow them with image content in a
+        // user message so vision models still see screenshots returned by tools.
+        writer.WriteStartObject();
+        writer.WriteString("role", "user");
+        writer.WritePropertyName("content");
+        writer.WriteStartArray();
+        foreach (var image in images)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "image_url");
+            writer.WriteStartObject("image_url");
+            writer.WriteString("url", ProviderHttp.DataUrl(image));
+            writer.WriteEndObject();
             writer.WriteEndObject();
         }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
     }
 
     private static void WriteUserContent(Utf8JsonWriter writer, IReadOnlyList<ContentPart> parts)

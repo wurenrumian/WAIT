@@ -4,13 +4,18 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Wait.Cli.Config;
 
 namespace Wait.Cli.Providers;
 
 /// <summary>Shared HTTP/auth/JSON/error helpers for provider clients.</summary>
-internal static class ProviderHttp
+internal static partial class ProviderHttp
 {
+    public const int MaxErrorBodyBytes = 32 * 1024;
+    private const int MaxRetryAttempts = 3;
+    private const int BaseRetryDelayMs = 100;
+    private const int MaxRetryDelayMs = 30_000;
     public const string OpenAiCompletionsApi = "openai-completions";
     public const string OpenAiResponsesApi = "openai-responses";
     public const string AnthropicMessagesApi = "anthropic-messages";
@@ -159,7 +164,28 @@ internal static class ProviderHttp
         }
     }
 
-    public static HttpContent CreateJsonContent(Action<Utf8JsonWriter> writeBody)
+    public static Uri ParseUri(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri))
+        {
+            throw new ProviderRequestException($"Invalid provider URL: {value}");
+        }
+
+        return uri;
+    }
+
+    public static string ToolResultText(ToolResultPart result)
+    {
+        var content = result.Content ?? string.Empty;
+        if (!result.IsError)
+        {
+            return content;
+        }
+
+        return content.Length == 0 ? "Error" : "Error: " + content;
+    }
+
+    public static byte[] CreateJsonBytes(Action<Utf8JsonWriter> writeBody)
     {
         var buffer = new ArrayBufferWriter<byte>(1024);
         using (var writer = new Utf8JsonWriter(buffer))
@@ -167,18 +193,17 @@ internal static class ProviderHttp
             writeBody(writer);
         }
 
-        var content = new ReadOnlyMemoryContent(buffer.WrittenMemory);
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        return content;
+        return buffer.WrittenSpan.ToArray();
     }
 
     public static HttpRequestMessage CreateRequest(
         ModelRequest request,
         Uri uri,
-        Action<Utf8JsonWriter> writeBody,
+        byte[] body,
         Action<HttpRequestMessage, HttpContent>? applyAuth = null)
     {
-        var content = CreateJsonContent(writeBody);
+        var content = new ReadOnlyMemoryContent(body);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         var message = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
         applyAuth?.Invoke(message, content);
 
@@ -214,12 +239,89 @@ internal static class ProviderHttp
         content.Headers.TryAddWithoutValidation(name, value);
     }
 
-    public static async Task<HttpResponseMessage> SendAsync(HttpClient http, HttpRequestMessage request, CancellationToken ct)
+    public static async Task<HttpResponseMessage> SendAsync(
+        HttpClient http,
+        ModelRequest request,
+        string? apiKey,
+        Uri uri,
+        Action<Utf8JsonWriter> writeBody,
+        Action<HttpRequestMessage, HttpContent>? applyAuth,
+        CancellationToken ct)
     {
-        HttpResponseMessage response;
+        var body = CreateJsonBytes(writeBody);
+        var timeoutMs = request.Provider.TimeoutMs;
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var message = CreateRequest(request, uri, body, applyAuth);
+            using CancellationTokenSource? timeoutCts = timeoutMs is > 0
+                ? new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Min(timeoutMs.Value, int.MaxValue)))
+                : null;
+            using CancellationTokenSource? linkedCts = timeoutCts is null
+                ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+            var attemptToken = linkedCts?.Token ?? ct;
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, attemptToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                var timeoutError = new ProviderRequestException("Provider request timed out", retryable: true, inner: ex);
+                if (attempt < MaxRetryAttempts)
+                {
+                    await DelayRetryAsync(null, attempt, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                throw timeoutError;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                var transportError = new ProviderRequestException($"Provider request failed: {ex.Message}", retryable: true, inner: ex);
+                if (attempt < MaxRetryAttempts)
+                {
+                    await DelayRetryAsync(null, attempt, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                throw transportError;
+            }
+
+            if (response.IsSuccessStatusCode)
+            {
+                return response;
+            }
+
+            var status = (int)response.StatusCode;
+            var retryAfterMs = ParseRetryAfter(response.Headers);
+            if (IsRetryableStatus(status) && attempt < MaxRetryAttempts)
+            {
+                response.Dispose();
+                await DelayRetryAsync(retryAfterMs, attempt, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            using (response)
+            {
+                var errorBody = await ReadErrorBodyAsync(response.Content, ct).ConfigureAwait(false);
+                throw CreateHttpError(response, errorBody, apiKey);
+            }
+        }
+    }
+
+    public static async Task<Stream> OpenSseStreamAsync(HttpResponseMessage response, CancellationToken ct)
+    {
         try
         {
-            response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            return new RetryableStream(stream);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -229,36 +331,16 @@ internal static class ProviderHttp
         {
             throw new ProviderRequestException("Provider request timed out", retryable: true, inner: ex);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is IOException or HttpRequestException)
         {
-            throw new ProviderRequestException($"Provider request failed: {ex.Message}", retryable: true, inner: ex);
+            throw new ProviderRequestException($"Provider stream failed: {ex.Message}", retryable: true, inner: ex);
         }
-
-        if (!response.IsSuccessStatusCode)
-        {
-            using (response)
-            {
-                string body;
-                try
-                {
-                    body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                {
-                    body = string.Empty;
-                }
-
-                throw CreateHttpError(response, body);
-            }
-        }
-
-        return response;
     }
 
-    public static ProviderRequestException CreateHttpError(HttpResponseMessage response, string body)
+    public static ProviderRequestException CreateHttpError(HttpResponseMessage response, string body, string? apiKey = null)
     {
         var status = (int)response.StatusCode;
-        var message = ExtractErrorMessage(body) ?? response.ReasonPhrase ?? "Request failed";
+        var message = ScrubSecrets(ExtractErrorMessage(body) ?? response.ReasonPhrase ?? "Request failed", apiKey);
         var code = ExtractErrorCode(body);
         return new ProviderRequestException(
             $"HTTP {status}: {message}",
@@ -270,7 +352,90 @@ internal static class ProviderHttp
     }
 
     public static bool IsRetryableStatus(int status)
-        => status is 408 or 409 or 429 || status >= 500;
+        => status is 408 or 429 || status is >= 500 and <= 599;
+
+    public static string ScrubSecrets(string? text, string? apiKey)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        var result = text;
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            result = result.Replace(apiKey, "[REDACTED]", StringComparison.Ordinal);
+        }
+
+        result = BearerTokenRegex().Replace(result, "Bearer [REDACTED]");
+        result = SecretSkRegex().Replace(result, "[REDACTED]");
+        result = SecretGoogleRegex().Replace(result, "[REDACTED]");
+        return result;
+    }
+
+    [GeneratedRegex(@"Bearer\s+[^\s""',}]+", RegexOptions.IgnoreCase)]
+    private static partial Regex BearerTokenRegex();
+
+    [GeneratedRegex(@"sk-[A-Za-z0-9_\-]{4,}")]
+    private static partial Regex SecretSkRegex();
+
+    [GeneratedRegex(@"AIza[0-9A-Za-z_\-]{4,}")]
+    private static partial Regex SecretGoogleRegex();
+
+    private static async Task DelayRetryAsync(int? retryAfterMs, int attempt, CancellationToken ct)
+    {
+        long delayMs;
+        if (retryAfterMs is >= 0)
+        {
+            delayMs = Math.Min(retryAfterMs.Value, MaxRetryDelayMs);
+        }
+        else
+        {
+            delayMs = Math.Min(MaxRetryDelayMs, (long)BaseRetryDelayMs << Math.Min(attempt - 1, 10));
+        }
+
+        if (delayMs > 0)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<string> ReadErrorBodyAsync(HttpContent content, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var buffer = ArrayPool<byte>.Shared.Rent(MaxErrorBodyBytes);
+            try
+            {
+                var total = 0;
+                while (total < MaxErrorBodyBytes)
+                {
+                    var read = await stream.ReadAsync(buffer.AsMemory(total, MaxErrorBodyBytes - total), ct).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    total += read;
+                }
+
+                return Encoding.UTF8.GetString(buffer, 0, total);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
 
     public static int? ParseRetryAfter(HttpResponseHeaders headers)
     {
@@ -613,4 +778,85 @@ internal static class ProviderHttp
 
     private static string? NonEmpty(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    private sealed class RetryableStream(Stream inner) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try
+            {
+                return inner.Read(buffer, offset, count);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                throw Wrap(ex);
+            }
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            try
+            {
+                return inner.Read(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                throw Wrap(ex);
+            }
+        }
+
+        public override int ReadByte()
+        {
+            try
+            {
+                return inner.ReadByte();
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                throw Wrap(ex);
+            }
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                throw Wrap(ex);
+            }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush() => inner.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => inner.SetLength(value);
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync()
+            => base.DisposeAsync();
+
+        private static ProviderRequestException Wrap(Exception ex)
+            => new($"Provider stream interrupted: {ex.Message}", retryable: true, inner: ex);
+    }
 }

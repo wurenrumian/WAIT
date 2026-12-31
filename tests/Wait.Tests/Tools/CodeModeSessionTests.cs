@@ -370,7 +370,7 @@ public sealed class CodeModeSessionTests
 
     private static string UpdateText(JsonElement update)
     {
-        if (update.TryGetProperty("toolContent", out var content) &&
+        if (update.TryGetProperty("content", out var content) &&
             content.ValueKind == JsonValueKind.Array &&
             content.GetArrayLength() > 0 &&
             content[0].TryGetProperty("content", out var block) &&
@@ -558,7 +558,7 @@ public sealed class CodeModeSessionTests
         Assert.Contains(result.Updates, u =>
             u.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
             u.TryGetProperty("status", out var status) && status.GetString() == "failed" &&
-            u.TryGetProperty("toolContent", out var content) &&
+            u.TryGetProperty("content", out var content) &&
             content.ValueKind == JsonValueKind.Array && content.GetArrayLength() > 0 &&
             content[0].GetProperty("content").GetProperty("text").GetString()!.Contains("Permission denied"));
     }

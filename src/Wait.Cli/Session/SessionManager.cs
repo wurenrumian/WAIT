@@ -385,6 +385,20 @@ public sealed class SessionManager : IAsyncDisposable
             ct);
     }
 
+    internal ValueTask SendUpdateRawAsync(string sessionId, AcpToolCallUpdate update, CancellationToken ct)
+    {
+        if (_peer is null)
+        {
+            throw new InvalidOperationException("Peer not attached.");
+        }
+
+        return _peer.SendNotificationAsync(
+            "session/update",
+            new ToolSessionUpdateNotification(sessionId, update),
+            AcpJsonContext.Default.ToolSessionUpdateNotification,
+            ct);
+    }
+
     internal Task<RequestPermissionResponse> RequestPermissionAsync(
         string sessionId,
         RequestPermissionParams request,
@@ -695,7 +709,7 @@ public sealed class SessionManager : IAsyncDisposable
 
         await SendUpdateRawAsync(
             session.SessionId,
-            new AcpSessionUpdate(
+            new AcpToolCallUpdate(
                 SessionUpdate: "tool_call",
                 ToolCallId: toolCallId,
                 Title: "shell: echo w8-probe",
@@ -733,7 +747,7 @@ public sealed class SessionManager : IAsyncDisposable
 
         await SendUpdateRawAsync(
             session.SessionId,
-            new AcpSessionUpdate(
+            new AcpToolCallUpdate(
                 SessionUpdate: "tool_call_update",
                 ToolCallId: toolCallId,
                 Status: approved ? "completed" : "failed",

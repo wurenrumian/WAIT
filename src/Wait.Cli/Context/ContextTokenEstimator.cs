@@ -47,21 +47,26 @@ public static class ContextTokenEstimator
         UsageAnchor? anchor,
         int currentEpoch)
     {
-        var systemAndTools = TokenEstimator.Estimate(systemPrompt) + Math.Max(0, toolsTokens);
-        var fallback = TokenEstimator.EstimateMessages(view, systemPrompt) + Math.Max(0, toolsTokens);
+        return Estimate(view, TokenEstimator.Estimate(systemPrompt), toolsTokens, anchor, currentEpoch);
+    }
+
+    /// <summary>Same as the string overload, with a precomputed system-prompt token estimate.</summary>
+    public static long Estimate(
+        IReadOnlyList<ChatMessage> view,
+        long systemTokens,
+        long toolsTokens,
+        UsageAnchor? anchor,
+        int currentEpoch)
+    {
+        var systemAndTools = Math.Max(0, systemTokens) + Math.Max(0, toolsTokens);
         if (anchor is null
             || anchor.PromptTokens <= 0
             || anchor.ContextEpoch != currentEpoch
             || anchor.ViewCount <= 0
-            || anchor.ViewCount > view.Count)
+            || anchor.ViewCount > view.Count
+            || !string.Equals(view[anchor.ViewCount - 1].Id, anchor.LastMessageId, StringComparison.Ordinal))
         {
-            return fallback;
-        }
-
-        var anchorIndex = anchor.ViewCount - 1;
-        if (!string.Equals(view[anchorIndex].Id, anchor.LastMessageId, StringComparison.Ordinal))
-        {
-            return fallback;
+            return systemAndTools + TokenEstimator.EstimateMessages(view);
         }
 
         long delta = 0;

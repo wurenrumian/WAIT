@@ -252,7 +252,7 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
 
 static void PrintHelp(IAcpDialect dialect)
 {
-    Console.WriteLine($"WAIT (w8) — headless ACP runtime (dialect version {dialect.AdvertisedVersion})");
+    Console.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
     Console.WriteLine("Usage:");
     Console.WriteLine("  w8 acp [--trace-file <path>] [--trace-stderr]");
     Console.WriteLine("  w8 config dump [--json] | config schema");

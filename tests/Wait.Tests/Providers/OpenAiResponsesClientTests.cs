@@ -152,7 +152,7 @@ public sealed class OpenAiResponsesClientTests
 
         Assert.Equal("function_call_output", input[4].GetProperty("type").GetString());
         Assert.Equal("call_9", input[4].GetProperty("call_id").GetString());
-        Assert.Equal("data", input[4].GetProperty("output").GetString());
+        Assert.Equal("Error: data", input[4].GetProperty("output").GetString());
 
         Assert.Equal("user", input[5].GetProperty("role").GetString());
         Assert.Equal("thanks", input[5].GetProperty("content").GetString());
@@ -193,5 +193,64 @@ public sealed class OpenAiResponsesClientTests
             async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
         Assert.Contains("model exploded", ex.Message);
         Assert.Equal("server_error", ex.ErrorCode);
+    }
+
+    [Fact]
+    public async Task CompleteEvent_WithoutStreamOutputIndex_DoesNotDuplicateToolCall()
+    {
+        var builder = new StringBuilder();
+        void Add(string data)
+            => builder.Append("data: ").Append(data).Append("\n\n");
+        Add("{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"read\",\"arguments\":\"\"}}");
+        Add("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"a\\\"}\"}");
+        Add("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]},{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"ENC\"},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}]}}");
+
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(builder.ToString()));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "openai-responses",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("openai-responses", auth: null, apiKey: "sk-test"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var start = Assert.Single(events.OfType<ToolCallStartEvent>());
+        Assert.Equal(0, start.Index);
+        Assert.Equal("call_9", start.CallId);
+        Assert.Single(events.OfType<ToolCallArgsDeltaEvent>());
+        var end = Assert.Single(events.OfType<ToolCallEndEvent>());
+        Assert.Equal(0, end.Index);
+        Assert.IsType<CompletedEvent>(events[^1]);
+    }
+
+    [Fact]
+    public async Task ToolResult_ErrorAndImages_AreSentInFunctionCallOutput()
+    {
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        using var router = new ModelRouter(handler);
+        var messages = new List<ChatMessage>
+        {
+            ProviderFixtures.Assistant(new ToolUsePart("call_9", "screenshot", "{}")),
+            ProviderFixtures.Tool(
+                "call_9",
+                "failed",
+                isError: true,
+                images: [new ImagePart("image/png", [1, 2, 3])]),
+        };
+        var request = ProviderFixtures.Request(
+            "openai-responses",
+            messages,
+            systemPrompt: string.Empty,
+            provider: ProviderFixtures.Provider("openai-responses", auth: null, apiKey: "sk-test"));
+
+        await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var input = handler.Requests[0].Json().GetProperty("input");
+        var output = input[1].GetProperty("output");
+        Assert.Equal(JsonValueKind.Array, output.ValueKind);
+        Assert.Equal("input_text", output[0].GetProperty("type").GetString());
+        Assert.Equal("Error: failed", output[0].GetProperty("text").GetString());
+        Assert.Equal("input_image", output[1].GetProperty("type").GetString());
+        Assert.Equal("data:image/png;base64,AQID", output[1].GetProperty("image_url").GetString());
     }
 }

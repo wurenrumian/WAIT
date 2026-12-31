@@ -21,6 +21,10 @@ public sealed class WriteEditToolTests
         Assert.Equal("hello world\n", await File.ReadAllTextAsync(full));
         Assert.Single(result.Locations!);
         Assert.Equal(full, result.Locations![0].Path);
+        var createDiff = Assert.Single(result.Diffs!);
+        Assert.Equal(full, createDiff.Path);
+        Assert.Null(createDiff.OldText);
+        Assert.Equal("hello world\n", createDiff.NewText);
     }
 
     [Fact]
@@ -34,6 +38,9 @@ public sealed class WriteEditToolTests
 
         Assert.False(result.IsError);
         Assert.Equal("short", await File.ReadAllTextAsync(full));
+        var diff = Assert.Single(result.Diffs!);
+        Assert.Equal("long original content", diff.OldText);
+        Assert.Equal("short", diff.NewText);
     }
 
     [Fact]
@@ -68,6 +75,31 @@ public sealed class WriteEditToolTests
         Assert.Single(result.Locations!);
         Assert.Equal(2, result.Locations![0].Line);
         Assert.Equal(full, result.Locations![0].Path);
+        var diff = Assert.Single(result.Diffs!);
+        Assert.Equal(full, diff.Path);
+        Assert.Equal("line1\nfoo\nline3\n", diff.OldText);
+        Assert.Equal("line1\nbar\nline3\n", diff.NewText);
+    }
+
+    [Fact]
+    public async Task Edit_ManyReplacements_KeepsFullDiffForOrca()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("many.txt");
+        var oldContent = string.Join("\n", Enumerable.Repeat("foo", 25)) + "\n";
+        await File.WriteAllTextAsync(full, oldContent);
+
+        var result = await h.RunAsync("edit", h.Args(
+            ("path", "many.txt"),
+            ("oldString", "foo"),
+            ("newString", "bar"),
+            ("replaceAll", true)));
+
+        Assert.False(result.IsError);
+        Assert.Contains("more changes omitted", result.Output);
+        var diff = Assert.Single(result.Diffs!);
+        Assert.Equal(oldContent, diff.OldText);
+        Assert.Equal(string.Join("\n", Enumerable.Repeat("bar", 25)) + "\n", diff.NewText);
     }
 
     [Fact]
