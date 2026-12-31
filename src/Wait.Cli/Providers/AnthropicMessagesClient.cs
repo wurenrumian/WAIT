@@ -21,9 +21,11 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         var endpoint = baseUrl == ProviderHttp.DefaultAnthropicBaseUrl
             ? baseUrl + "/v1/messages"
             : baseUrl + "/messages";
-        var uri = new Uri(endpoint);
-        using var message = ProviderHttp.CreateRequest(
+        var uri = ProviderHttp.ParseUri(endpoint);
+        using var response = await ProviderHttp.SendAsync(
+            _http,
             request,
+            apiKey,
             uri,
             writer => WriteRequestBody(writer, request),
             (req, content) =>
@@ -34,10 +36,9 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                 }
 
                 ProviderHttp.SetHeader(req, content, "anthropic-version", AnthropicVersion);
-            });
-
-        using var response = await ProviderHttp.SendAsync(_http, message, ct).ConfigureAwait(false);
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            },
+            ct).ConfigureAwait(false);
+        await using var stream = await ProviderHttp.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
 
         var providerLabel = ProviderHttp.ProviderLabel(request);
         var reader = new SseReader(stream);
@@ -223,6 +224,11 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     if (root.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
                     {
                         rawStopReason = ProviderHttp.TryGetString(delta, "stop_reason");
+                    }
+
+                    foreach (var endEvent in CloseToolBlocks(toolBlocks))
+                    {
+                        yield return endEvent;
                     }
 
                     yield return new UsageEvent(inputTokens, outputTokens, cacheRead, cacheWrite);
@@ -436,6 +442,9 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     {
                         switch (part)
                         {
+                            case ThinkingPart thinking when !string.IsNullOrEmpty(thinking.EncryptedData):
+                                blocks.Add(new RedactedThinkingBlock(thinking.EncryptedData!));
+                                break;
                             case ThinkingPart thinking when !string.IsNullOrEmpty(thinking.Signature):
                                 blocks.Add(new ThinkingBlock(thinking.Text ?? string.Empty, thinking.Signature!));
                                 break;
@@ -509,6 +518,10 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
                     writer.WriteEndObject();
                     break;
 
+                case RedactedThinkingBlock redacted:
+                    WriteRedactedThinking(writer, redacted.EncryptedData);
+                    break;
+
                 case ToolUseBlock toolUse:
                     writer.WriteStartObject();
                     writer.WriteString("type", "tool_use");
@@ -561,6 +574,44 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
         writer.WriteEndObject();
     }
 
+    private static void WriteRedactedThinking(Utf8JsonWriter writer, string encryptedData)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(encryptedData);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var root = document.RootElement;
+                if (root.TryGetProperty("type", out var type)
+                    && type.ValueKind == JsonValueKind.String
+                    && type.GetString() == "redacted_thinking"
+                    && root.TryGetProperty("data", out var data)
+                    && data.ValueKind == JsonValueKind.String)
+                {
+                    root.WriteTo(writer);
+                    return;
+                }
+
+                if (root.TryGetProperty("data", out var dataOnly) && dataOnly.ValueKind == JsonValueKind.String)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "redacted_thinking");
+                    writer.WriteString("data", dataOnly.GetString());
+                    writer.WriteEndObject();
+                    return;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        writer.WriteStartObject();
+        writer.WriteString("type", "redacted_thinking");
+        writer.WriteString("data", encryptedData);
+        writer.WriteEndObject();
+    }
+
     private static void WriteImageBlock(Utf8JsonWriter writer, string mimeType, byte[] data)
     {
         writer.WriteStartObject();
@@ -580,6 +631,8 @@ public sealed class AnthropicMessagesClient(HttpClient http) : IModelClient
     private sealed record ImageBlock(string MimeType, byte[] Data) : AnthropicBlock;
 
     private sealed record ThinkingBlock(string Thinking, string Signature) : AnthropicBlock;
+
+    private sealed record RedactedThinkingBlock(string EncryptedData) : AnthropicBlock;
 
     private sealed record ToolUseBlock(string Id, string Name, string ArgumentsJson) : AnthropicBlock;
 

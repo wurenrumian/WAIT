@@ -21,14 +21,19 @@ public sealed class ModelRouter : IModelClient, IDisposable
         {
             var socketsHandler = new SocketsHttpHandler
             {
+                ConnectTimeout = TimeSpan.FromSeconds(15),
+                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                EnableMultipleHttp2Connections = true,
+                KeepAlivePingDelay = TimeSpan.FromSeconds(30),
+                KeepAlivePingTimeout = TimeSpan.FromSeconds(15),
+                AutomaticDecompression = DecompressionMethods.All,
             };
             _http = new HttpClient(socketsHandler, disposeHandler: true);
         }
         else
         {
-            _http = new HttpClient(handler, disposeHandler: true);
+            _http = new HttpClient(handler, disposeHandler: false);
         }
 
         _http.Timeout = timeout ?? Timeout.InfiniteTimeSpan;

@@ -256,4 +256,60 @@ public sealed class OpenAiCompletionsClientTests
         Assert.True(ex.Retryable);
         Assert.Equal(2000, ex.RetryAfterMs);
     }
+
+    [Fact]
+    public async Task StreamingToolName_RepeatedCharacters_NotDropped()
+    {
+        var sse = TestHttp.SseData(
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"she\",\"arguments\":\"\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"1\",\"function\":{\"name\":\"l\",\"arguments\":\"\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"l\",\"arguments\":\"{}\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+            "[DONE]");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request("openai-completions", [ProviderFixtures.User("hi")]);
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var expected = new ModelStreamEvent[]
+        {
+            new ToolCallStartEvent(0, "call_11", "shell"),
+            new ToolCallArgsDeltaEvent(0, "{}"),
+            new ToolCallEndEvent(0),
+            new CompletedEvent("tool_use"),
+        };
+        Assert.Equal(expected, events);
+    }
+
+    [Fact]
+    public async Task ToolResult_ErrorIsAnnotated_AndImagesFollowAsUserBlocks()
+    {
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        using var router = new ModelRouter(handler);
+        var messages = new List<ChatMessage>
+        {
+            ProviderFixtures.Assistant(new ToolUsePart("call_1", "screenshot", "{}")),
+            ProviderFixtures.Tool(
+                "call_1",
+                "boom",
+                isError: true,
+                images: [new ImagePart("image/png", [1, 2, 3])]),
+        };
+        var request = ProviderFixtures.Request(
+            "openai-completions",
+            messages,
+            systemPrompt: string.Empty);
+
+        await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var outbound = handler.Requests[0].Json().GetProperty("messages");
+        Assert.Equal(3, outbound.GetArrayLength());
+        Assert.Equal("tool", outbound[1].GetProperty("role").GetString());
+        Assert.Equal("Error: boom", outbound[1].GetProperty("content").GetString());
+        Assert.Equal("user", outbound[2].GetProperty("role").GetString());
+        var imageBlock = outbound[2].GetProperty("content")[0];
+        Assert.Equal("image_url", imageBlock.GetProperty("type").GetString());
+        Assert.Equal("data:image/png;base64,AQID", imageBlock.GetProperty("image_url").GetProperty("url").GetString());
+    }
 }
