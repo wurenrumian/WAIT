@@ -43,6 +43,7 @@ tags: [feature-matrix, roadmap]
 | 特性 | 状态 | 说明 | 任务 |
 |---|---|---|---|
 | `read`（2000 行 / 50 KiB 分页 / 单行 2000 字符截断 / 目录列表 / 图片 / `local://` 溢出日志） | ✅ | 对齐 OpenCode v2 参数与默认 | T-0031 |
+| ACP 文件透明性：`locations` + 完整 `diff` 内容块（edit/write 全文 old/new）+ 权限预览 diff | ✅ | 对齐 OpenCode ACP `ToolCallContent::Diff`；16 MiB 帧以下设 8 MiB diff 上限，超限回退纯文本 | 2026-12-31 |
 | `write` / `edit`（`oldString`/`newString`/`replaceAll`，保留 snake 别名） | ✅ | 精确字符串替换，无模糊匹配 | T-0031 |
 | `glob`（`pattern`/`path`/`hidden`/`limit`，独立权限 action） | ✅ | | T-0031 |
 | `grep`（`pattern`/`path`/`include`/`context`/`literal`/`caseSensitive`/`limit`，独立权限 action） | ✅ | | T-0031 |

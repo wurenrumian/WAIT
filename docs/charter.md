@@ -1,6 +1,6 @@
 # WAIT — 初始意图与定位
 
-**WAIT** = **W**ithout **A**ny **I**nterface **T**oolkit，命令名 `w8`。
+**WAIT**（命令名 `w8`）：pure agent runtime。名字取自 `wait`——被宿主拉起后在 stdio 上等待请求与事件，自身不带 TUI、GUI 和插件系统。
 
 ## 为什么做
 

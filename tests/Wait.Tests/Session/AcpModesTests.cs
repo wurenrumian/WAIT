@@ -131,6 +131,12 @@ public sealed class AcpModesTests
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Edited."));
         await h.SendAsync(PromptJson(6, sid, "edit file"));
         using var perm2 = await h.ReadUntilMethodAsync("session/request_permission");
+        var permToolCall = perm2.RootElement.GetProperty("params").GetProperty("toolCall");
+        var permDiff = permToolCall.GetProperty("content").EnumerateArray()
+            .Single(c => c.GetProperty("type").GetString() == "diff");
+        Assert.Equal("old", permDiff.GetProperty("oldText").GetString());
+        Assert.Equal("new", permDiff.GetProperty("newText").GetString());
+        Assert.Equal(Path.Combine(h.WorkDirectory, "edit-me.txt"), permToolCall.GetProperty("locations")[0].GetProperty("path").GetString());
         await h.SendAsync(PermissionResponse(perm2.RootElement.GetProperty("id").GetRawText(), "allow_once"));
         var editRes = await h.ReadPromptResultAsync(6);
         Assert.Equal("end_turn", editRes.StopReason);
