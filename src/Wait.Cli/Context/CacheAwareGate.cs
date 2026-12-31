@@ -163,7 +163,13 @@ public static class CacheSuffixGuard
                         hash = MixByte(hash, 3);
                         hash = Mix(hash, image.MimeType);
                         hash = Mix(hash, image.Ref);
-                        hash = MixBytes(hash, image.Data);
+                        // A content-addressed Ref (sha256) identifies the bytes; hashing megabytes
+                        // of image data every step would defeat the cache-suffix guard's purpose.
+                        if (image.Ref is null)
+                        {
+                            hash = MixBytes(hash, image.Data);
+                        }
+
                         break;
                     case Providers.ToolUsePart use:
                         hash = MixByte(hash, 4);
@@ -182,7 +188,11 @@ public static class CacheSuffixGuard
                             foreach (var image in images)
                             {
                                 hash = Mix(hash, image.MimeType);
-                                hash = MixBytes(hash, image.Data);
+                                hash = Mix(hash, image.Ref);
+                                if (image.Ref is null)
+                                {
+                                    hash = MixBytes(hash, image.Data);
+                                }
                             }
                         }
 

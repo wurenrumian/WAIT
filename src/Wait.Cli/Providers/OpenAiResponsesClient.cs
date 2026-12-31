@@ -41,12 +41,12 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
         await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(sse.Data))
+            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
             {
                 continue;
             }
 
-            using var document = ProviderHttp.ParseSseJson(sse.Data, providerLabel);
+            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
@@ -663,7 +663,7 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
             {
                 writer.WriteStartObject();
                 writer.WriteString("type", "input_image");
-                writer.WriteString("image_url", ProviderHttp.DataUrl(image));
+                ProviderHttp.WriteDataUrlProperty(writer, "image_url", image);
                 writer.WriteEndObject();
             }
 
@@ -762,7 +762,7 @@ public sealed class OpenAiResponsesClient(HttpClient http) : IModelClient
             {
                 writer.WriteStartObject();
                 writer.WriteString("type", "input_image");
-                writer.WriteString("image_url", ProviderHttp.DataUrl(image));
+                ProviderHttp.WriteDataUrlProperty(writer, "image_url", image);
                 writer.WriteEndObject();
             }
 

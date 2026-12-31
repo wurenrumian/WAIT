@@ -93,7 +93,7 @@ public sealed class PreCompactionTests
     private static List<(string Type, string Raw)> ReadLogEntries(string path)
     {
         var result = new List<(string, string)>();
-        foreach (var line in File.ReadAllLines(path))
+        foreach (var line in SessionTestFile.ReadAllLines(path))
         {
             if (line.Length == 0)
             {

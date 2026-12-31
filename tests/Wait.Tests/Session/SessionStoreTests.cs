@@ -3,6 +3,7 @@ using System.Text.Json;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Xunit;
+using Wait.Tests.Support;
 
 namespace Wait.Tests.Session;
 
@@ -75,7 +76,7 @@ public sealed class SessionStoreTests : IDisposable
             Assert.Null(store.Header.TitleSource);
             Assert.True(store.Header.Timestamp > 0);
 
-            var firstLine = File.ReadLines(store.FilePath).First();
+            var firstLine = SessionTestFile.ReadLines(store.FilePath).First();
             using (var headerDoc = JsonDocument.Parse(firstLine))
             {
                 var root = headerDoc.RootElement;
@@ -384,7 +385,7 @@ public sealed class SessionStoreTests : IDisposable
         Assert.Equal(1_700_000_000_000, persisted.CreatedAt);
 
         // Original entries remain intact on disk.
-        var fileText = File.ReadAllText(reopened.FilePath);
+        var fileText = SessionTestFile.ReadAllText(reopened.FilePath);
         Assert.Contains("original user text", fileText);
         Assert.Contains("original assistant text", fileText);
         Assert.Contains("big output", fileText);
@@ -515,7 +516,7 @@ public sealed class SessionStoreTests : IDisposable
         var cwd = CreateCwd("proj-dispose");
         var sessionsRoot = Path.Combine(_root, "sessions");
         var store = SessionStore.Create(sessionsRoot, cwd);
-        var bytesBefore = File.ReadAllBytes(store.FilePath);
+        var bytesBefore = SessionTestFile.ReadAllBytes(store.FilePath);
         store.Dispose();
         Assert.Equal(string.Empty, store.AppendUserMessage("nope"));
         Assert.Equal(string.Empty, store.AppendAssistantMessage("nope"));
@@ -528,7 +529,7 @@ public sealed class SessionStoreTests : IDisposable
         Assert.Equal(string.Empty, store.AppendToolExecutionStart("c", "shell", 1));
         Assert.Equal(string.Empty, store.AppendSessionExit("normal", "normal"));
         Assert.Empty(store.Entries);
-        Assert.Equal(bytesBefore, File.ReadAllBytes(store.FilePath));
+        Assert.Equal(bytesBefore, SessionTestFile.ReadAllBytes(store.FilePath));
     }
 
     private static void AssertRawEqual(IReadOnlyList<ChatMessage> expected, IReadOnlyList<ChatMessage> actual)

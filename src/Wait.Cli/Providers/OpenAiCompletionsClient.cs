@@ -44,12 +44,12 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
         await foreach (var sse in reader.ReadEventsAsync(ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(sse.Data))
+            if (ProviderHttp.IsNullOrWhiteSpaceUtf8(sse.DataUtf8))
             {
                 continue;
             }
 
-            using var document = ProviderHttp.ParseSseJson(sse.Data, providerLabel);
+            using var document = ProviderHttp.ParseSseJson(sse.DataUtf8, providerLabel);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
@@ -383,7 +383,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
             writer.WriteStartObject();
             writer.WriteString("type", "image_url");
             writer.WriteStartObject("image_url");
-            writer.WriteString("url", ProviderHttp.DataUrl(image));
+            ProviderHttp.WriteDataUrlProperty(writer, "url", image);
             writer.WriteEndObject();
             writer.WriteEndObject();
         }
@@ -438,7 +438,7 @@ public sealed class OpenAiCompletionsClient(HttpClient http) : IModelClient
                     writer.WriteStartObject();
                     writer.WriteString("type", "image_url");
                     writer.WriteStartObject("image_url");
-                    writer.WriteString("url", ProviderHttp.DataUrl(image));
+                    ProviderHttp.WriteDataUrlProperty(writer, "url", image);
                     writer.WriteEndObject();
                     writer.WriteEndObject();
                     break;

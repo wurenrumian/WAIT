@@ -480,7 +480,7 @@ public sealed class CodeModeSessionTests
         Assert.Contains("got:echo:hi", outerOutput);
 
         // Only the outer tool call is persisted as tool_result so tool_use/tool_result pairing stays valid.
-        var toolResults = File.ReadAllLines(harness.FilePath)
+        var toolResults = SessionTestFile.ReadAllLines(harness.FilePath)
             .Where(line => !string.IsNullOrWhiteSpace(line))
             .Select(line => JsonDocument.Parse(line).RootElement)
             .Where(root => root.TryGetProperty("type", out var type) &&

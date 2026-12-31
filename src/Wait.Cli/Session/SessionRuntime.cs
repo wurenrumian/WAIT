@@ -448,7 +448,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable
             promptImages = PrepareImagesForStorage(promptImages);
         }
 
-        _store.AppendUserMessage(promptText, ToSessionImages(promptImages));
+        _store.AppendUserMessage(promptText, promptImages);
         MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 

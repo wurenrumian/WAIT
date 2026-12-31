@@ -30,7 +30,7 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
     private readonly Stream _input;
     private readonly Stream _output;
     private readonly TraceLogger _trace;
-    private readonly Channel<string> _outbound;
+    private readonly Channel<PooledByteBufferWriter> _outbound;
     private readonly CancellationTokenSource _writerCts = new();
     private readonly Task _writerTask;
     private readonly TaskCompletionSource<Exception?> _faulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -67,7 +67,7 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
         _output = output;
         _trace = trace;
         _leaveOpen = leaveOpen;
-        _outbound = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
+        _outbound = Channel.CreateBounded<PooledByteBufferWriter>(new BoundedChannelOptions(256)
         {
             SingleReader = true,
             SingleWriter = false,
@@ -98,23 +98,69 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
                 $"Outbound NDJSON line exceeds max {MaxLineBytes} bytes ({byteCount} bytes encoded).");
         }
 
-        if (Fault is { } fault)
-        {
-            throw new TransportClosedException("Outbound transport is closed: " + fault.Message, fault);
-        }
-
-        if (_outbound.Reader.Completion.IsCompleted)
-        {
-            throw new TransportClosedException("Outbound transport is closed.");
-        }
-
+        var frame = new PooledByteBufferWriter(byteCount + 1);
         try
         {
-            await _outbound.Writer.WriteAsync(jsonLine, ct).ConfigureAwait(false);
+            var span = frame.GetSpan(byteCount + 1);
+            var written = Utf8NoBom.GetBytes(jsonLine, span);
+            frame.Advance(written);
+            frame.WriteByte((byte)'\n');
         }
-        catch (ChannelClosedException ex)
+        catch
         {
-            throw new TransportClosedException("Outbound transport is closed.", ex);
+            frame.Dispose();
+            throw;
+        }
+
+        await SendUtf8FrameAsync(frame, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Enqueues an already-serialized UTF-8 NDJSON frame (UTF-8 JSON followed by a single <c>\n</c>).
+    /// Takes ownership of <paramref name="frame"/>: the pooled buffer is returned by the writer loop
+    /// (or immediately when the frame cannot be accepted).
+    /// </summary>
+    public async ValueTask SendUtf8FrameAsync(PooledByteBufferWriter frame, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        PooledByteBufferWriter? owned = frame;
+        try
+        {
+            var byteCount = frame.WrittenCount;
+            if (byteCount > MaxLineBytes)
+            {
+                throw new InvalidOperationException(
+                    $"Outbound NDJSON line exceeds max {MaxLineBytes} bytes ({byteCount} bytes encoded).");
+            }
+
+            if (byteCount == 0 || frame.WrittenSpan[^1] != (byte)'\n')
+            {
+                throw new InvalidOperationException("UTF-8 NDJSON frame must end with a newline byte.");
+            }
+
+            if (Fault is { } fault)
+            {
+                throw new TransportClosedException("Outbound transport is closed: " + fault.Message, fault);
+            }
+
+            if (_outbound.Reader.Completion.IsCompleted)
+            {
+                throw new TransportClosedException("Outbound transport is closed.");
+            }
+
+            try
+            {
+                await _outbound.Writer.WriteAsync(frame, ct).ConfigureAwait(false);
+                owned = null; // ownership transferred to the writer loop
+            }
+            catch (ChannelClosedException ex)
+            {
+                throw new TransportClosedException("Outbound transport is closed.", ex);
+            }
+        }
+        finally
+        {
+            owned?.Dispose();
         }
     }
 
@@ -125,6 +171,20 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
     /// immediately without buffering the rest of the stream.
     /// </summary>
     public async IAsyncEnumerable<string> ReadLinesAsync(
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await foreach (var line in ReadUtf8LinesAsync(ct).ConfigureAwait(false))
+        {
+            yield return Utf8NoBom.GetString(line.Span);
+        }
+    }
+
+    /// <summary>
+    /// Reads UTF-8 NDJSON lines as raw bytes until EOF or cancellation. Each yielded memory is a
+    /// slice of the internal pooled buffer and is only valid until the next <c>MoveNextAsync</c>;
+    /// consumers must parse or copy it before advancing. Delimiter semantics match <see cref="ReadLinesAsync"/>.
+    /// </summary>
+    public async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadUtf8LinesAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
@@ -152,12 +212,18 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
                 {
                     if (lineBytes.WrittenCount > 0)
                     {
-                        var tailLine = DecodeLine(lineBytes);
+                        var tailLine = TrimCarriageReturn(lineBytes.WrittenMemory);
                         if (tailLine.Length > 0)
                         {
-                            _trace.Log("in", tailLine);
+                            if (_trace.IsEnabled)
+                            {
+                                _trace.Log("in", Utf8NoBom.GetString(tailLine.Span));
+                            }
+
                             yield return tailLine;
                         }
+
+                        lineBytes.Clear();
                     }
 
                     yield break;
@@ -166,21 +232,45 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
                 var offset = 0;
                 while (offset < read)
                 {
-                    var (newlineIndex, segmentLength) = FindNewline(buffer, offset, read);
+                    var remaining = buffer.AsSpan(offset, read - offset);
+                    var newlineIndex = remaining.IndexOf((byte)'\n');
+                    var segmentLength = newlineIndex < 0 ? remaining.Length : newlineIndex;
+                    if (newlineIndex >= 0 && lineBytes.WrittenCount == 0)
+                    {
+                        var direct = TrimCarriageReturn(buffer.AsMemory(offset, segmentLength));
+                        offset += segmentLength + 1;
+                        if (direct.Length > 0)
+                        {
+                            if (_trace.IsEnabled)
+                            {
+                                _trace.Log("in", Utf8NoBom.GetString(direct.Span));
+                            }
+
+                            yield return direct;
+                        }
+
+                        continue;
+                    }
+
                     AppendLineBytes(lineBytes, buffer, offset, segmentLength);
-                    offset += segmentLength;
                     if (newlineIndex < 0)
                     {
                         break;
                     }
 
-                    offset++; // consume '\n'
-                    var line = DecodeLine(lineBytes);
-                    if (line.Length > 0)
+                    offset += segmentLength + 1;
+                    var complete = TrimCarriageReturn(lineBytes.WrittenMemory);
+                    if (complete.Length > 0)
                     {
-                        _trace.Log("in", line);
-                        yield return line;
+                        if (_trace.IsEnabled)
+                        {
+                            _trace.Log("in", Utf8NoBom.GetString(complete.Span));
+                        }
+
+                        yield return complete;
                     }
+
+                    lineBytes.Clear();
                 }
             }
         }
@@ -190,11 +280,14 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
         }
     }
 
-    private static (int NewlineIndex, int SegmentLength) FindNewline(byte[] buffer, int offset, int read)
+    private static ReadOnlyMemory<byte> TrimCarriageReturn(ReadOnlyMemory<byte> line)
     {
-        var span = buffer.AsSpan(offset, read - offset);
-        var index = span.IndexOf((byte)'\n');
-        return index < 0 ? (-1, read - offset) : (index, index);
+        if (line.Length > 0 && line.Span[^1] == (byte)'\r')
+        {
+            return line[..^1];
+        }
+
+        return line;
     }
 
     private void AppendLineBytes(ArrayBufferWriter<byte> lineBytes, byte[] buffer, int offset, int count)
@@ -213,29 +306,41 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
         lineBytes.Write(buffer.AsSpan(offset, count));
     }
 
-    private static string DecodeLine(ArrayBufferWriter<byte> lineBytes)
-    {
-        var span = lineBytes.WrittenSpan;
-        if (span.Length > 0 && span[^1] == (byte)'\r')
-        {
-            span = span[..^1];
-        }
-
-        var line = Utf8NoBom.GetString(span);
-        lineBytes.Clear();
-        return line;
-    }
-
     private async Task WriteLoopAsync()
     {
+        var reader = _outbound.Reader;
         try
         {
-            await foreach (var line in _outbound.Reader.ReadAllAsync(_writerCts.Token).ConfigureAwait(false))
+            while (await reader.WaitToReadAsync(_writerCts.Token).ConfigureAwait(false))
             {
-                var bytes = Utf8NoBom.GetBytes(line + "\n");
-                await _output.WriteAsync(bytes, _writerCts.Token).ConfigureAwait(false);
-                await _output.FlushAsync(_writerCts.Token).ConfigureAwait(false);
-                _trace.Log("out", line);
+                var wroteAny = false;
+                while (reader.TryRead(out var frame))
+                {
+                    try
+                    {
+                        await _output.WriteAsync(frame.WrittenMemory, _writerCts.Token).ConfigureAwait(false);
+                        wroteAny = true;
+                        if (_trace.IsEnabled)
+                        {
+                            var payload = frame.WrittenMemory;
+                            if (payload.Length > 0 && payload.Span[^1] == (byte)'\n')
+                            {
+                                payload = payload[..^1];
+                            }
+
+                            _trace.Log("out", Utf8NoBom.GetString(payload.Span));
+                        }
+                    }
+                    finally
+                    {
+                        frame.Dispose();
+                    }
+                }
+
+                if (wroteAny)
+                {
+                    await _output.FlushAsync(_writerCts.Token).ConfigureAwait(false);
+                }
             }
 
             _faulted.TrySetResult(null);
@@ -257,6 +362,10 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
         finally
         {
             _outbound.Writer.TryComplete();
+            while (reader.TryRead(out var leftover))
+            {
+                leftover.Dispose();
+            }
         }
     }
 
@@ -286,6 +395,10 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
         }
 
         _faulted.TrySetResult(null);
+        while (_outbound.Reader.TryRead(out var leftover))
+        {
+            leftover.Dispose();
+        }
 
         if (_writerTask.IsCompleted)
         {

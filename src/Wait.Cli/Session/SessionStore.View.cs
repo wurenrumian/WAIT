@@ -83,13 +83,8 @@ public sealed partial class SessionStore : IDisposable
 
         for (var i = 0; i < _entries.Count; i++)
         {
-            var entry = _entries[i];
-            var message = ToChatMessage(entry);
-            if (message is null)
-            {
-                continue;
-            }
-
+            // Skip compacted entries before touching their content: image parts would otherwise be
+            // read from disk and discarded on every rebuild.
             if (applyCompaction)
             {
                 if (firstKeptIndex >= 0)
@@ -99,16 +94,73 @@ public sealed partial class SessionStore : IDisposable
                         continue;
                     }
                 }
-                else if (targetIds is not null && targetIds.Contains(entry.Id))
+                else if (targetIds is not null && targetIds.Contains(_entries[i].Id))
                 {
                     continue;
                 }
+            }
+
+            var entry = _entries[i];
+            var message = GetChatMessage(entry);
+            if (message is null)
+            {
+                continue;
             }
 
             messages.Add(message);
         }
 
         return [.. messages];
+    }
+
+    private readonly Dictionary<SessionLogEntry, ChatMessage> _imageMessageCache = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// Returns the model message for an entry, caching messages whose image blobs were loaded from
+    /// disk so appends do not re-read the same blobs on every rebuild.
+    /// </summary>
+    private ChatMessage? GetChatMessage(SessionLogEntry entry)
+    {
+        if (entry.Type != SessionEventTypes.Message)
+        {
+            return null;
+        }
+
+        if (!HasImageContent(entry))
+        {
+            return ToChatMessage(entry);
+        }
+
+        if (_imageMessageCache.TryGetValue(entry, out var cached))
+        {
+            return cached;
+        }
+
+        var message = ToChatMessage(entry);
+        if (message is not null)
+        {
+            _imageMessageCache[entry] = message;
+        }
+
+        return message;
+    }
+
+    private static bool HasImageContent(SessionLogEntry entry)
+    {
+        if (entry.Content is null)
+        {
+            return false;
+        }
+
+        foreach (var part in entry.Content)
+        {
+            if (part.Type == "image")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -150,6 +202,7 @@ public sealed partial class SessionStore : IDisposable
                 {
                     _entries.RemoveRange(0, firstKeptIndex);
                     _version++;
+                    TrimStaleCachesLocked();
                 }
 
                 return;
@@ -165,9 +218,108 @@ public sealed partial class SessionStore : IDisposable
                 if (removed > 0)
                 {
                     _version++;
+                    TrimStaleCachesLocked();
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Drops reduction entries that only targeted now-trimmed messages and legacy inline image blobs
+    /// that are no longer referenced by any remaining entry, bounding long-session memory.
+    /// </summary>
+    private void TrimStaleCachesLocked()
+    {
+        _imageMessageCache.Clear();
+
+        if (_reductions.Count > 0)
+        {
+            HashSet<string>? remainingIds = null;
+            for (var i = _reductions.Count - 1; i >= 0; i--)
+            {
+                var targets = _reductions[i].TargetEventIds;
+                if (targets is not { Count: > 0 })
+                {
+                    continue;
+                }
+
+                remainingIds ??= CollectRemainingEntryIdsLocked();
+                var live = false;
+                foreach (var target in targets)
+                {
+                    if (!string.IsNullOrEmpty(target) && remainingIds.Contains(target))
+                    {
+                        live = true;
+                        break;
+                    }
+                }
+
+                if (!live)
+                {
+                    _reductions.RemoveAt(i);
+                }
+            }
+        }
+
+        if (_legacyBlobs is { Count: > 0 })
+        {
+            HashSet<string>? used = null;
+            foreach (var entry in _entries)
+            {
+                if (entry.Content is null)
+                {
+                    continue;
+                }
+
+                foreach (var part in entry.Content)
+                {
+                    if (part.Type == "image" && !string.IsNullOrEmpty(part.Blob))
+                    {
+                        used ??= new HashSet<string>(StringComparer.Ordinal);
+                        used.Add(part.Blob);
+                    }
+                }
+            }
+
+            if (used is null)
+            {
+                _legacyBlobs.Clear();
+            }
+            else
+            {
+                List<string>? stale = null;
+                foreach (var key in _legacyBlobs.Keys)
+                {
+                    if (!used.Contains(key))
+                    {
+                        stale ??= [];
+                        stale.Add(key);
+                    }
+                }
+
+                if (stale is not null)
+                {
+                    foreach (var key in stale)
+                    {
+                        _legacyBlobs.Remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    private HashSet<string> CollectRemainingEntryIdsLocked()
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in _entries)
+        {
+            if (!string.IsNullOrEmpty(entry.Id))
+            {
+                ids.Add(entry.Id);
+            }
+        }
+
+        return ids;
     }
 
     private ChatMessage? ToChatMessage(SessionLogEntry entry)
@@ -298,7 +450,7 @@ public sealed partial class SessionStore : IDisposable
         }
 
         var mime = string.IsNullOrEmpty(part.MimeType) ? "image/png" : part.MimeType;
-        return new ImagePart(mime, data);
+        return new ImagePart(mime, data, part.Blob);
     }
 
     private static string ArgumentsJson(JsonElement? arguments)
@@ -336,6 +488,37 @@ public sealed partial class SessionStore : IDisposable
         }
 
         return EmptyArguments;
+    }
+
+    private void AppendImageParts(List<SessionPart> parts, IReadOnlyList<ImagePart>? images)
+    {
+        if (images is null || images.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var image in images)
+        {
+            var data = image.Data;
+            if (data is null || data.Length == 0)
+            {
+                continue;
+            }
+
+            var key = Blobs.Write(data);
+            if (key is null)
+            {
+                continue;
+            }
+
+            parts.Add(new SessionPart
+            {
+                Type = "image",
+                MimeType = string.IsNullOrEmpty(image.MimeType) ? "image/png" : image.MimeType,
+                Blob = key,
+                Bytes = data.Length,
+            });
+        }
     }
 
     private void AppendImageParts(List<SessionPart> parts, IReadOnlyList<SessionImage>? images)
