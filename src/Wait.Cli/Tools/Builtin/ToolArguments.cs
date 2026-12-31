@@ -35,6 +35,102 @@ internal static class ToolArguments
         return true;
     }
 
+    public static bool HasNonNullProperty(JsonElement args, string name) =>
+        args.ValueKind == JsonValueKind.Object &&
+        args.TryGetProperty(name, out var prop) &&
+        prop.ValueKind != JsonValueKind.Null;
+
+    /// <summary>Optional string argument with a legacy alias; the new name wins when both are present.</summary>
+    public static bool TryGetOptionalStringAlias(
+        JsonElement args,
+        string name,
+        string? legacyName,
+        out string? value,
+        out string error)
+    {
+        if (HasNonNullProperty(args, name))
+        {
+            return TryGetOptionalString(args, name, out value, out error);
+        }
+
+        if (legacyName is not null && HasNonNullProperty(args, legacyName))
+        {
+            return TryGetOptionalString(args, legacyName, out value, out error);
+        }
+
+        value = null;
+        error = string.Empty;
+        return true;
+    }
+
+    public static bool TryGetRequiredStringAlias(
+        JsonElement args,
+        string name,
+        string? legacyName,
+        out string value,
+        out string error)
+    {
+        if (!TryGetOptionalStringAlias(args, name, legacyName, out var optional, out error))
+        {
+            value = string.Empty;
+            return false;
+        }
+
+        if (optional is null)
+        {
+            value = string.Empty;
+            error = $"Missing required argument '{name}'.";
+            return false;
+        }
+
+        value = optional;
+        return true;
+    }
+
+    public static bool TryGetOptionalBoolAlias(
+        JsonElement args,
+        string name,
+        string? legacyName,
+        out bool? value,
+        out string error)
+    {
+        if (HasNonNullProperty(args, name))
+        {
+            return TryGetOptionalBool(args, name, out value, out error);
+        }
+
+        if (legacyName is not null && HasNonNullProperty(args, legacyName))
+        {
+            return TryGetOptionalBool(args, legacyName, out value, out error);
+        }
+
+        value = null;
+        error = string.Empty;
+        return true;
+    }
+
+    public static bool TryGetOptionalIntAlias(
+        JsonElement args,
+        string name,
+        string? legacyName,
+        out int? value,
+        out string error)
+    {
+        if (HasNonNullProperty(args, name))
+        {
+            return TryGetOptionalInt(args, name, out value, out error);
+        }
+
+        if (legacyName is not null && HasNonNullProperty(args, legacyName))
+        {
+            return TryGetOptionalInt(args, legacyName, out value, out error);
+        }
+
+        value = null;
+        error = string.Empty;
+        return true;
+    }
+
     public static bool TryGetOptionalString(JsonElement args, string name, out string? value, out string error)
     {
         value = null;

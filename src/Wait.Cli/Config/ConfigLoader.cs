@@ -694,9 +694,38 @@ public static partial class ConfigLoader
         }
 
         cfg.ToolOutput ??= new ToolOutputConfig();
+        NormalizeToolOutput(cfg.ToolOutput);
         cfg.Images ??= new ImagesConfig();
         cfg.CodeMode ??= new CodeModeConfig();
         cfg.SessionExport ??= new SessionExportConfig();
+    }
+
+    private static void NormalizeToolOutput(ToolOutputConfig output)
+    {
+        if (output.ReadDefaultLimit <= 0)
+        {
+            output.ReadDefaultLimit = 2000;
+        }
+
+        if (output.ReadMaxPageBytes <= 0)
+        {
+            output.ReadMaxPageBytes = 51200;
+        }
+
+        if (output.ReadMaxLineChars <= 0)
+        {
+            output.ReadMaxLineChars = 2000;
+        }
+
+        if (output.GlobLimit <= 0)
+        {
+            output.GlobLimit = 100;
+        }
+
+        if (output.GrepLimit <= 0)
+        {
+            output.GrepLimit = 100;
+        }
     }
 
     private static AgentConfig? FindActiveAgent(WaitConfig cfg)
@@ -950,8 +979,11 @@ public static partial class ConfigLoader
                 "headBytes": { "type": "integer", "default": 20480 },
                 "tailBytes": { "type": "integer", "default": 20480 },
                 "tailLines": { "type": "integer", "default": 500 },
-                "readDefaultLimit": { "type": "integer", "default": 300 },
-                "grepLimit": { "type": "integer", "default": 300 }
+                "readDefaultLimit": { "type": "integer", "default": 2000 },
+                "readMaxPageBytes": { "type": "integer", "default": 51200 },
+                "readMaxLineChars": { "type": "integer", "default": 2000 },
+                "globLimit": { "type": "integer", "default": 100 },
+                "grepLimit": { "type": "integer", "default": 100 }
               }
             },
             "images": {

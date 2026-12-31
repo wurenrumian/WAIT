@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Config;
 using Wait.Cli.Platform;
 
 namespace Wait.Cli.Tools.Builtin;
@@ -8,10 +9,12 @@ public sealed class GlobTool : ITool
 {
     private const int MaxLocations = 20;
     private readonly ISearchEngine _searchEngine;
+    private readonly WaitConfig _config;
 
-    public GlobTool(ISearchEngine searchEngine)
+    public GlobTool(ISearchEngine searchEngine, WaitConfig config)
     {
         _searchEngine = searchEngine;
+        _config = config;
     }
 
     public string Name => "glob";
@@ -20,22 +23,12 @@ public sealed class GlobTool : ITool
         "Find files and directories by glob pattern under the working directory. Supports **, *, ?, and {a,b}.";
 
     public string ParametersJsonSchema =>
-        """{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. **/*.cs"},"path":{"type":"string","description":"Root directory (defaults to cwd)"}},"required":["pattern"]}""";
+        """{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern, e.g. **/*.cs"},"path":{"type":"string","description":"Root directory (defaults to cwd)"},"hidden":{"type":"boolean","default":false,"description":"Include hidden files and directories (default false)"},"limit":{"type":"integer","minimum":1,"default":100,"description":"Maximum matches to return (default 100)"}},"required":["pattern"]}""";
 
-    public string PermissionAction => "read";
+    public string PermissionAction => "glob";
 
-    public string PermissionResource(JsonElement arguments, string cwd)
-    {
-        if (arguments.ValueKind == JsonValueKind.Object &&
-            arguments.TryGetProperty("path", out var path) &&
-            path.ValueKind == JsonValueKind.String &&
-            !string.IsNullOrEmpty(path.GetString()))
-        {
-            return path.GetString()!;
-        }
-
-        return ToolArguments.TryReadString(arguments, "pattern");
-    }
+    public string PermissionResource(JsonElement arguments, string cwd) =>
+        ToolArguments.TryReadString(arguments, "pattern");
 
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
@@ -55,9 +48,23 @@ public sealed class GlobTool : ITool
             return Task.FromResult(ToolArguments.Error("Argument 'pattern' must not be empty."));
         }
 
-        if (!ToolArguments.TryGetOptionalString(args, "path", out var rawPath, out error))
+        if (!ToolArguments.TryGetOptionalString(args, "path", out var rawPath, out error) ||
+            !ToolArguments.TryGetOptionalBool(args, "hidden", out var hiddenOpt, out error) ||
+            !ToolArguments.TryGetOptionalInt(args, "limit", out var limitOpt, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
+        }
+
+        var defaultLimit = _config.ToolOutput?.GlobLimit ?? 100;
+        if (defaultLimit <= 0)
+        {
+            defaultLimit = 100;
+        }
+
+        var limit = limitOpt ?? defaultLimit;
+        if (limit < 1)
+        {
+            return Task.FromResult(ToolArguments.Error("Argument 'limit' must be >= 1."));
         }
 
         string root;
@@ -75,10 +82,11 @@ public sealed class GlobTool : ITool
             return Task.FromResult(ToolArguments.Error($"Directory not found: {rawPath ?? root}"));
         }
 
+        var maxResults = limit == int.MaxValue ? limit : limit + 1;
         IReadOnlyList<string> matches;
         try
         {
-            matches = _searchEngine.Glob(root, pattern);
+            matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false);
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
         {
@@ -90,8 +98,10 @@ public sealed class GlobTool : ITool
             return Task.FromResult(new ToolResult("No files matched.", IsError: false, Kind: "search"));
         }
 
+        var truncated = matches.Count > limit;
+        var shown = truncated ? limit : matches.Count;
         var builder = new StringBuilder();
-        for (var i = 0; i < matches.Count; i++)
+        for (var i = 0; i < shown; i++)
         {
             if (i > 0)
             {
@@ -101,10 +111,19 @@ public sealed class GlobTool : ITool
             builder.Append(matches[i]);
         }
 
-        builder.Append("\n(").Append(matches.Count).Append(" matches)");
+        if (truncated)
+        {
+            builder.Append("\n(showing first ")
+                .Append(shown)
+                .Append(" matches; increase 'limit' to see more)");
+        }
+        else
+        {
+            builder.Append("\n(").Append(shown).Append(" matches)");
+        }
 
-        var locations = new List<ToolLocation>(Math.Min(matches.Count, MaxLocations));
-        for (var i = 0; i < matches.Count && i < MaxLocations; i++)
+        var locations = new List<ToolLocation>(Math.Min(shown, MaxLocations));
+        for (var i = 0; i < shown && i < MaxLocations; i++)
         {
             var full = Path.GetFullPath(Path.Combine(root, matches[i].Replace('/', Path.DirectorySeparatorChar)));
             locations.Add(new ToolLocation(full));

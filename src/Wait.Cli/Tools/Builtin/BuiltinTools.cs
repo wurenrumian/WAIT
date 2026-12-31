@@ -17,7 +17,7 @@ public static class BuiltinTools
         registry.Register(new ReadTool(config, imageCodec));
         registry.Register(new WriteTool(fileStore));
         registry.Register(new EditTool(fileStore));
-        registry.Register(new GlobTool(searchEngine));
+        registry.Register(new GlobTool(searchEngine, config));
         registry.Register(new GrepTool(searchEngine, config));
         registry.Register(new ShellTool(config, processRunner));
     }

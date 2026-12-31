@@ -11,6 +11,10 @@ namespace Wait.Cli.Tools.Builtin;
 public sealed class ReadTool : ITool
 {
     private const int BinaryProbeBytes = 8192;
+    private const string LineTruncatedSuffix = "… [line truncated]";
+    private const int DefaultReadLimit = 2000;
+    private const int DefaultMaxPageBytes = 51200;
+    private const int DefaultMaxLineChars = 2000;
 
     private readonly WaitConfig _config;
     private readonly IImageCodec _imageCodec;
@@ -24,10 +28,10 @@ public sealed class ReadTool : ITool
     public string Name => "read";
 
     public string Description =>
-        "Read a text file with line numbers or load an image. Supports offset/limit and local://N.log overflow logs.";
+        "Read a text file with line numbers, list a directory, or load an image. Supports offset/limit, paged output, and local://N.log overflow logs.";
 
     public string ParametersJsonSchema =>
-        """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd), or local://N.log"},"offset":{"type":"integer","minimum":1,"description":"1-based first line to read"},"limit":{"type":"integer","minimum":1,"description":"Maximum lines to read"}},"required":["path"]}""";
+        """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd), directory path, or local://N.log"},"offset":{"type":"integer","minimum":1,"description":"1-based first line to read"},"limit":{"type":"integer","minimum":1,"default":2000,"description":"Maximum lines to read (default 2000)"}},"required":["path"]}""";
 
     public string PermissionAction => "read";
 
@@ -62,10 +66,23 @@ public sealed class ReadTool : ITool
             return ToolArguments.Error(error);
         }
 
-        var defaultLimit = _config.ToolOutput?.ReadDefaultLimit ?? 300;
+        var toolOutput = _config.ToolOutput;
+        var defaultLimit = toolOutput?.ReadDefaultLimit ?? DefaultReadLimit;
         if (defaultLimit <= 0)
         {
-            defaultLimit = 300;
+            defaultLimit = DefaultReadLimit;
+        }
+
+        var maxPageBytes = toolOutput?.ReadMaxPageBytes ?? DefaultMaxPageBytes;
+        if (maxPageBytes <= 0)
+        {
+            maxPageBytes = DefaultMaxPageBytes;
+        }
+
+        var maxLineChars = toolOutput?.ReadMaxLineChars ?? DefaultMaxLineChars;
+        if (maxLineChars <= 0)
+        {
+            maxLineChars = DefaultMaxLineChars;
         }
 
         var offset = offsetOpt ?? 1;
@@ -82,17 +99,26 @@ public sealed class ReadTool : ITool
 
         if (rawPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
         {
-            return ReadLocalLog(invocation, rawPath, offset, limit);
+            return ReadLocalLog(invocation, rawPath, offset, limit, maxPageBytes, maxLineChars);
         }
 
-        return await ReadFileAsync(invocation, rawPath, offset, limit, ct).ConfigureAwait(false);
+        return await ReadFileAsync(
+            invocation,
+            rawPath,
+            offset,
+            limit,
+            maxPageBytes,
+            maxLineChars,
+            ct).ConfigureAwait(false);
     }
 
     private static ToolResult ReadLocalLog(
         ToolInvocation invocation,
         string rawPath,
         int offset,
-        int limit)
+        int limit,
+        int maxPageBytes,
+        int maxLineChars)
     {
         if (!PermissionEngine.TryParseSafeLocalLog(rawPath, out _))
         {
@@ -106,7 +132,7 @@ public sealed class ReadTool : ITool
         }
 
         using var reader = new StringReader(content);
-        var (textResult, error) = FormatLines(reader, offset, limit);
+        var (textResult, error) = FormatLines(reader, offset, limit, maxPageBytes, maxLineChars);
         if (error is not null)
         {
             return ToolArguments.Error(error);
@@ -120,6 +146,8 @@ public sealed class ReadTool : ITool
         string rawPath,
         int offset,
         int limit,
+        int maxPageBytes,
+        int maxLineChars,
         CancellationToken ct)
     {
         if (!ToolArguments.TryResolvePath(invocation.Cwd, rawPath, out var fullPath, out var pathError))
@@ -129,7 +157,7 @@ public sealed class ReadTool : ITool
 
         if (Directory.Exists(fullPath))
         {
-            return ToolArguments.Error($"Path is a directory, not a file: {rawPath}");
+            return ReadDirectory(fullPath, rawPath);
         }
 
         if (!File.Exists(fullPath))
@@ -209,7 +237,7 @@ public sealed class ReadTool : ITool
                 detectEncodingFromByteOrderMarks: true,
                 bufferSize: 4096,
                 leaveOpen: true);
-            var (formatted, error) = FormatLines(reader, offset, limit);
+            var (formatted, error) = FormatLines(reader, offset, limit, maxPageBytes, maxLineChars);
             if (error is not null)
             {
                 return new ToolResult(error, IsError: true, Kind: "read", Locations: locations);
@@ -223,19 +251,73 @@ public sealed class ReadTool : ITool
         }
     }
 
-    private static (string Output, string? Error) FormatLines(TextReader reader, int offset, int limit)
+    private static ToolResult ReadDirectory(string fullPath, string rawPath)
+    {
+        try
+        {
+            var entries = Directory.GetFileSystemEntries(fullPath);
+            var locations = new[] { new ToolLocation(fullPath) };
+            if (entries.Length == 0)
+            {
+                return new ToolResult("(empty directory)", IsError: false, Kind: "read", Locations: locations);
+            }
+
+            Array.Sort(entries, StringComparer.Ordinal);
+            var builder = new StringBuilder();
+            for (var i = 0; i < entries.Length; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append('\n');
+                }
+
+                builder.Append(Path.GetFileName(entries[i]));
+                if (Directory.Exists(entries[i]))
+                {
+                    builder.Append('/');
+                }
+            }
+
+            return new ToolResult(builder.ToString(), IsError: false, Kind: "read", Locations: locations);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ToolArguments.Error($"Failed to read directory '{rawPath}': {ex.Message}");
+        }
+    }
+
+    private static (string Output, string? Error) FormatLines(
+        TextReader reader,
+        int offset,
+        int limit,
+        int maxPageBytes,
+        int maxLineChars)
     {
         var builder = new StringBuilder();
         var lineNumber = 0;
         var shown = 0;
         var firstShown = 0;
         var lastShown = 0;
+        var pageBytes = 0;
+        var pageFull = false;
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
             lineNumber++;
-            if (lineNumber < offset || shown >= limit)
+            if (lineNumber < offset || shown >= limit || pageFull)
             {
+                continue;
+            }
+
+            var display = line.Length > maxLineChars
+                ? string.Concat(line.AsSpan(0, maxLineChars), LineTruncatedSuffix)
+                : line;
+            var prefix = lineNumber.ToString("0", CultureInfo.InvariantCulture).PadLeft(4) + "| ";
+            var separatorBytes = shown > 0 ? 1 : 0;
+            var renderedBytes = prefix.Length + Encoding.UTF8.GetByteCount(display);
+            if (shown > 0 && pageBytes + separatorBytes + renderedBytes > maxPageBytes)
+            {
+                pageFull = true;
                 continue;
             }
 
@@ -244,14 +326,13 @@ public sealed class ReadTool : ITool
                 firstShown = lineNumber;
             }
 
-            if (builder.Length > 0)
+            if (shown > 0)
             {
                 builder.Append('\n');
             }
 
-            builder.Append(lineNumber.ToString("0", CultureInfo.InvariantCulture).PadLeft(4))
-                .Append("| ")
-                .Append(line);
+            builder.Append(prefix).Append(display);
+            pageBytes += separatorBytes + renderedBytes;
             shown++;
             lastShown = lineNumber;
         }
@@ -275,6 +356,8 @@ public sealed class ReadTool : ITool
                 .Append(lastShown.ToString(CultureInfo.InvariantCulture))
                 .Append(" of ")
                 .Append(lineNumber.ToString(CultureInfo.InvariantCulture))
+                .Append(". Next offset: ")
+                .Append((lastShown + 1).ToString(CultureInfo.InvariantCulture))
                 .Append(". Use offset/limit to read more.]");
         }
 

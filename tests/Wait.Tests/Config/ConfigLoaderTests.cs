@@ -156,8 +156,11 @@ public sealed class ConfigLoaderTests
         Assert.Equal(20480, c.ToolOutput.HeadBytes);
         Assert.Equal(20480, c.ToolOutput.TailBytes);
         Assert.Equal(500, c.ToolOutput.TailLines);
-        Assert.Equal(300, c.ToolOutput.ReadDefaultLimit);
-        Assert.Equal(300, c.ToolOutput.GrepLimit);
+        Assert.Equal(2000, c.ToolOutput.ReadDefaultLimit);
+        Assert.Equal(51200, c.ToolOutput.ReadMaxPageBytes);
+        Assert.Equal(2000, c.ToolOutput.ReadMaxLineChars);
+        Assert.Equal(100, c.ToolOutput.GlobLimit);
+        Assert.Equal(100, c.ToolOutput.GrepLimit);
 
         Assert.False(c.Images!.NoAutoResize);
         Assert.Equal(1568, c.Images.MaxDimension);

@@ -138,4 +138,21 @@ public sealed class ManagedSearchEngineTests
         Assert.Equal(new[] { "keep.log" }, engine.Glob(temp.Root, "*.log"));
         Assert.Equal(new[] { "src/c.cs" }, engine.Glob(temp.Root, "*.cs"));
     }
+
+    [Fact]
+    public void Glob_IncludeHidden_IncludesDotEntriesButStillExcludesVcsDirectories()
+    {
+        using var temp = new TempDirectory("w8-hidden-");
+        WriteFile(temp.Root, "src/a.cs", "x\n");
+        WriteFile(temp.Root, ".hidden/b.cs", "x\n");
+        WriteFile(temp.Root, ".env.cs", "x\n");
+        WriteFile(temp.Root, ".git/c.cs", "x\n");
+
+        var engine = new ManagedSearchEngine();
+
+        Assert.Equal(new[] { "src/a.cs" }, engine.Glob(temp.Root, "*.cs"));
+        Assert.Equal(
+            new[] { ".env.cs", ".hidden/b.cs", "src/a.cs" },
+            engine.Glob(temp.Root, "*.cs", includeHidden: true));
+    }
 }

@@ -148,8 +148,11 @@ public sealed class ToolOutputConfig
     public int HeadBytes { get; set; } = 20480;
     public int TailBytes { get; set; } = 20480;
     public int TailLines { get; set; } = 500;
-    public int ReadDefaultLimit { get; set; } = 300;
-    public int GrepLimit { get; set; } = 300;
+    public int ReadDefaultLimit { get; set; } = 2000;
+    public int ReadMaxPageBytes { get; set; } = 51200;
+    public int ReadMaxLineChars { get; set; } = 2000;
+    public int GlobLimit { get; set; } = 100;
+    public int GrepLimit { get; set; } = 100;
 }
 
 public sealed class ImagesConfig

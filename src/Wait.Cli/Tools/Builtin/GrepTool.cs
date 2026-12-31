@@ -20,25 +20,15 @@ public sealed class GrepTool : ITool
     public string Name => "grep";
 
     public string Description =>
-        "Search file contents under the working directory by literal text or regex, with optional glob include filter and context lines.";
+        "Search file contents under the working directory by regular expression or literal text, with optional glob include filter and context lines.";
 
     public string ParametersJsonSchema =>
-        """{"type":"object","properties":{"pattern":{"type":"string","description":"Text or regex pattern"},"path":{"type":"string","description":"Root directory (defaults to cwd)"},"include":{"type":"string","description":"Glob filter for file paths, e.g. *.cs"},"regex":{"type":"boolean","description":"Treat pattern as a regular expression"},"case_sensitive":{"type":"boolean","description":"Case-sensitive matching (default true)"},"context":{"type":"integer","minimum":0,"description":"Lines of context before and after each match"}},"required":["pattern"]}""";
+        """{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression (or literal text when literal=true) to search for"},"path":{"type":"string","description":"Root directory (defaults to cwd)"},"include":{"type":"string","description":"Glob filter for file paths, e.g. *.cs"},"literal":{"type":"boolean","default":false,"description":"Treat pattern as literal text instead of a regular expression (default false)"},"caseSensitive":{"type":"boolean","default":true,"description":"Case-sensitive matching (default true)"},"limit":{"type":"integer","minimum":1,"default":100,"description":"Maximum matches to return (default 100)"},"context":{"type":"integer","minimum":0,"description":"Lines of context before and after each match"}},"required":["pattern"]}""";
 
-    public string PermissionAction => "read";
+    public string PermissionAction => "grep";
 
-    public string PermissionResource(JsonElement arguments, string cwd)
-    {
-        if (arguments.ValueKind == JsonValueKind.Object &&
-            arguments.TryGetProperty("path", out var path) &&
-            path.ValueKind == JsonValueKind.String &&
-            !string.IsNullOrEmpty(path.GetString()))
-        {
-            return path.GetString()!;
-        }
-
-        return ToolArguments.TryReadString(arguments, "pattern");
-    }
+    public string PermissionResource(JsonElement arguments, string cwd) =>
+        ToolArguments.TryReadString(arguments, "pattern");
 
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
@@ -59,9 +49,38 @@ public sealed class GrepTool : ITool
         }
 
         if (!ToolArguments.TryGetOptionalString(args, "path", out var rawPath, out error) ||
-            !ToolArguments.TryGetOptionalString(args, "include", out var include, out error) ||
-            !ToolArguments.TryGetOptionalBool(args, "regex", out var regexOpt, out error) ||
-            !ToolArguments.TryGetOptionalBool(args, "case_sensitive", out var caseSensitiveOpt, out error) ||
+            !ToolArguments.TryGetOptionalString(args, "include", out var include, out error))
+        {
+            return Task.FromResult(ToolArguments.Error(error));
+        }
+
+        // OpenCode's `literal` defaults to false (regex mode). Legacy `regex` is the inverse.
+        bool literal;
+        if (ToolArguments.HasNonNullProperty(args, "literal"))
+        {
+            if (!ToolArguments.TryGetOptionalBool(args, "literal", out var literalOpt, out error))
+            {
+                return Task.FromResult(ToolArguments.Error(error));
+            }
+
+            literal = literalOpt ?? false;
+        }
+        else if (ToolArguments.HasNonNullProperty(args, "regex"))
+        {
+            if (!ToolArguments.TryGetOptionalBool(args, "regex", out var regexOpt, out error))
+            {
+                return Task.FromResult(ToolArguments.Error(error));
+            }
+
+            literal = !(regexOpt ?? false);
+        }
+        else
+        {
+            literal = false;
+        }
+
+        if (!ToolArguments.TryGetOptionalBoolAlias(args, "caseSensitive", "case_sensitive", out var caseSensitiveOpt, out error) ||
+            !ToolArguments.TryGetOptionalInt(args, "limit", out var limitOpt, out error) ||
             !ToolArguments.TryGetOptionalInt(args, "context", out var contextOpt, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
@@ -71,6 +90,18 @@ public sealed class GrepTool : ITool
         if (context < 0)
         {
             return Task.FromResult(ToolArguments.Error("Argument 'context' must be >= 0."));
+        }
+
+        var defaultLimit = _config.ToolOutput?.GrepLimit ?? 100;
+        if (defaultLimit <= 0)
+        {
+            defaultLimit = 100;
+        }
+
+        var limit = limitOpt ?? defaultLimit;
+        if (limit < 1)
+        {
+            return Task.FromResult(ToolArguments.Error("Argument 'limit' must be >= 1."));
         }
 
         string root;
@@ -88,12 +119,7 @@ public sealed class GrepTool : ITool
             return Task.FromResult(ToolArguments.Error($"Directory not found: {rawPath ?? root}"));
         }
 
-        var limit = _config.ToolOutput?.GrepLimit ?? 300;
-        if (limit <= 0)
-        {
-            limit = 300;
-        }
-
+        var maxResults = limit == int.MaxValue ? limit : limit + 1;
         IReadOnlyList<GrepMatch> matches;
         try
         {
@@ -101,10 +127,10 @@ public sealed class GrepTool : ITool
                 root,
                 pattern,
                 include,
-                regexOpt ?? false,
-                caseSensitiveOpt ?? true,
+                isRegex: !literal,
+                caseSensitive: caseSensitiveOpt ?? true,
                 context,
-                limit);
+                maxResults);
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)
         {
@@ -116,8 +142,10 @@ public sealed class GrepTool : ITool
             return Task.FromResult(new ToolResult("No matches found.", IsError: false, Kind: "search"));
         }
 
+        var truncated = matches.Count > limit;
+        var shown = truncated ? limit : matches.Count;
         var builder = new StringBuilder();
-        for (var i = 0; i < matches.Count; i++)
+        for (var i = 0; i < shown; i++)
         {
             var match = matches[i];
             if (i > 0)
@@ -130,6 +158,13 @@ public sealed class GrepTool : ITool
                 .Append(match.LineNumber)
                 .Append(": ")
                 .Append(match.Line);
+        }
+
+        if (truncated)
+        {
+            builder.Append("\n[Showing first ")
+                .Append(shown)
+                .Append(" matches. Increase 'limit' to see more.]");
         }
 
         return Task.FromResult(new ToolResult(builder.ToString(), IsError: false, Kind: "search"));

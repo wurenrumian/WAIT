@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Tests.Platform;
 using Xunit;
@@ -58,22 +59,89 @@ public sealed class ReadToolTests
         Assert.Contains("   3| line 3", result.Output);
         Assert.Contains("   4| line 4", result.Output);
         Assert.DoesNotContain("line 5", result.Output);
-        Assert.Contains("[Showing lines 3-4 of 10. Use offset/limit to read more.]", result.Output);
+        Assert.Contains("[Showing lines 3-4 of 10. Next offset: 5. Use offset/limit to read more.]", result.Output);
     }
 
     [Fact]
-    public async Task Read_DefaultLimitIs300Lines()
+    public async Task Read_DefaultLimitIs2000Lines()
     {
         using var h = new ToolHarness();
-        var lines = string.Join('\n', Enumerable.Range(1, 350).Select(i => $"line {i}"));
+        var lines = string.Join('\n', Enumerable.Range(1, 2050).Select(i => $"line {i}"));
         File.WriteAllText(h.PathInCwd("long.txt"), lines);
 
         var result = await h.RunAsync("read", h.Args(("path", "long.txt")));
 
         Assert.False(result.IsError);
-        Assert.Contains(" 300| line 300", result.Output);
-        Assert.DoesNotContain("line 301", result.Output);
-        Assert.Contains("[Showing lines 1-300 of 350. Use offset/limit to read more.]", result.Output);
+        Assert.Contains("2000| line 2000", result.Output);
+        Assert.DoesNotContain("line 2001", result.Output);
+        Assert.Contains("[Showing lines 1-2000 of 2050. Next offset: 2001. Use offset/limit to read more.]", result.Output);
+    }
+
+    [Fact]
+    public async Task Read_PageByteLimit_TruncatesAndSuggestsNextOffset()
+    {
+        var config = new WaitConfig
+        {
+            Shell = new ShellConfig { Kind = "auto", TimeoutMs = 15000 },
+            ToolOutput = new ToolOutputConfig { ReadMaxPageBytes = 120 },
+            Images = new ImagesConfig(),
+        };
+        using var h = new ToolHarness(config);
+        var lines = string.Join('\n', Enumerable.Range(1, 10).Select(i => $"line {i:D2}-" + new string('x', 30)));
+        File.WriteAllText(h.PathInCwd("paged.txt"), lines);
+
+        var result = await h.RunAsync("read", h.Args(("path", "paged.txt")));
+
+        Assert.False(result.IsError);
+        Assert.Contains("   1| line 01-", result.Output);
+        Assert.Contains("   2| line 02-", result.Output);
+        Assert.DoesNotContain("   3|", result.Output);
+        Assert.Contains("[Showing lines 1-2 of 10. Next offset: 3. Use offset/limit to read more.]", result.Output);
+    }
+
+    [Fact]
+    public async Task Read_LongLine_IsTruncatedWithMarker()
+    {
+        using var h = new ToolHarness();
+        var longLine = new string('a', 2000) + new string('b', 500);
+        File.WriteAllText(h.PathInCwd("wide.txt"), longLine);
+
+        var result = await h.RunAsync("read", h.Args(("path", "wide.txt")));
+
+        Assert.False(result.IsError);
+        Assert.Contains("   1| " + new string('a', 2000) + "… [line truncated]", result.Output);
+        Assert.DoesNotContain(new string('b', 100), result.Output);
+    }
+
+    [Fact]
+    public async Task Read_Directory_ReturnsNonRecursiveListing()
+    {
+        using var h = new ToolHarness();
+        var dir = h.PathInCwd("listing");
+        Directory.CreateDirectory(Path.Combine(dir, "dir2"));
+        Directory.CreateDirectory(Path.Combine(dir, "dir2", "nested"));
+        File.WriteAllText(Path.Combine(dir, "a.txt"), "a");
+        File.WriteAllText(Path.Combine(dir, "z.md"), "z");
+
+        var result = await h.RunAsync("read", h.Args(("path", "listing")));
+
+        Assert.False(result.IsError);
+        Assert.Equal("read", result.Kind);
+        Assert.Equal("a.txt\ndir2/\nz.md", result.Output);
+        Assert.Single(result.Locations!);
+        Assert.Equal(dir, result.Locations![0].Path);
+    }
+
+    [Fact]
+    public async Task Read_EmptyDirectory_ReturnsEmptyMarker()
+    {
+        using var h = new ToolHarness();
+        Directory.CreateDirectory(h.PathInCwd("emptydir"));
+
+        var result = await h.RunAsync("read", h.Args(("path", "emptydir")));
+
+        Assert.False(result.IsError);
+        Assert.Equal("(empty directory)", result.Output);
     }
 
     [Fact]

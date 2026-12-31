@@ -23,7 +23,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
         "out",
     };
 
-    public IReadOnlyList<string> Glob(string root, string pattern, int maxResults = 300)
+    public IReadOnlyList<string> Glob(string root, string pattern, int maxResults = 300, bool includeHidden = false)
     {
         if (string.IsNullOrWhiteSpace(root) ||
             string.IsNullOrEmpty(pattern) ||
@@ -51,7 +51,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var entries = EnumerateEntries(rootFull, includeDirectories: true);
+        var entries = EnumerateEntries(rootFull, includeDirectories: true, includeHidden);
         var matches = new List<string>();
         foreach (var (_, relativePath) in entries)
         {
@@ -116,7 +116,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var files = EnumerateEntries(rootFull, includeDirectories: false);
+        var files = EnumerateEntries(rootFull, includeDirectories: false, includeHidden: true);
         var results = new List<GrepMatch>();
 
         foreach (var (fullPath, relativePath) in files)
@@ -229,7 +229,15 @@ public sealed class ManagedSearchEngine : ISearchEngine
         return line.Length > 0 && line[^1] == '\r' ? line[..^1] : line;
     }
 
-    private static List<(string FullPath, string RelativePath)> EnumerateEntries(string rootFull, bool includeDirectories)
+    private static bool IsHiddenEntry(string name, FileAttributes attributes)
+    {
+        return name.StartsWith('.') || (attributes & FileAttributes.Hidden) != 0;
+    }
+
+    private static List<(string FullPath, string RelativePath)> EnumerateEntries(
+        string rootFull,
+        bool includeDirectories,
+        bool includeHidden)
     {
         var results = new List<(string, string)>();
         var stack = new Stack<string>();
@@ -266,6 +274,11 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 }
 
                 var name = Path.GetFileName(entry);
+                if (!includeHidden && IsHiddenEntry(name, attributes))
+                {
+                    continue;
+                }
+
                 var isDirectory = (attributes & FileAttributes.Directory) != 0;
                 if (isDirectory)
                 {

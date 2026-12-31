@@ -14,6 +14,12 @@ public sealed class ShellToolTests
         return plan.Kind == "git-bash" ? "sleep 10" : "ping -n 20 127.0.0.1 >nul";
     }
 
+    private static string PrintCwdCommand()
+    {
+        var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
+        return plan.Kind == "git-bash" ? "pwd" : "cd";
+    }
+
     [Fact]
     public async Task Shell_Echo_ReturnsStdoutAndSerializableRawOutput()
     {
@@ -78,6 +84,68 @@ public sealed class ShellToolTests
     }
 
     [Fact]
+    public async Task Shell_TimeoutArgument_NewNameMapsToMilliseconds()
+    {
+        using var h = new ToolHarness();
+        var stopwatch = Stopwatch.StartNew();
+
+        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand()), ("timeout", 300)));
+
+        stopwatch.Stop();
+        Assert.True(result.IsError);
+        Assert.Contains("[timed out after 300ms]", result.Output);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task Shell_DefaultTimeout_ComesFromShellConfig()
+    {
+        var config = new WaitConfig
+        {
+            Shell = new ShellConfig { Kind = "auto", TimeoutMs = 300 },
+            ToolOutput = new ToolOutputConfig(),
+            Images = new ImagesConfig(),
+        };
+        using var h = new ToolHarness(config);
+        var stopwatch = Stopwatch.StartNew();
+
+        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand())));
+
+        stopwatch.Stop();
+        Assert.True(result.IsError);
+        Assert.Contains("[timed out after 300ms]", result.Output);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task Shell_Workdir_RelativeAndAbsolute_AreUsedAsWorkingDirectory()
+    {
+        using var h = new ToolHarness();
+        Directory.CreateDirectory(h.PathInCwd("sub-work"));
+
+        var relative = await h.RunAsync("shell", h.Args(("command", PrintCwdCommand()), ("workdir", "sub-work")));
+        Assert.False(relative.IsError, relative.Output);
+        Assert.Contains("sub-work", relative.Output);
+
+        var absoluteDir = Path.Combine(h.Cwd, "abs-work");
+        Directory.CreateDirectory(absoluteDir);
+        var absolute = await h.RunAsync("shell", h.Args(("command", PrintCwdCommand()), ("workdir", absoluteDir)));
+        Assert.False(absolute.IsError, absolute.Output);
+        Assert.Contains("abs-work", absolute.Output);
+    }
+
+    [Fact]
+    public async Task Shell_WorkdirMissing_ReturnsError()
+    {
+        using var h = new ToolHarness();
+
+        var result = await h.RunAsync("shell", h.Args(("command", "echo hi"), ("workdir", "missing-dir")));
+
+        Assert.True(result.IsError);
+        Assert.Contains("missing-dir", result.Output);
+    }
+
+    [Fact]
     public async Task Shell_Cancellation_IsErrorAndMarked()
     {
         using var h = new ToolHarness();
@@ -113,6 +181,9 @@ public sealed class ShellToolTests
 
         Assert.True((await h.RunAsync("shell", h.Args())).IsError);
         Assert.True((await h.RunAsync("shell", h.Args(("command", "echo hi"), ("timeout_ms", 0)))).IsError);
+        Assert.True((await h.RunAsync("shell", h.Args(("command", "echo hi"), ("timeout", 0)))).IsError);
+        Assert.True((await h.RunAsync("shell", h.Args(("command", "echo hi"), ("timeout", "fast")))).IsError);
+        Assert.True((await h.RunAsync("shell", h.Args(("command", "echo hi"), ("workdir", 42)))).IsError);
         Assert.True((await h.RunAsync("shell", h.Args(("command", 42)))).IsError);
         Assert.True((await h.RunAsync("shell", JsonDocument.Parse("\"str\"").RootElement.Clone())).IsError);
     }

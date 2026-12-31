@@ -25,7 +25,7 @@ public sealed class ShellTool : ITool
     public string Description => "Run a shell command and return stdout, stderr, and the exit code.";
 
     public string ParametersJsonSchema =>
-        """{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"timeout_ms":{"type":"integer","minimum":1,"description":"Timeout in milliseconds"}},"required":["command"]}""";
+        """{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"workdir":{"type":"string","description":"Working directory for the command (absolute or relative to cwd)"},"timeout":{"type":"integer","minimum":1,"default":120000,"description":"Timeout in milliseconds (default 120000)"}},"required":["command"]}""";
 
     public string PermissionAction => "shell";
 
@@ -50,22 +50,37 @@ public sealed class ShellTool : ITool
             return ToolArguments.Error("Argument 'command' must not be empty.");
         }
 
-        if (!ToolArguments.TryGetOptionalInt(args, "timeout_ms", out var timeoutOpt, out error))
+        if (!ToolArguments.TryGetOptionalString(args, "workdir", out var rawWorkdir, out error) ||
+            !ToolArguments.TryGetOptionalIntAlias(args, "timeout", "timeout_ms", out var timeoutOpt, out error))
         {
             return ToolArguments.Error(error);
         }
 
         if (timeoutOpt is <= 0)
         {
-            return ToolArguments.Error("Argument 'timeout_ms' must be >= 1.");
+            return ToolArguments.Error("Argument 'timeout' must be >= 1.");
+        }
+
+        var workingDirectory = invocation.Cwd;
+        if (!string.IsNullOrWhiteSpace(rawWorkdir))
+        {
+            if (!ToolArguments.TryResolvePath(invocation.Cwd, rawWorkdir, out workingDirectory, out error))
+            {
+                return ToolArguments.Error(error);
+            }
+
+            if (!Directory.Exists(workingDirectory))
+            {
+                return ToolArguments.Error($"Working directory not found: {rawWorkdir}");
+            }
         }
 
         var shell = BuiltinTools.ResolveShell(_config);
-        var timeoutMs = timeoutOpt ?? shell.TimeoutMs;
+        var timeoutMs = timeoutOpt ?? (shell.TimeoutMs > 0 ? shell.TimeoutMs : 120000);
         var result = await _processRunner.RunShellAsync(
             shell,
             command,
-            invocation.Cwd,
+            workingDirectory,
             ct,
             timeoutMs).ConfigureAwait(false);
 

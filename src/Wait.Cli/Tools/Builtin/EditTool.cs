@@ -20,10 +20,10 @@ public sealed class EditTool : ITool
     public string Name => "edit";
 
     public string Description =>
-        "Replace an exact string in a file. old_string must occur exactly once unless replace_all is true.";
+        "Replace an exact string in a file. oldString must occur exactly once unless replaceAll is true.";
 
     public string ParametersJsonSchema =>
-        """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd)"},"old_string":{"type":"string","description":"Exact text to replace"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence"}},"required":["path","old_string","new_string"]}""";
+        """{"type":"object","properties":{"path":{"type":"string","description":"File path (absolute or relative to cwd)"},"oldString":{"type":"string","description":"Exact text to replace"},"newString":{"type":"string","description":"Replacement text"},"replaceAll":{"type":"boolean","default":false,"description":"Replace every occurrence"}},"required":["path","oldString","newString"]}""";
 
     public string PermissionAction => "edit";
 
@@ -48,24 +48,24 @@ public sealed class EditTool : ITool
             return Task.FromResult(ToolArguments.Error("Argument 'path' must not be empty."));
         }
 
-        if (!ToolArguments.TryGetRequiredString(args, "old_string", out var oldString, out error))
+        if (!ToolArguments.TryGetRequiredStringAlias(args, "oldString", "old_string", out var oldString, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        if (!ToolArguments.TryGetRequiredString(args, "new_string", out var newString, out error))
+        if (!ToolArguments.TryGetRequiredStringAlias(args, "newString", "new_string", out var newString, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        if (!ToolArguments.TryGetOptionalBool(args, "replace_all", out var replaceAllOpt, out error))
+        if (!ToolArguments.TryGetOptionalBoolAlias(args, "replaceAll", "replace_all", out var replaceAllOpt, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
         if (oldString.Length == 0)
         {
-            return Task.FromResult(ToolArguments.Error("Argument 'old_string' must not be empty."));
+            return Task.FromResult(ToolArguments.Error("Argument 'oldString' must not be empty."));
         }
 
         if (!ToolArguments.TryResolvePath(invocation.Cwd, rawPath, out var fullPath, out error))
@@ -91,14 +91,14 @@ public sealed class EditTool : ITool
         var indices = FindOccurrences(content, oldString);
         if (indices.Count == 0)
         {
-            return Task.FromResult(ToolArguments.Error($"old_string not found in {rawPath}."));
+            return Task.FromResult(ToolArguments.Error($"oldString not found in {rawPath}."));
         }
 
         var replaceAll = replaceAllOpt ?? false;
         if (!replaceAll && indices.Count != 1)
         {
             return Task.FromResult(ToolArguments.Error(
-                $"old_string occurs {indices.Count} times in {rawPath}. Provide a more unique string or set replace_all=true."));
+                $"oldString occurs {indices.Count} times in {rawPath}. Provide a more unique string or set replaceAll=true."));
         }
 
         var firstLine = LineNumberAt(content, indices[0]);

@@ -56,8 +56,8 @@ public sealed class WriteEditToolTests
 
         var result = await h.RunAsync("edit", h.Args(
             ("path", "edit.txt"),
-            ("old_string", "foo"),
-            ("new_string", "bar")));
+            ("oldString", "foo"),
+            ("newString", "bar")));
 
         Assert.False(result.IsError);
         Assert.Equal("edit", result.Kind);
@@ -78,8 +78,8 @@ public sealed class WriteEditToolTests
 
         var result = await h.RunAsync("edit", h.Args(
             ("path", "e.txt"),
-            ("old_string", "missing"),
-            ("new_string", "x")));
+            ("oldString", "missing"),
+            ("newString", "x")));
 
         Assert.True(result.IsError);
         Assert.Contains("not found", result.Output);
@@ -95,19 +95,19 @@ public sealed class WriteEditToolTests
 
         var rejected = await h.RunAsync("edit", h.Args(
             ("path", "multi.txt"),
-            ("old_string", "foo"),
-            ("new_string", "bar")));
+            ("oldString", "foo"),
+            ("newString", "bar")));
 
         Assert.True(rejected.IsError);
         Assert.Contains("2", rejected.Output);
-        Assert.Contains("replace_all", rejected.Output);
+        Assert.Contains("replaceAll", rejected.Output);
         Assert.Equal("foo\nfoo\n", await File.ReadAllTextAsync(full));
 
         var replaced = await h.RunAsync("edit", h.Args(
             ("path", "multi.txt"),
-            ("old_string", "foo"),
-            ("new_string", "bar"),
-            ("replace_all", true)));
+            ("oldString", "foo"),
+            ("newString", "bar"),
+            ("replaceAll", true)));
 
         Assert.False(replaced.IsError);
         Assert.Equal("bar\nbar\n", await File.ReadAllTextAsync(full));
@@ -123,14 +123,14 @@ public sealed class WriteEditToolTests
 
         var empty = await h.RunAsync("edit", h.Args(
             ("path", "e.txt"),
-            ("old_string", string.Empty),
-            ("new_string", "x")));
+            ("oldString", string.Empty),
+            ("newString", "x")));
         Assert.True(empty.IsError);
 
         var missing = await h.RunAsync("edit", h.Args(
             ("path", "missing.txt"),
-            ("old_string", "a"),
-            ("new_string", "b")));
+            ("oldString", "a"),
+            ("newString", "b")));
         Assert.True(missing.IsError);
         Assert.Contains("not found", missing.Output);
     }
@@ -144,12 +144,64 @@ public sealed class WriteEditToolTests
 
         var result = await h.RunAsync("edit", h.Args(
             ("path", "long.txt"),
-            ("old_string", "needle"),
-            ("new_string", "replacement")));
+            ("oldString", "needle"),
+            ("newString", "replacement")));
 
         Assert.False(result.IsError);
         Assert.Contains("...", result.Output);
         Assert.DoesNotContain(new string('b', 200), result.Output);
         Assert.Equal(longLine.Replace("needle", "replacement") + "\n", await File.ReadAllTextAsync(h.PathInCwd("long.txt")));
+    }
+
+    [Fact]
+    public async Task Edit_LegacySnakeCaseAliases_StillWork()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("legacy.txt");
+        await File.WriteAllTextAsync(full, "foo\nfoo\n");
+
+        var result = await h.RunAsync("edit", h.Args(
+            ("path", "legacy.txt"),
+            ("old_string", "foo"),
+            ("new_string", "bar"),
+            ("replace_all", true)));
+
+        Assert.False(result.IsError);
+        Assert.Equal("bar\nbar\n", await File.ReadAllTextAsync(full));
+    }
+
+    [Fact]
+    public async Task Edit_CamelCaseNamesTakePrecedenceOverLegacyAliases()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("precedence.txt");
+        await File.WriteAllTextAsync(full, "keep\nfoo\nfoo\n");
+
+        var result = await h.RunAsync("edit", h.Args(
+            ("path", "precedence.txt"),
+            ("oldString", "foo"),
+            ("old_string", "keep"),
+            ("newString", "bar"),
+            ("new_string", "nope"),
+            ("replaceAll", true),
+            ("replace_all", false)));
+
+        Assert.False(result.IsError);
+        Assert.Equal("keep\nbar\nbar\n", await File.ReadAllTextAsync(full));
+    }
+
+    [Fact]
+    public async Task Edit_MissingRequiredArguments_ReportCamelCaseNames()
+    {
+        using var h = new ToolHarness();
+        await File.WriteAllTextAsync(h.PathInCwd("req.txt"), "content");
+
+        var missingOld = await h.RunAsync("edit", h.Args(("path", "req.txt")));
+        Assert.True(missingOld.IsError);
+        Assert.Contains("Missing required argument 'oldString'", missingOld.Output);
+
+        var missingNew = await h.RunAsync("edit", h.Args(("path", "req.txt"), ("oldString", "content")));
+        Assert.True(missingNew.IsError);
+        Assert.Contains("Missing required argument 'newString'", missingNew.Output);
     }
 }
