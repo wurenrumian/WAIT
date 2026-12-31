@@ -17,8 +17,14 @@ public sealed class WaitConfig
     public McpConfig? Mcp { get; set; }
     public CompactionConfig? Compaction { get; set; }
     public List<string>? Instructions { get; set; }
+    /// <summary>Effective skill roots (OpenCode <c>skills.paths</c> or the legacy array form).</summary>
     public List<string>? Skills { get; set; }
+    /// <summary>OpenCode <c>skills</c> object options: disable/enabled/per-skill overrides.</summary>
+    public SkillsOptionsConfig? SkillsOptions { get; set; }
+    /// <summary>Legacy custom command directories (wait array form).</summary>
     public List<string>? Commands { get; set; }
+    /// <summary>OpenCode custom command map: <c>command.&lt;name&gt;.template</c>.</summary>
+    public Dictionary<string, CommandConfig>? Command { get; set; }
     [JsonConverter(typeof(ShellConfigJsonConverter))] public ShellConfig? Shell { get; set; }
     [JsonPropertyName("tool_output")] public ToolOutputConfig? ToolOutput { get; set; }
     public ImagesConfig? Images { get; set; }
@@ -26,16 +32,51 @@ public sealed class WaitConfig
     public Dictionary<string, ProviderConfig>? Providers { get; set; }
     public Dictionary<string, ModelConfig>? Models { get; set; }
     public WebSearchConfig? Websearch { get; set; }
+
+    /// <summary>Agents that are not hidden or disabled (available for selection / listing).</summary>
+    public IReadOnlyDictionary<string, AgentConfig> AvailableAgents()
+    {
+        var available = new Dictionary<string, AgentConfig>(StringComparer.OrdinalIgnoreCase);
+        if (Agents is null)
+        {
+            return available;
+        }
+
+        foreach (var (name, agent) in Agents)
+        {
+            if (agent is not null && agent.IsAvailable)
+            {
+                available[name] = agent;
+            }
+        }
+
+        return available;
+    }
 }
 
 public sealed class AgentConfig
 {
     public string? Description { get; set; }
+    /// <summary>primary | subagent | all (OpenCode).</summary>
     public string? Mode { get; set; }
     public string? Model { get; set; }
+    /// <summary>Agent prompt (OpenCode <c>prompt</c>, wait legacy <c>system</c>).</summary>
     public string? System { get; set; }
     public List<PermissionRuleConfig>? Permissions { get; set; }
+    /// <summary>Legacy wait tool allow-list (array form).</summary>
     public List<string>? Tools { get; set; }
+    /// <summary>OpenCode tool switches (map form: tool name → enabled).</summary>
+    public Dictionary<string, bool>? ToolSwitches { get; set; }
+    public double? Temperature { get; set; }
+    /// <summary>Hidden agents are omitted from the available agent list.</summary>
+    public bool? Hidden { get; set; }
+    /// <summary>Default model variant name for this agent (parsed, not wired to ACP model list yet).</summary>
+    public string? Variant { get; set; }
+    /// <summary>Disabled agents are omitted from the available agent list.</summary>
+    public bool? Disable { get; set; }
+
+    [JsonIgnore]
+    public bool IsAvailable => Disable != true && Hidden != true;
 }
 
 public sealed class PermissionRuleConfig
@@ -288,6 +329,26 @@ public sealed class ProviderConfig
     public string? ApiKey { get; set; }
     public string? PromptCacheSessionHeader { get; set; }
     public Dictionary<string, string>? Headers { get; set; }
+
+    /// <summary>OpenCode provider package name (parsed and exposed on ResolvedProvider; not used for routing).</summary>
+    public string? Npm { get; set; }
+
+    /// <summary>OpenCode provider display name.</summary>
+    public string? Name { get; set; }
+
+    /// <summary>Provider request timeout in milliseconds (OpenCode <c>options.timeout</c>).</summary>
+    public long? TimeoutMs { get; set; }
+
+    /// <summary>Raw OpenCode <c>options</c> object (ConfigLoader flattens it into the fields above).</summary>
+    public ProviderOptionsConfig? Options { get; set; }
+}
+
+public sealed class ProviderOptionsConfig
+{
+    public string? ApiKey { get; set; }
+    [JsonPropertyName("baseURL")] public string? BaseUrl { get; set; }
+    public Dictionary<string, string>? Headers { get; set; }
+    public long? Timeout { get; set; }
 }
 
 public sealed class ModelConfig
@@ -299,7 +360,90 @@ public sealed class ModelConfig
     public long? ContextWindow { get; set; }
     public long? MaxOutput { get; set; }
     public bool? Vision { get; set; }
+    public bool? Reasoning { get; set; }
+    public bool? ToolCall { get; set; }
     public ThinkingConfig? Thinking { get; set; }
+
+    /// <summary>OpenCode <c>limit: { context, output }</c> (normalized into ContextWindow/MaxOutput by ConfigLoader).</summary>
+    public ModelLimitConfig? Limit { get; set; }
+
+    /// <summary>OpenCode alias for output tokens (normalized into MaxOutput by ConfigLoader).</summary>
+    public long? MaxTokens { get; set; }
+
+    /// <summary>OpenCode model variants (e.g. low/high effort presets).</summary>
+    public Dictionary<string, ModelVariantConfig>? Variants { get; set; }
+
+    /// <summary>OpenCode model options (provider-specific request options; parsed and exposed only).</summary>
+    public Dictionary<string, JsonElement>? Options { get; set; }
+
+    /// <summary>OpenCode provider compatibility hints (parsed and exposed only; protocol behavior unchanged).</summary>
+    public ModelCompatibilityConfig? Compatibility { get; set; }
+}
+
+public sealed class ModelLimitConfig
+{
+    public long? Context { get; set; }
+    public long? Output { get; set; }
+}
+
+public sealed class ModelVariantConfig
+{
+    public string? Effort { get; set; }
+    public string? ReasoningEffort { get; set; }
+    public string? Verbosity { get; set; }
+    public string? TextVerbosity { get; set; }
+    public long? ThinkingBudget { get; set; }
+    public bool? Disabled { get; set; }
+}
+
+public sealed class ModelCompatibilityConfig
+{
+    public bool? SupportsStore { get; set; }
+    public bool? SupportsDeveloperRole { get; set; }
+    public bool? SupportsReasoningEffort { get; set; }
+    public bool? SupportsUsageInStreaming { get; set; }
+    public bool? SupportsStrictTools { get; set; }
+    public bool? SupportsToolChoice { get; set; }
+    public bool? SupportsTools { get; set; }
+    public bool? SupportsSystemMessage { get; set; }
+    public bool? RequiresToolsAfterSystem { get; set; }
+    public bool? RequiresAssistantAfterToolResult { get; set; }
+    public bool? RequiresReasoningContentOnAssistantMessages { get; set; }
+    public string? MaxTokensField { get; set; }
+    public string? ThinkingFormat { get; set; }
+}
+
+public sealed class CommandConfig
+{
+    public string Template { get; set; } = "";
+    public string? Description { get; set; }
+    public string? Agent { get; set; }
+    public string? Model { get; set; }
+    public bool? Subtask { get; set; }
+}
+
+public sealed class SkillsOptionsConfig
+{
+    /// <summary>OpenCode <c>skills.disable</c>: when true no skills are discovered.</summary>
+    public bool? Disable { get; set; }
+
+    /// <summary>Optional allow-list of skill names (empty/absent = all discovered skills).</summary>
+    public List<string>? Enabled { get; set; }
+
+    /// <summary>Original configured skill paths preserved when <see cref="Disable"/> empties the effective list.</summary>
+    public List<string>? Paths { get; set; }
+
+    /// <summary>Per-skill overrides (<c>skills.&lt;name&gt;</c> map entries or top-level <c>skill.&lt;name&gt;</c>).</summary>
+    public Dictionary<string, SkillEntryConfig>? Entries { get; set; }
+}
+
+public sealed class SkillEntryConfig
+{
+    public bool? Disable { get; set; }
+    public bool? Enabled { get; set; }
+
+    [JsonIgnore]
+    public bool IsDisabled => Disable == true || Enabled == false;
 }
 
 public sealed class ThinkingConfig
@@ -430,7 +574,10 @@ public sealed record ResolvedProvider(
     string? ApiKeyEnv,
     string? ApiKey,
     string? PromptCacheSessionHeader,
-    IReadOnlyDictionary<string, string>? Headers);
+    IReadOnlyDictionary<string, string>? Headers,
+    string? Npm = null,
+    string? DisplayName = null,
+    long? TimeoutMs = null);
 
 /// <summary>Effective model entry.</summary>
 public sealed record ResolvedModel(
@@ -442,7 +589,11 @@ public sealed record ResolvedModel(
     long MaxOutput,
     bool Vision,
     bool Reasoning,
-    IReadOnlyList<string> ThinkingEfforts);
+    IReadOnlyList<string> ThinkingEfforts,
+    bool ToolCall = true,
+    IReadOnlyDictionary<string, ModelVariantConfig>? Variants = null,
+    ModelCompatibilityConfig? Compatibility = null,
+    IReadOnlyDictionary<string, JsonElement>? Options = null);
 
 public sealed class ModelCatalog
 {

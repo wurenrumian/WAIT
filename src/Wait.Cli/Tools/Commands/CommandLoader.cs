@@ -1,18 +1,58 @@
+using Wait.Cli.Config;
 using Wait.Cli.Tools.Skills;
 
 namespace Wait.Cli.Tools.Commands;
 
-public sealed record CommandInfo(string Name, string Description, string FilePath);
+/// <summary>
+/// Custom slash command metadata. <see cref="Template"/> holds an inline config template
+/// (<c>command.&lt;name&gt;.template</c>), which takes precedence over the markdown file body.
+/// </summary>
+public sealed record CommandInfo(
+    string Name,
+    string Description,
+    string FilePath,
+    string? Template = null,
+    string? Agent = null,
+    string? Model = null,
+    bool Subtask = false);
 
 /// <summary>Discovers custom slash commands from markdown files under configured roots.</summary>
 public static class CommandLoader
 {
-    public static IReadOnlyList<CommandInfo> Discover(IEnumerable<string> roots)
+    public static IReadOnlyList<CommandInfo> Discover(IEnumerable<string> roots) => Discover(roots, null);
+
+    /// <summary>Discovers directory commands and applies config-level OpenCode <c>command</c> definitions.</summary>
+    public static IReadOnlyList<CommandInfo> DiscoverFromConfig(WaitConfig? config) =>
+        config is null ? [] : Discover(config.Commands ?? [], config.Command);
+
+    /// <summary>
+    /// Discovers markdown commands under <paramref name="roots"/> and merges the OpenCode
+    /// <c>command</c> map: a config entry overrides a same-name directory command (its template
+    /// wins in <see cref="ReadTemplate"/>) and config-only commands are appended by name.
+    /// </summary>
+    public static IReadOnlyList<CommandInfo> Discover(
+        IEnumerable<string> roots,
+        IReadOnlyDictionary<string, CommandConfig>? configCommands)
     {
         var results = new List<CommandInfo>();
+        if (roots is not null)
+        {
+            DiscoverRoots(roots, results);
+        }
+
+        if (configCommands is { Count: > 0 })
+        {
+            ApplyConfigCommands(results, configCommands);
+        }
+
+        return results;
+    }
+
+    private static void DiscoverRoots(IEnumerable<string> roots, List<CommandInfo> results)
+    {
         if (roots is null)
         {
-            return results;
+            return;
         }
 
         var seenNames = new HashSet<string>(StringComparer.Ordinal);
@@ -66,14 +106,84 @@ public static class CommandLoader
                 results.Add(new CommandInfo(name, description, file));
             }
         }
+    }
 
-        return results;
+    private static void ApplyConfigCommands(
+        List<CommandInfo> results,
+        IReadOnlyDictionary<string, CommandConfig> configCommands)
+    {
+        var ordered = configCommands
+            .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToArray();
+
+        foreach (var (name, def) in ordered)
+        {
+            var description = string.IsNullOrWhiteSpace(def.Description)
+                ? FirstTemplateLine(def.Template)
+                : def.Description!.Trim();
+
+            var existingIndex = results.FindIndex(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (existingIndex >= 0)
+            {
+                var existing = results[existingIndex];
+                results[existingIndex] = existing with
+                {
+                    Name = string.Equals(existing.Name, name, StringComparison.Ordinal) ? existing.Name : name,
+                    Description = description.Length > 0 ? description : existing.Description,
+                    Template = def.Template,
+                    Agent = def.Agent,
+                    Model = def.Model,
+                    Subtask = def.Subtask ?? false,
+                };
+            }
+            else
+            {
+                results.Add(new CommandInfo(
+                    name,
+                    description,
+                    string.Empty,
+                    def.Template,
+                    def.Agent,
+                    def.Model,
+                    def.Subtask ?? false));
+            }
+        }
+    }
+
+    private static string FirstTemplateLine(string? template)
+    {
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            return string.Empty;
+        }
+
+        foreach (var line in template.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length > 0)
+            {
+                return trimmed;
+            }
+        }
+
+        return string.Empty;
     }
 
     /// <summary>Reads the command markdown template (front-matter stripped). Returns null if unreadable.</summary>
     public static string? ReadTemplate(CommandInfo command)
     {
-        if (command is null || string.IsNullOrWhiteSpace(command.FilePath))
+        if (command is null)
+        {
+            return null;
+        }
+
+        if (command.Template is not null)
+        {
+            return command.Template;
+        }
+
+        if (string.IsNullOrWhiteSpace(command.FilePath))
         {
             return null;
         }

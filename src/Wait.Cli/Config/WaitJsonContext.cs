@@ -25,7 +25,14 @@ namespace Wait.Cli.Config;
 [JsonSerializable(typeof(ImagesConfig))]
 [JsonSerializable(typeof(CodeModeConfig))]
 [JsonSerializable(typeof(ProviderConfig))]
+[JsonSerializable(typeof(ProviderOptionsConfig))]
 [JsonSerializable(typeof(ModelConfig))]
+[JsonSerializable(typeof(ModelLimitConfig))]
+[JsonSerializable(typeof(ModelVariantConfig))]
+[JsonSerializable(typeof(ModelCompatibilityConfig))]
+[JsonSerializable(typeof(CommandConfig))]
+[JsonSerializable(typeof(SkillsOptionsConfig))]
+[JsonSerializable(typeof(SkillEntryConfig))]
 [JsonSerializable(typeof(ThinkingConfig))]
 [JsonSerializable(typeof(WebSearchConfig))]
 [JsonSerializable(typeof(ModelCatalog))]
@@ -41,6 +48,11 @@ namespace Wait.Cli.Config;
 [JsonSerializable(typeof(ShellPlan))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(Dictionary<string, bool>))]
+[JsonSerializable(typeof(Dictionary<string, JsonElement>))]
+[JsonSerializable(typeof(Dictionary<string, ModelVariantConfig>))]
+[JsonSerializable(typeof(Dictionary<string, CommandConfig>))]
+[JsonSerializable(typeof(Dictionary<string, SkillEntryConfig>))]
 public sealed partial class WaitJsonContext : JsonSerializerContext
 {
     private static JsonSerializerOptions CreateOptions(bool indented) => new()

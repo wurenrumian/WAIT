@@ -25,35 +25,134 @@
 |---|---|---|
 | `$schema` | string | schema URL/路径 |
 | `model` | string | 默认模型 id（`provider/model` 或模型表中 id） |
-| `default_agent` | string | 默认 agent 名（`agents` 的键；缺省用 `build`） |
-| `agents` | map | 见下 |
+| `default_agent` | string | 默认 agent 名（`agent`/`agents` 的键；缺省用 `build`） |
+| `agent` | map | OpenCode agent 表（旧别名 `agents` 对象/数组，warning），见下 |
 | `permissions` | array | 有序规则：`{ action, resource, effect }`（last-match-wins，见下） |
 | `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（对象或旧数字）；兼容直接挂 `mcp.<name>` |
 | `compaction` | object | 见下（OpenCode 新键 + 旧 omp 扁平键别名） |
-| `instructions` | array | 额外指令文件/glob 路径（默认还会读 `AGENTS.md`/`WAIT.md`） |
-| `skills` | array | skills 目录（`SKILL.md` 渐进披露） |
-| `commands` | array | 自定义命令 markdown 目录（可选） |
+| `instructions` | string[] | 额外指令文件/glob 路径（相对 cwd；支持 `*`/`**`、`{env:VAR}`、`~/`；默认还读 `AGENTS.md`/`WAIT.md`；缺失/无匹配忽略并 trace warning） |
+| `skills` | object/array | OpenCode `{ paths?, disable?, enabled? }` 或旧目录数组；per-skill map 条目与顶层 `skill.<name>.disable` 别名 |
+| `command` | map | OpenCode 自定义命令：`command.<name>.{ template, description?, agent?, model?, subtask? }`（模板优先于目录文件） |
+| `commands` | array | 旧 wait 自定义命令 markdown 目录（可选，warning） |
 | `shell` | string/object | `"auto"`（默认）\| `"cmd"` \| `"powershell"` \| `"pwsh"` \| `"git-bash"` \| 路径；对象可带 `{ path, args, timeoutMs }` |
 | `tool_output` | object | `max_lines` / `max_bytes`（OpenCode）+ wait 扩展键，见下 |
 | `images` | object | `{ noAutoResize: false, maxDimension: 1568, maxBytes: 524288, evictionStep: 0.25, blockImages: false }` |
 | `codeMode` | object | `{ enabled: false, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }` |
-| `providers` | object | 模型提供方（`openai-completions` / `openai-responses` / `anthropic-messages` / `google-generative-ai`、`auth: "none"`、`promptCacheSessionHeader`） |
-| `models` | object | 模型表：`id → { provider, api?, name, contextWindow, maxOutput, vision, thinking? }` |
+| `provider` | object | OpenCode provider 表（旧别名 `providers`）；见下 |
+| `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
 | `websearch` | object | 占位 |
 
 ### agents
 
+OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
+
 ```jsonc
-"agents": {
+"agent": {
   "build": {
     "description": "Default coding agent",
-    "mode": "primary",            // primary（v0）；subagent 占位，v0 忽略不报错
+    "mode": "primary",                 // primary | subagent | all（v0 仅解析）
     "model": "magpie/auto/deepseek-v4.1-flash",
-    "system": "extra instructions…",
-    "permissions": [ { "action": "edit", "resource": "*", "effect": "ask" } ]
+    "prompt": "extra instructions…",   // 旧别名 system（warning）
+    "temperature": 0.2,
+    "tools": { "bash": false, "read": true }, // 旧别名：字符串数组
+    "permission": [ { "action": "edit", "resource": "*", "effect": "ask" } ], // 旧别名 permissions；也接受 { "edit": "ask" } 简写
+    "hidden": false,                   // true：不进入可用 agent 列表（AvailableAgents）
+    "disable": false,                  // true：不进入可用 agent 列表，也不能被 default_agent 选中
+    "variant": "high"                  // agent 默认 variant 名（仅解析保存）
   }
 }
 ```
+
+- `agent.<name>.permission` 规则进入权限合并的 agent 层（project 之上、managed 之下，见下）。
+- `hidden`/`disable` 的 agent 保留在 `WaitConfig.Agents`（供 dump），`WaitConfig.AvailableAgents()` 过滤掉；ACP 目前没有 agent 列表接口。
+- `tools` map 归一化为 `agent.<name>.toolSwitches`；旧字符串数组保留为 `tools`。
+- `variant` 仅保存，尚未接线到模型请求/ACP 模型列表。
+
+### commands
+
+```jsonc
+"command": {
+  "review": {
+    "template": "Review $ARGUMENTS carefully.\n$ARGUMENTS",
+    "description": "Review the pending changes",
+    "agent": "plan",
+    "model": "magpie/auto/deepseek-v4.1-flash",
+    "subtask": true
+  }
+}
+```
+
+- config 命令模板优先于目录同名命令（`CommandLoader.ReadTemplate` 读取 `CommandInfo.Template`）；同名目录命令的 `FilePath` 保留，config-only 命令 `FilePath` 为空。
+- `description` 缺省取模板首行；`agent`/`model`/`subtask` 保存到 `CommandInfo` 供 `SystemPromptBuilder`/`BuildAvailableCommands` 使用（调用点 `Program.cs` 目前只传 `commands` 目录数组，需后续改为 `CommandLoader.DiscoverFromConfig(config)` 才会进入运行时）。
+- 旧 `commands: string[]` 目录数组保留（warning）；`commands` 写为 map 时作为 `command` 别名并 warning。
+
+### skills
+
+```jsonc
+"skills": {
+  "paths": ["~/.agents/skills", ".wait/skills"],
+  "disable": false,           // true：不再发现任何技能（有效 roots 清空）
+  "enabled": ["alpha"],       // 可选 allow-list（skill 名称）
+  "beta": { "disable": true } // per-skill map 条目
+},
+"skill": { "gamma": { "disable": true } } // 顶层别名
+```
+
+- `skills.paths` 归一化为 `WaitConfig.Skills`（有效 roots）；`disable`/`enabled`/per-skill 覆盖保存于 `WaitConfig.SkillsOptions`；`disable: true` 时有效 `Skills` 为空，原始路径保存在 `SkillsOptions.Paths`。
+- `SkillLoader.DiscoverFromConfig(config)` / `Discover(roots, options)` 应用 disable/enabled/条目过滤；旧一参 `Discover(roots)` 保持原行为（不应用开关）。
+- 旧 `skills: string[]` 目录数组保留（warning）。
+
+### providers / models
+
+OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平字段保持兼容且静默）：
+
+```jsonc
+"provider": {
+  "openai": {
+    "npm": "@ai-sdk/openai",
+    "name": "OpenAI",
+    "api": "openai-completions",
+    "baseURL": "https://api.openai.com/v1",
+    "options": {
+      "apiKey": "{env:OPENAI_API_KEY}",
+      "baseURL": "https://api.openai.com/v1",   // 顶层 baseURL 优先
+      "headers": { "X-Custom": "1" },           // 与顶层 headers 合并（顶层同名优先）
+      "timeout": 30000                          // ms -> ResolvedProvider.TimeoutMs
+    },
+    "models": {                                 // map（OpenCode）或 array（旧 wait，带 id）
+      "gpt-5": {
+        "name": "GPT-5",
+        "limit": { "context": 400000, "output": 128000 }, // -> ContextWindow / MaxOutput
+        "maxTokens": 128000,                            // 旧别名 -> MaxOutput（warning）
+        "toolCall": true,
+        "reasoning": true,
+        "options": { "temperature": 0.2 },              // 原样保存/暴露
+        "variants": {
+          "low": { "effort": "low" },
+          "high": { "reasoningEffort": "high", "textVerbosity": "low" }
+        },
+        "compatibility": {
+          "supportsStore": false,
+          "supportsDeveloperRole": false,
+          "supportsReasoningEffort": true,
+          "maxTokensField": "max_completion_tokens"
+        }
+      }
+    }
+  }
+}
+```
+
+- `provider.<id>.models`（map 或数组）归一化到顶层 `models` 表，键为 `<provider>/<modelId>`（模型 id 已带 `<provider>/` 前缀时不重复加）；同层显式顶层 `models.<id>` 优先。
+- 旧 wait 扁平字段：`providers.<id>.{ api, baseUrl/baseURL, auth, apiKeyEnv, apiKey, promptCacheSessionHeader, headers }` 与 `models.<id>.{ provider, contextWindow, maxOutput, vision, thinking }` 继续工作（静默，避免旧配置 warning 噪音）。
+- `options.apiKey` 支持 `{env:VAR}`（缺失时 warning 并替换为空串，同其它字段）。
+- `ResolvedProvider` 新增 `Npm`、`DisplayName`、`TimeoutMs`；`ResolvedModel` 新增 `ToolCall`、`Variants`（`IReadOnlyDictionary<string, ModelVariantConfig>`）、`Compatibility`、`Options`。
+- `compatibility` / `variants` / model `options` 目前仅解析并暴露，不改变协议请求行为，也未接入 ACP 模型列表。
+- `ModelCatalog` 的列出/解析与 `DefaultModelId`（`model` → active agent `model` → omp compat 默认模型）逻辑不变。
+
+### instructions
+
+`instructions: string[]` 相对 cwd 的 glob/路径（支持 `*`、`**`、`{env:VAR}`、`~/` 展开）；在 `AGENTS.md`/`WAIT.md` 之后追加匹配文件并按绝对路径去重；不存在的文件/无匹配 glob 忽略，并通过 `SystemPromptBuilder.Build(..., onWarning)` 报告。
 
 ## permissions（OpenCode v2 语义）
 
@@ -195,32 +294,32 @@ OpenCode v2 新键（推荐）：
 }
 ```
 
-## providers / models
-
-```jsonc
-"providers": {
-  "magpie": {
-    "api": "openai-completions",
-    "baseURL": "http://127.0.0.1:3425/v1",
-    "auth": "none",
-    "promptCacheSessionHeader": "x-session-affinity"
-  },
-  "anthropic": { "api": "anthropic-messages", "apiKeyEnv": "ANTHROPIC_API_KEY" }
-},
-"models": {
-  "magpie/auto/deepseek-v4.1-flash": {
-    "provider": "magpie",
-    "api": "openai-completions",
-    "name": "DeepSeek V4.1 Flash",
-    "contextWindow": 1048576,
-    "maxOutput": 393216,
-    "vision": true,
-    "thinking": { "mode": "effort", "efforts": ["low", "high", "max"] }
-  }
-}
-```
+### providers / models 兼容说明
 
 - 只读兼容输入：从 `PI_CODING_AGENT_DIR`（默认 `~/.omp/agent`）只读导入 `models.yml` 与 `config.yml` 的 `modelRoles.default`；`config.jsonc` 同名 provider/model/default 优先生效；`w8` 不回写。
+- 旧 wait `models` 示例仍可继续使用：
+  ```jsonc
+  "providers": {
+    "magpie": {
+      "api": "openai-completions",
+      "baseURL": "http://127.0.0.1:3425/v1",
+      "auth": "none",
+      "promptCacheSessionHeader": "x-session-affinity"
+    },
+    "anthropic": { "api": "anthropic-messages", "apiKeyEnv": "ANTHROPIC_API_KEY" }
+  },
+  "models": {
+    "magpie/auto/deepseek-v4.1-flash": {
+      "provider": "magpie",
+      "api": "openai-completions",
+      "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1048576,
+      "maxOutput": 393216,
+      "vision": true,
+      "thinking": { "mode": "effort", "efforts": ["low", "high", "max"] }
+    }
+  }
+  ```
 
 ## shell
 
@@ -243,6 +342,14 @@ OpenCode v2 新键（推荐）：
 | `compaction.maxTokens`, `preSummaryAtPercent`, `compactionInstructions` | 无（wait 扩展） | 保留功能 + warning |
 | `tool_output.inlineMaxBytes` | `tool_output.max_bytes` | 新键优先；旧键保留扩展能力 |
 | `tool_output.max_lines` | `tool_output.maxLines` | 解析时归一化 |
+| `providers`（顶层） | `provider`（顶层） | 两者均接受，内部归一到 `providers`（静默） |
+| `providers.<id>.baseUrl` / `apiKey` / `headers` 等扁平字段 | `provider.<id>.baseURL` / `options.{apiKey,baseURL,headers,timeout}` | 扁平字段继续生效（静默；规范化后 `options` 被展开合并） |
+| `providers.<id>.models[]`（数组，带 `id`） | `provider.<id>.models` map（OpenCode） | 两者均支持；数组 `id` 提升为 `<provider>/<id>` |
+| `models.<id>.contextWindow` / `maxOutput` / `maxTokens` | `models.<id>.limit.{context,output}` | `limit` 映射到扁平字段；`maxTokens` 旧别名 warning |
+| `agents`（map/数组） | `agent`（map） | warning，仍生效；同层 `agent` 优先 |
+| `agent.<n>.system` / `permissions` / `tools[]` | `agent.<n>.prompt` / `permission` / `tools{}` | warning（`tools[]` 静默），仍生效；同层新键优先 |
+| `commands`（数组/目录） | `command.<n>.template` map | 数组 warning；map 作为 `command` 别名 warning |
+| `skills`（字符串数组） | `skills: { paths, disable, enabled }` | warning；目录发现逻辑不变 |
 
 ## 默认值（关键项）
 
@@ -261,7 +368,7 @@ OpenCode v2 新键（推荐）：
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 
-- 沿用：`$schema`、`model`、`default_agent`、`agents`、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`commands`、`skills`、`shell`、`providers/models`、`websearch`。
-- OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`provider`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`。
-- wait 扩展（OpenCode 没有）：`codeMode`、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`agents[].permissions` 合并。
-- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`external_directory` 仅引擎 helper 尚未接入工具；`allow_always` 不持久化；`tool_output.max_lines` 仅解析尚未接入截断器。
+- 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
+- OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
+- wait 扩展（OpenCode 没有）：`codeMode`、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
+- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`external_directory` 仅引擎 helper 尚未接入工具；`allow_always` 不持久化；`tool_output.max_lines` 仅解析尚未接入截断器；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`Program.cs` 仍以 `CommandLoader.Discover(config.Commands)` / `SkillLoader.Discover(config.Skills)` 构造服务，`command` map、`skills.enabled` 与 per-skill disable 需后续切到 `DiscoverFromConfig` 才能进入运行时（`skills.disable` 已通过清空有效 roots 生效）。

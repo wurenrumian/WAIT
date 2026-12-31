@@ -21,7 +21,8 @@ public static class SystemPromptBuilder
         ShellPlan shell,
         IReadOnlyList<SkillInfo> skills,
         IReadOnlyList<string> mcpServers,
-        IReadOnlyList<CommandInfo>? commands = null)
+        IReadOnlyList<CommandInfo>? commands = null,
+        Action<string>? onWarning = null)
     {
         config ??= new WaitConfig();
         var sections = new List<string>
@@ -29,7 +30,7 @@ public static class SystemPromptBuilder
             BuildBaseSection(cwd ?? string.Empty, shell),
         };
 
-        var projectSection = BuildProjectInstructions(config, cwd ?? string.Empty);
+        var projectSection = BuildProjectInstructions(config, cwd ?? string.Empty, onWarning);
         if (projectSection is not null)
         {
             sections.Add(projectSection);
@@ -90,7 +91,7 @@ public static class SystemPromptBuilder
         return sb.ToString();
     }
 
-    private static string? BuildProjectInstructions(WaitConfig config, string cwd)
+    private static string? BuildProjectInstructions(WaitConfig config, string cwd, Action<string>? onWarning = null)
     {
         var blocks = new List<string>();
         var seen = new HashSet<string>(PathComparer);
@@ -154,9 +155,16 @@ public static class SystemPromptBuilder
                     continue;
                 }
 
+                var matched = false;
                 foreach (var file in ExpandInstructionPattern(pattern, fullCwd))
                 {
+                    matched = true;
                     AddInstructionBlock(blocks, seen, file, fullCwd);
+                }
+
+                if (!matched)
+                {
+                    onWarning?.Invoke($"instructions pattern matched no files: {pattern}");
                 }
             }
         }
@@ -208,10 +216,20 @@ public static class SystemPromptBuilder
     private static string? BuildAgentSection(WaitConfig config)
     {
         var agentName = string.IsNullOrWhiteSpace(config.DefaultAgent) ? "build" : config.DefaultAgent.Trim();
-        if (config.Agents is not null &&
-            config.Agents.TryGetValue(agentName, out var agent) &&
-            agent is not null &&
-            !string.IsNullOrWhiteSpace(agent.System))
+        AgentConfig? agent = null;
+        if (config.Agents is not null && !config.Agents.TryGetValue(agentName, out agent))
+        {
+            foreach (var (key, value) in config.Agents)
+            {
+                if (key.Equals(agentName, StringComparison.OrdinalIgnoreCase))
+                {
+                    agent = value;
+                    break;
+                }
+            }
+        }
+
+        if (agent is { IsAvailable: true } && !string.IsNullOrWhiteSpace(agent.System))
         {
             return $"# Agent instructions\n\n{agent.System.Trim()}";
         }
@@ -314,12 +332,37 @@ public static class SystemPromptBuilder
         }
     }
 
+    private static string ExpandHomeInPattern(string pattern)
+    {
+        if (pattern != "~" &&
+            !pattern.StartsWith("~/", StringComparison.Ordinal) &&
+            !pattern.StartsWith("~\\", StringComparison.Ordinal))
+        {
+            return pattern;
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+        {
+            home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(home))
+        {
+            return pattern;
+        }
+
+        return pattern.Length == 1 ? home : Path.Combine(home, pattern[2..]);
+    }
+
     private static IEnumerable<string> ExpandInstructionPattern(string pattern, string cwd)
     {
         if (string.IsNullOrWhiteSpace(pattern))
         {
             yield break;
         }
+
+        pattern = ExpandHomeInPattern(pattern);
 
         string fullPattern;
         try

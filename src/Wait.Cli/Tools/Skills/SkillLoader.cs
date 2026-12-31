@@ -1,4 +1,5 @@
 using System.Text;
+using Wait.Cli.Config;
 
 namespace Wait.Cli.Tools.Skills;
 
@@ -12,14 +13,27 @@ public static class SkillLoader
 {
     public const string SkillFileName = "SKILL.md";
 
-    public static IReadOnlyList<SkillInfo> Discover(IEnumerable<string> roots)
+    public static IReadOnlyList<SkillInfo> Discover(IEnumerable<string> roots) => Discover(roots, null);
+
+    /// <summary>Discovers skills using a loaded config's paths and OpenCode skill switches.</summary>
+    public static IReadOnlyList<SkillInfo> DiscoverFromConfig(WaitConfig? config) =>
+        config is null ? [] : Discover(config.Skills ?? [], config.SkillsOptions);
+
+    /// <summary>
+    /// Discovers skills under configured roots, honoring OpenCode <c>skills.disable</c>,
+    /// <c>skills.enabled</c> (allow-list) and per-skill <c>disable</c> overrides.
+    /// </summary>
+    public static IReadOnlyList<SkillInfo> Discover(IEnumerable<string> roots, SkillsOptionsConfig? options)
     {
         var results = new List<SkillInfo>();
-        if (roots is null)
+        if (roots is null || options?.Disable == true)
         {
             return results;
         }
 
+        var allowedNames = options?.Enabled is { } enabled
+            ? new HashSet<string>(enabled, StringComparer.OrdinalIgnoreCase)
+            : null;
         var seenNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var root in roots)
         {
@@ -72,7 +86,22 @@ public static class SkillLoader
             foreach (var directory in candidates)
             {
                 var info = TryReadSkill(directory);
-                if (info is not null && seenNames.Add(info.Name))
+                if (info is null)
+                {
+                    continue;
+                }
+
+                if (allowedNames is not null && !allowedNames.Contains(info.Name))
+                {
+                    continue;
+                }
+
+                if (IsSkillDisabled(options, info.Name))
+                {
+                    continue;
+                }
+
+                if (seenNames.Add(info.Name))
                 {
                     results.Add(info);
                 }
@@ -80,6 +109,30 @@ public static class SkillLoader
         }
 
         return results;
+    }
+
+    private static bool IsSkillDisabled(SkillsOptionsConfig? options, string skillName)
+    {
+        var entries = options?.Entries;
+        if (entries is null || entries.Count == 0)
+        {
+            return false;
+        }
+
+        if (entries.TryGetValue(skillName, out var exact))
+        {
+            return exact?.IsDisabled == true;
+        }
+
+        foreach (var (name, entry) in entries)
+        {
+            if (name.Equals(skillName, StringComparison.OrdinalIgnoreCase))
+            {
+                return entry?.IsDisabled == true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Reads the SKILL.md body with the front-matter block removed.</summary>

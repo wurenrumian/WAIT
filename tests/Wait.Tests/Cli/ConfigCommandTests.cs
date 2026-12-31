@@ -64,6 +64,75 @@ public sealed class ConfigCommandTests
     }
 
     [Fact]
+    public void DumpJson_OpenCodeShapeConfig_IsParsableAndKeepsNewFields()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "wait-cmd-oc-" + Guid.NewGuid().ToString("N"));
+        var cwd = Path.Combine(root, "proj");
+        Directory.CreateDirectory(Path.Combine(cwd, ".wait"));
+        File.WriteAllText(Path.Combine(cwd, ".wait", "config.jsonc"), """
+            {
+              "provider": {
+                "p": {
+                  "baseURL": "http://127.0.0.1:1/v1",
+                  "models": {
+                    "m": {
+                      "name": "M",
+                      "limit": { "context": 100000, "output": 4096 },
+                      "options": { "temperature": 0.5 },
+                      "variants": { "high": { "effort": "high" } }
+                    }
+                  }
+                }
+              },
+              "model": "p/m",
+              "agent": { "build": { "prompt": "P", "variant": "high", "hidden": false } },
+              "command": { "review": { "template": "Review $ARGUMENTS" } },
+              "skills": { "paths": [], "disable": false },
+              "instructions": ["docs/*.md"]
+            }
+            """);
+        try
+        {
+            var sw = new StringWriter();
+            var exit = ConfigCommand.Run(["dump", "--json", "--cwd", cwd], sw);
+            Assert.Equal(0, exit);
+
+            using var doc = JsonDocument.Parse(sw.ToString());
+            var rootEl = doc.RootElement;
+            var config = rootEl.GetProperty("config");
+            Assert.Equal("p/m", config.GetProperty("model").GetString());
+            Assert.True(config.GetProperty("agents").TryGetProperty("build", out _));
+            Assert.Equal("Review $ARGUMENTS", config.GetProperty("command").GetProperty("review").GetProperty("template").GetString());
+            Assert.Equal(JsonValueKind.Array, config.GetProperty("skills").ValueKind);
+            Assert.Equal("docs/*.md", config.GetProperty("instructions")[0].GetString());
+
+            var catalog = rootEl.GetProperty("catalog");
+            if (Environment.GetEnvironmentVariable("WAIT_MODEL") is null)
+            {
+                Assert.Equal("p/m", catalog.GetProperty("defaultModelId").GetString());
+            }
+
+            var model = catalog.GetProperty("models").EnumerateArray()
+                .Single(m => m.GetProperty("id").GetString() == "p/m");
+            Assert.Equal(100000, model.GetProperty("contextWindow").GetInt64());
+            Assert.Equal(4096, model.GetProperty("maxOutput").GetInt64());
+            Assert.Equal(0.5, model.GetProperty("options").GetProperty("temperature").GetDouble());
+            Assert.Equal("high", model.GetProperty("variants").GetProperty("high").GetProperty("effort").GetString());
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    [Fact]
     public void DumpHuman_ContainsSourcesWarningsAndConfig()
     {
         var (cwd, overlay) = PrepareProject();
@@ -108,6 +177,16 @@ public sealed class ConfigCommandTests
         var mcpServer = doc.RootElement.GetProperty("$defs").GetProperty("mcpServer").GetProperty("properties");
         Assert.True(mcpServer.TryGetProperty("disabled", out _));
         Assert.True(mcpServer.TryGetProperty("timeout", out _));
+
+        Assert.True(props.TryGetProperty("provider", out _));
+        Assert.True(props.TryGetProperty("agent", out _));
+        Assert.True(props.TryGetProperty("command", out _));
+        var defs = doc.RootElement.GetProperty("$defs");
+        Assert.True(defs.GetProperty("provider").GetProperty("properties").TryGetProperty("options", out _));
+        Assert.True(defs.GetProperty("model").GetProperty("properties").TryGetProperty("limit", out _));
+        Assert.True(defs.GetProperty("agent").GetProperty("properties").TryGetProperty("variant", out _));
+        Assert.True(defs.GetProperty("command").GetProperty("properties").TryGetProperty("template", out _));
+        Assert.True(defs.GetProperty("skillsConfig").GetProperty("properties").TryGetProperty("paths", out _));
     }
 
     [Fact]

@@ -542,9 +542,9 @@ public sealed class ConfigLoaderTests
         var props = doc.RootElement.GetProperty("properties");
         foreach (var key in new[]
                  {
-                     "$schema", "model", "default_agent", "agents", "permissions", "mcp", "compaction",
-                     "instructions", "skills", "commands", "shell", "tool_output", "images", "codeMode",
-                     "providers", "models", "websearch",
+                     "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
+                     "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
+                     "provider", "providers", "models", "websearch",
                  })
         {
             Assert.True(props.TryGetProperty(key, out _), $"schema missing {key}");
