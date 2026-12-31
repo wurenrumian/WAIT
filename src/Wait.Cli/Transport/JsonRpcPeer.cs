@@ -25,9 +25,11 @@ public sealed record JsonRpcInboundResponse(
 /// <summary>
 /// Full-duplex JSON-RPC 2.0 peer.
 /// The stdin reader loop never awaits request handlers, so reverse requests (e.g. session/request_permission)
-/// can be answered or interrupted by session/cancel without deadlocking.
+/// can be answered or interrupted by session/cancel without deadlocking. Closing (stdin EOF, caller
+/// cancellation, or an outbound stdout write failure) is idempotent: pending outbound requests are
+/// cancelled, handlers observe cancellation, and <see cref="Closed"/>/<see cref="ClosedToken"/> fire.
 /// </summary>
-public sealed class JsonRpcPeer
+public sealed class JsonRpcPeer : IDisposable
 {
     private readonly NdjsonTransport _transport;
     private readonly TraceLogger _trace;
@@ -36,6 +38,10 @@ public sealed class JsonRpcPeer
 
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonRpcInboundResponse>> _pendingOutbound = new();
     private readonly ConcurrentDictionary<long, Task> _inflightInbound = new();
+    private readonly CancellationTokenSource _closedCts = new();
+    private readonly TaskCompletionSource _closedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Exception? _closeError;
+    private int _closed;
     private long _nextOutboundId;
     private long _nextInboundKey;
 
@@ -49,40 +55,95 @@ public sealed class JsonRpcPeer
         _trace = trace;
         _onRequest = onRequest;
         _onNotification = onNotification;
+
+        // A broken stdout pipe must unwind the peer like a normal close, never crash the process.
+        _ = _transport.Faulted.ContinueWith(
+            static (task, state) =>
+            {
+                var peer = (JsonRpcPeer)state!;
+                var fault = task.IsCompletedSuccessfully ? task.Result : null;
+                if (fault is not null)
+                {
+                    peer.MarkClosed(fault);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>Fires exactly once when the peer closes (stdin EOF, stdout failure or cancellation).</summary>
+    public event Action? Closed;
+
+    /// <summary>Canceled when the peer closes; handlers receive a linked token and unwind promptly.</summary>
+    public CancellationToken ClosedToken => _closedCts.Token;
+
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+    /// <summary>Non-null when the peer closed because of a transport/write failure.</summary>
+    public Exception? CloseError => Volatile.Read(ref _closeError);
+
+    public void Dispose()
+    {
+        MarkClosed(null);
+        try
+        {
+            _closedCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     public async Task RunAsync(CancellationToken ct = default)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _closedCts.Token);
+        var peerCt = linked.Token;
+        var readTask = ReadLoopAsync(peerCt);
         try
         {
-            await foreach (var line in _transport.ReadLinesAsync(ct).ConfigureAwait(false))
+            await Task.WhenAny(readTask, _closedTcs.Task).ConfigureAwait(false);
+            if (readTask.IsCompleted)
             {
-                DispatchLine(line, ct);
+                try
+                {
+                    await readTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // ReadLoopAsync already logs transport errors.
+                }
             }
         }
         finally
         {
-            // Unblock any pending reverse requests if the host disconnects.
-            foreach (var kv in _pendingOutbound)
-            {
-                if (_pendingOutbound.TryRemove(kv.Key, out var tcs))
-                {
-                    tcs.TrySetCanceled(ct);
-                }
-            }
+            MarkClosed(null);
+            CancelPendingOutbound();
+        }
 
-            var remaining = _inflightInbound.Values.ToArray();
-            if (remaining.Length > 0)
+        // Best-effort bounded drain of in-flight reverse/inbound request handlers. Their tokens
+        // were linked to the closed CTS, so cooperative handlers settle quickly.
+        var remaining = _inflightInbound.Values.ToArray();
+        if (remaining.Length > 0)
+        {
+            try
             {
-                try
-                {
-                    await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Best-effort drain on shutdown.
-                }
+                await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
             }
+            catch
+            {
+                // Best-effort drain on shutdown.
+            }
+        }
+
+        if (!readTask.IsCompleted)
+        {
+            _ = readTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -93,6 +154,11 @@ public sealed class JsonRpcPeer
         JsonTypeInfo<TResult> resultTypeInfo,
         CancellationToken ct = default)
     {
+        if (IsClosed)
+        {
+            throw new OperationCanceledException("JSON-RPC peer is closed.", _closedCts.Token);
+        }
+
         var numericId = Interlocked.Increment(ref _nextOutboundId);
         var idString = $"w8-{numericId}";
         var idElement = JsonSerializer.SerializeToElement(idString, AcpJsonContext.Default.String);
@@ -108,7 +174,15 @@ public sealed class JsonRpcPeer
         {
             var envelope = new JsonRpcRequestEnvelope("2.0", idElement, method, paramsElement);
             var json = JsonSerializer.Serialize(envelope, AcpJsonContext.Default.JsonRpcRequestEnvelope);
-            await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+            try
+            {
+                await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is TransportClosedException or IOException or ObjectDisposedException or System.Threading.Channels.ChannelClosedException)
+            {
+                MarkClosed(ex);
+                throw new OperationCanceledException("JSON-RPC peer closed while sending request.", ex, _closedCts.Token);
+            }
 
             var response = await tcs.Task.WaitAsync(ct).ConfigureAwait(false);
             if (response.Error is not null)
@@ -139,7 +213,79 @@ public sealed class JsonRpcPeer
         var paramsElement = JsonSerializer.SerializeToElement(parameters, paramsTypeInfo);
         var envelope = new JsonRpcNotificationEnvelope("2.0", method, paramsElement);
         var json = JsonSerializer.Serialize(envelope, AcpJsonContext.Default.JsonRpcNotificationEnvelope);
-        await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+        await SendJsonSafeAsync(json, ct).ConfigureAwait(false);
+    }
+
+    private async Task ReadLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var line in _transport.ReadLinesAsync(ct).ConfigureAwait(false))
+            {
+                if (ct.IsCancellationRequested || IsClosed)
+                {
+                    break;
+                }
+
+                DispatchLine(line, ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal close/cancellation.
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            _trace.Log("warn", $"stdin read loop ended: {ex.Message}");
+        }
+        finally
+        {
+            MarkClosed(null);
+        }
+    }
+
+    private void MarkClosed(Exception? error)
+    {
+        if (error is not null)
+        {
+            Interlocked.CompareExchange(ref _closeError, error, null);
+        }
+
+        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _closedCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        CancelPendingOutbound();
+        _closedTcs.TrySetResult();
+
+        try
+        {
+            Closed?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            _trace.Log("warn", $"Closed handler failed: {ex.Message}");
+        }
+    }
+
+    private void CancelPendingOutbound()
+    {
+        foreach (var kv in _pendingOutbound)
+        {
+            if (_pendingOutbound.TryRemove(kv.Key, out var tcs))
+            {
+                tcs.TrySetCanceled(_closedCts.Token);
+            }
+        }
     }
 
     private void DispatchLine(string line, CancellationToken peerCt)
@@ -230,7 +376,7 @@ public sealed class JsonRpcPeer
             var result = await _onRequest(method, parameters, ct).ConfigureAwait(false);
             var response = new JsonRpcResponseEnvelope("2.0", id, Result: result);
             var json = JsonSerializer.Serialize(response, AcpJsonContext.Default.JsonRpcResponseEnvelope);
-            await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+            await SendJsonSafeAsync(json, ct).ConfigureAwait(false);
         }
         catch (JsonRpcException ex)
         {
@@ -242,7 +388,11 @@ public sealed class JsonRpcPeer
         }
         catch (Exception ex)
         {
-            _trace.Log("error", $"Unhandled error in {method}: {ex}");
+            if (!IsClosed)
+            {
+                _trace.Log("error", $"Unhandled error in {method}: {ex}");
+            }
+
             var data = AcpJsonContext.ToElement(new DetailsErrorData(ex.Message), AcpJsonContext.Default.DetailsErrorData);
             await SendErrorAsync(id, -32603, ex.Message, data, CancellationToken.None).ConfigureAwait(false);
         }
@@ -261,7 +411,28 @@ public sealed class JsonRpcPeer
     {
         var response = new JsonRpcResponseEnvelope("2.0", id, Error: new JsonRpcErrorObject(code, message, data));
         var json = JsonSerializer.Serialize(response, AcpJsonContext.Default.JsonRpcResponseEnvelope);
-        return _transport.SendLineAsync(json, ct);
+        return SendJsonSafeAsync(json, ct);
+    }
+
+    private async ValueTask SendJsonSafeAsync(string json, CancellationToken ct)
+    {
+        if (IsClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _transport.SendLineAsync(json, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Cancelled mid-send (turn cancellation / shutdown); frame dropped.
+        }
+        catch (Exception ex) when (ex is TransportClosedException or IOException or ObjectDisposedException or System.Threading.Channels.ChannelClosedException)
+        {
+            MarkClosed(ex);
+        }
     }
 
     private static string IdToKey(JsonElement id)

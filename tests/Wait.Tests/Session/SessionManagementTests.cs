@@ -380,6 +380,10 @@ public sealed class SessionManagementTests : IDisposable
     {
         var cwd = Cwd("check");
         var healthyFile = CreateSession(cwd, "s-healthy");
+        using (var healthyStore = SessionStore.Open(SessionsRoot, "s-healthy"))
+        {
+            healthyStore!.AppendAssistantMessage("complete turn");
+        }
 
         var badJsonFile = CreateSession(cwd, "s-badjson");
         File.AppendAllText(badJsonFile, "not-json\n");

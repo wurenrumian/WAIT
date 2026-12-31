@@ -1,11 +1,24 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
+using Microsoft.Win32.SafeHandles;
 
 namespace Wait.Cli.Transport;
+
+/// <summary>Raised when the outbound transport is closed or broken (e.g. host closed stdout / EPIPE).</summary>
+public sealed class TransportClosedException : IOException
+{
+    public TransportClosedException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
 
 /// <summary>
 /// Full-duplex UTF-8 NDJSON transport over stdio (or test streams).
 /// Enforces single-writer serialization on outbound frames and Orca's 16 MiB line limit.
+/// Write failures (EPIPE / disposed stream / IO error) are surfaced through <see cref="Faulted"/>
+/// instead of escaping the writer loop; the peer treats them as a graceful close.
 /// </summary>
 public sealed class NdjsonTransport : IAsyncDisposable
 {
@@ -19,6 +32,32 @@ public sealed class NdjsonTransport : IAsyncDisposable
     private readonly Channel<string> _outbound;
     private readonly CancellationTokenSource _writerCts = new();
     private readonly Task _writerTask;
+    private readonly TaskCompletionSource<Exception?> _faulted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _disposed;
+
+    /// <summary>
+    /// Opens stdout for ACP frames. On Windows redirected stdout, Console.OpenStandardOutput()
+    /// silently swallows ERROR_BROKEN_PIPE; a FileStream over the same handle surfaces the write
+    /// failure so the peer can perform a graceful close instead of hanging forever.
+    /// </summary>
+    public static Stream OpenStandardOutput()
+    {
+        if (OperatingSystem.IsWindows() && Console.IsOutputRedirected)
+        {
+            var handle = GetStdHandle(StdOutputHandle);
+            if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+            {
+                return new FileStream(new SafeFileHandle(handle, ownsHandle: false), FileAccess.Write, bufferSize: 4096, isAsync: false);
+            }
+        }
+
+        return Console.OpenStandardOutput();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    private const int StdOutputHandle = -11;
 
     public NdjsonTransport(Stream input, Stream output, TraceLogger trace)
     {
@@ -34,6 +73,14 @@ public sealed class NdjsonTransport : IAsyncDisposable
         _writerTask = Task.Run(WriteLoopAsync);
     }
 
+    /// <summary>Completes when the writer loop stops; result is non-null for a write failure, null for normal stop.</summary>
+    public Task<Exception?> Faulted => _faulted.Task;
+
+    /// <summary>Non-null when stdout failed with an IO/closed-stream error.</summary>
+    public Exception? Fault => _faulted.Task.IsCompletedSuccessfully ? _faulted.Task.Result : null;
+
+    public bool IsFaulted => Fault is not null;
+
     public async ValueTask SendLineAsync(string jsonLine, CancellationToken ct = default)
     {
         if (jsonLine.Contains('\n') || jsonLine.Contains('\r'))
@@ -48,7 +95,24 @@ public sealed class NdjsonTransport : IAsyncDisposable
                 $"Outbound NDJSON line exceeds max {MaxLineBytes} bytes ({byteCount} bytes encoded).");
         }
 
-        await _outbound.Writer.WriteAsync(jsonLine, ct).ConfigureAwait(false);
+        if (Fault is { } fault)
+        {
+            throw new TransportClosedException("Outbound transport is closed: " + fault.Message, fault);
+        }
+
+        if (_outbound.Reader.Completion.IsCompleted)
+        {
+            throw new TransportClosedException("Outbound transport is closed.");
+        }
+
+        try
+        {
+            await _outbound.Writer.WriteAsync(jsonLine, ct).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException ex)
+        {
+            throw new TransportClosedException("Outbound transport is closed.", ex);
+        }
     }
 
     /// <summary>
@@ -103,19 +167,36 @@ public sealed class NdjsonTransport : IAsyncDisposable
                 await _output.FlushAsync(_writerCts.Token).ConfigureAwait(false);
                 _trace.Log("out", line);
             }
+
+            _faulted.TrySetResult(null);
         }
         catch (OperationCanceledException)
         {
-            // Normal shutdown.
+            _faulted.TrySetResult(null);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or NotSupportedException)
         {
             _trace.Log("error", $"Stdout writer closed with IO error: {ex.Message}");
+            _faulted.TrySetResult(ex);
+        }
+        catch (Exception ex)
+        {
+            _trace.Log("error", $"Stdout writer failed: {ex.Message}");
+            _faulted.TrySetResult(ex);
+        }
+        finally
+        {
+            _outbound.Writer.TryComplete();
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _outbound.Writer.TryComplete();
         try
         {
@@ -124,10 +205,17 @@ public sealed class NdjsonTransport : IAsyncDisposable
         catch
         {
             await _writerCts.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await _writerTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Writer ignores cancellation or is blocked on a dead stream; abandon it.
+            }
         }
-        finally
-        {
-            _writerCts.Dispose();
-        }
+
+        _faulted.TrySetResult(null);
+        _writerCts.Dispose();
     }
 }

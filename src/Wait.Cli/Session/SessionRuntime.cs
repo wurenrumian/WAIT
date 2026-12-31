@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -77,11 +78,14 @@ public sealed class SessionRuntime : IAsyncDisposable
     private int _autoCompactCooldown;
 
     private readonly Lock _preSummaryGate = new();
+    private readonly ConcurrentDictionary<string, string> _pendingToolCalls = new(StringComparer.Ordinal);
     private int _preSummaryGeneration;
     private CancellationTokenSource? _preSummaryCts;
     private Task? _preSummaryTask;
     private PreSummaryCache? _preSummaryCache;
     private bool _disposed;
+    private int _disposeStarted;
+    private int _exitRecorded;
 
     private sealed record CompactionPlan(
         IReadOnlyList<ChatMessage> SummarizedMessages,
@@ -237,6 +241,19 @@ public sealed class SessionRuntime : IAsyncDisposable
 
         try
         {
+            if (!createdNew)
+            {
+                // Loading an existing session implies the previous process is gone: repair any
+                // unfinished turn tail (append-only, idempotent) before resuming it.
+                var repair = SessionRepair.RepairIfNeeded(store);
+                if (repair.Repaired)
+                {
+                    services.Trace.Log(
+                        "session",
+                        $"repaired interrupted turn in {store.SessionId}: {string.Join("; ", repair.Actions)}");
+                }
+            }
+
             // Session tool registry = builtin tools (shared instances) + per-session MCP proxy tools.
             var registry = new ToolRegistry();
             foreach (var tool in services.BuiltinTools.All)
@@ -1160,6 +1177,16 @@ public sealed class SessionRuntime : IAsyncDisposable
             ToolCallId: call.CallId,
             Status: "in_progress"), ct).ConfigureAwait(false);
 
+        // Persist the tool start before executing so a crash leaves a recoverable marker.
+        var startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _pendingToolCalls[call.CallId] = call.Name;
+        _store.AppendToolExecutionStart(
+            call.CallId,
+            call.Name,
+            startedAt,
+            command: GetString(args, "command"),
+            path: GetString(args, "path"));
+
         ToolResult result;
         try
         {
@@ -1327,6 +1354,7 @@ public sealed class SessionRuntime : IAsyncDisposable
         CancellationToken ct)
     {
         _store.AppendToolResult(call.CallId, call.Name, output, isError, ToSessionImages(images));
+        _pendingToolCalls.TryRemove(call.CallId, out _);
         MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
@@ -2420,41 +2448,43 @@ public sealed class SessionRuntime : IAsyncDisposable
             Content: new AcpContentBlock("text", Text: text)), ct).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => DisposeAsync("normal", "normal");
+
+    /// <summary>
+    /// Bounded session shutdown: cancels the active turn and background maintenance, waits briefly
+    /// for cooperative tasks, writes a single flushed session_exit entry, releases the session lock
+    /// and finally disposes MCP connections. Safe to call multiple times.
+    /// </summary>
+    public async ValueTask DisposeAsync(string reason, string kind)
     {
-        Task? task;
-        CancellationTokenSource? cts;
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
+
+        Task? preSummaryTask;
+        CancellationTokenSource? preSummaryCts;
         lock (_preSummaryGate)
         {
             _disposed = true;
             _preSummaryGeneration++;
-            cts = _preSummaryCts;
+            preSummaryCts = _preSummaryCts;
             _preSummaryCts = null;
-            task = _preSummaryTask;
+            preSummaryTask = _preSummaryTask;
             _preSummaryTask = null;
             _preSummaryCache = null;
         }
 
-        if (cts is not null)
+        CancelActiveTurn();
+
+        if (preSummaryCts is not null)
         {
             try
             {
-                cts.Cancel();
+                preSummaryCts.Cancel();
             }
             catch (ObjectDisposedException)
             {
-            }
-        }
-
-        if (task is not null)
-        {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Background pre-summary never throws, but never let dispose fail on it.
             }
         }
 
@@ -2466,27 +2496,78 @@ public sealed class SessionRuntime : IAsyncDisposable
         {
         }
 
+        // Critical teardown first so session_exit is durable and the lock is released even if a
+        // non-cooperative background task or MCP server later exceeds the shutdown budget.
+        WriteSessionExitOnce(reason, kind);
+        _sessionLock?.Release();
+
+        if (preSummaryTask is not null)
+        {
+            try
+            {
+                await preSummaryTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Background pre-summary never throws; bounded wait only.
+            }
+        }
+
         if (_idleTask is not null)
         {
             try
             {
-                await _idleTask.ConfigureAwait(false);
+                await _idleTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
             }
             catch
             {
-                // Idle ticker never throws, but never let dispose fail on it.
+                // Idle ticker never throws; bounded wait only.
             }
         }
 
-        _idleCts.Dispose();
+        try
+        {
+            _idleCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
 
         if (_mcp is not null)
         {
-            await _mcp.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await _mcp.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _svc.Trace.Log("warn", $"MCP dispose failed during session shutdown: {ex.Message}");
+            }
         }
 
         _store.Dispose();
-        _sessionLock?.Release();
+    }
+
+    private void WriteSessionExitOnce(string reason, string kind)
+    {
+        if (Interlocked.Exchange(ref _exitRecorded, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var pending = _pendingToolCalls.Keys.OrderBy(static id => id, StringComparer.Ordinal).ToArray();
+            _store.AppendSessionExit(
+                string.IsNullOrWhiteSpace(reason) ? "normal" : reason,
+                string.IsNullOrWhiteSpace(kind) ? "normal" : kind,
+                pending.Length > 0 ? pending : null);
+            _store.Flush();
+        }
+        catch (Exception ex)
+        {
+            _svc.Trace.Log("warn", $"session_exit write failed: {ex.Message}");
+        }
     }
 
     private static string ExtractPromptText(List<AcpContentBlock> blocks) =>

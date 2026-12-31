@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
@@ -25,6 +26,7 @@ public sealed class SessionManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, PendingPrompt> _pending = new(StringComparer.Ordinal);
     private JsonRpcPeer? _peer;
     private int _sessionSeq;
+    private int _shuttingDown;
 
     /// <summary>Real runtime constructor (M1+).</summary>
     public SessionManager(SessionServices services)
@@ -49,6 +51,11 @@ public sealed class SessionManager : IAsyncDisposable
 
     public async Task<JsonElement> HandleRequestAsync(string method, JsonElement? parameters, CancellationToken ct)
     {
+        if (Volatile.Read(ref _shuttingDown) != 0)
+        {
+            throw new JsonRpcException(-32603, "Server is shutting down.");
+        }
+
         switch (method)
         {
             case "initialize":
@@ -72,6 +79,11 @@ public sealed class SessionManager : IAsyncDisposable
 
     public void HandleNotification(string method, JsonElement? parameters)
     {
+        if (Volatile.Read(ref _shuttingDown) != 0)
+        {
+            return;
+        }
+
         if (method == "session/cancel" && parameters is not null)
         {
             var cancelParams = parameters.Value.Deserialize(AcpJsonContext.Default.SessionCancelParams);
@@ -219,9 +231,15 @@ public sealed class SessionManager : IAsyncDisposable
             throw _dialect.CreateSessionBusyError();
         }
 
-        _pending[req.SessionId] = new PendingPrompt(turnCts);
+        var pending = new PendingPrompt(turnCts);
+        _pending[req.SessionId] = pending;
         try
         {
+            if (Volatile.Read(ref _shuttingDown) != 0)
+            {
+                turnCts.Cancel();
+            }
+
             // Idle flush / idle compaction run before the new turn's messages and model request.
             await runtime.RunPreTurnMaintenanceAsync(turnCts.Token).ConfigureAwait(false);
             var stopReason = await runtime.ExecuteTurnAsync(req.Prompt ?? [], turnCts.Token).ConfigureAwait(false);
@@ -247,6 +265,7 @@ public sealed class SessionManager : IAsyncDisposable
         {
             _pending.TryRemove(req.SessionId, out _);
             runtime.EndTurn(turnCts);
+            pending.Completion.TrySetResult();
         }
     }
 
@@ -321,22 +340,108 @@ public sealed class SessionManager : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await ShutdownAsync(TimeSpan.FromSeconds(3), "normal", "normal").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Bounded shutdown of every live session: rejects new frames, cancels active turns (real and
+    /// probe), waits up to the budget for prompt handlers to settle, then disposes each runtime
+    /// concurrently (each writes session_exit + flushes + releases its lock before slower cleanup).
+    /// Idempotent; safe with multiple concurrent sessions.
+    /// </summary>
+    public async Task ShutdownAsync(TimeSpan timeout, string reason = "eof", string kind = "normal")
+    {
+        if (Interlocked.Exchange(ref _shuttingDown, 1) != 0)
+        {
+            return;
+        }
+
+        if (timeout < TimeSpan.Zero)
+        {
+            timeout = TimeSpan.Zero;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
         foreach (var runtime in _runtimes.Values)
         {
             try
             {
-                await runtime.DisposeAsync().ConfigureAwait(false);
+                runtime.CancelActiveTurn();
             }
             catch (Exception ex)
             {
-                _trace.Log("warn", $"session dispose failed: {ex.Message}");
+                _trace.Log("warn", $"cancel active turn failed: {ex.Message}");
+            }
+        }
+
+        foreach (var probe in _probes.Values)
+        {
+            probe.CancelActiveTurn();
+        }
+
+        var pending = _pending.Values.Select(static p => p.Completion.Task).ToArray();
+        if (pending.Length > 0)
+        {
+            // Reserve a slice of the budget so runtimes still get to run their synchronous
+            // session_exit/lock teardown even when a turn handler ignores cancellation.
+            var pendingBudget = timeout > TimeSpan.FromMilliseconds(1500)
+                ? timeout - TimeSpan.FromMilliseconds(1500)
+                : TimeSpan.FromMilliseconds(200);
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(pendingBudget).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Bounded: non-cooperative handlers are abandoned; runtime dispose still runs.
+            }
+        }
+
+        var runtimes = _runtimes.Values.ToArray();
+        if (runtimes.Length > 0)
+        {
+            var remaining = timeout - stopwatch.Elapsed;
+            if (remaining < TimeSpan.FromMilliseconds(200))
+            {
+                remaining = TimeSpan.FromMilliseconds(200);
+            }
+
+            var disposeTasks = new Task[runtimes.Length];
+            for (var i = 0; i < runtimes.Length; i++)
+            {
+                disposeTasks[i] = DisposeRuntimeSafeAsync(runtimes[i], reason, kind);
+            }
+
+            try
+            {
+                await Task.WhenAll(disposeTasks).WaitAsync(remaining).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Bounded: critical session_exit + lock release happen synchronously in dispose.
             }
         }
 
         _runtimes.Clear();
+        _probes.Clear();
     }
 
-    private sealed record PendingPrompt(CancellationTokenSource TurnCts);
+    private async Task DisposeRuntimeSafeAsync(SessionRuntime runtime, string reason, string kind)
+    {
+        try
+        {
+            await runtime.DisposeAsync(reason, kind).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _trace.Log("warn", $"session dispose failed: {ex.Message}");
+        }
+    }
+
+    private sealed record PendingPrompt(CancellationTokenSource TurnCts)
+    {
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     // ---------------- M0 probe mode (legacy tests / WAIT_M0_PROBE=1) ----------------
 
@@ -368,8 +473,15 @@ public sealed class SessionManager : IAsyncDisposable
             throw _dialect.CreateSessionBusyError();
         }
 
+        var pending = new PendingPrompt(turnCts);
+        _pending[req.SessionId] = pending;
         try
         {
+            if (Volatile.Read(ref _shuttingDown) != 0)
+            {
+                turnCts.Cancel();
+            }
+
             var promptText = ExtractPromptText(req.Prompt ?? []).Trim();
             session.RecordUserTurn(promptText);
             var stopReason = await ExecuteProbeTurnAsync(session, promptText, turnCts.Token).ConfigureAwait(false);
@@ -385,7 +497,9 @@ public sealed class SessionManager : IAsyncDisposable
         }
         finally
         {
+            _pending.TryRemove(req.SessionId, out _);
             session.EndTurn(turnCts);
+            pending.Completion.TrySetResult();
         }
     }
 

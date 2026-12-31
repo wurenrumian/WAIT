@@ -361,7 +361,11 @@ public sealed class SessionCommandTests : IDisposable
     public void Check_JsonAndFix()
     {
         var cwd = Cwd("check");
-        CreateSession(cwd, "s-healthy");
+        CreateSession(cwd, "s-healthy", store =>
+        {
+            store.AppendUserMessage("hello");
+            store.AppendAssistantMessage("complete turn");
+        });
         var corruptFile = CreateSession(cwd, "s-corrupt");
         File.AppendAllText(corruptFile, "not-json\n");
 

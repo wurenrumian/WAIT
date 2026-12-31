@@ -104,6 +104,17 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - **模型列表出口**：统一通过 ACP `session/new` 的 `models` 字段返回给 Orca（不再靠写 `models.yml` 投影）。
 - **项目内配置**：`~/.config/wait/config.jsonc` 为唯一真源；如需与本机 omp 环境彻底隔离，可通过 `agentDefaultEnv.omp` 单独指定 `PI_CODING_AGENT_DIR`。
 
+## 宿主断开 / 退出 / 恢复语义（T-0035）
+
+- **Orca 后台服务 / relay 存活**：只要 stdin 未 EOF，`w8 acp` 保持服务——无空闲超时退出；后台 idle ticker 仅做 30min flush、300s idle compaction 与会话锁心跳；进行中的 turn 和挂起的 `session/request_permission` 保持等待，UI 重连后由 relay 补发回复。
+- **宿主真正退出（stdin EOF / stdout 断管 EPIPE / Ctrl+C / SIGTERM / SIGHUP）**：
+  1. stdout 写失败在 `NdjsonTransport`/`JsonRpcPeer` 内部捕获并升级为 peer closed（不抛未处理异常）；stdin EOF 或信号同样关闭 peer。
+  2. 取消所有活动 turn、挂起权限请求与在飞反向请求（不等待模型流完成；语义同 `session/cancel`）。
+  3. `SessionManager.ShutdownAsync(≤3s)`：忽略新帧 → 取消活动 turn → 限时等待 prompt 处理收敛 → 并发 dispose 每个 `SessionRuntime`。
+  4. 每个 runtime 先取消 pre-summary/idle、abort 活动 turn，随后写一次 `session_exit`（`reason:"eof"|"stdout_closed"|"signal"`，`kind:"normal"|"signal"`，带 `pendingToolCalls`）并 flush、释放 `.locks/<id>.lock`，再释放 MCP；shell/MCP 子进程由 Job Object 终止。
+  5. `w8 acp` 以退出码 **0** 结束，不挂死。
+- **崩溃/意外退出恢复**：工具执行前落 `tool_execution_start`，退出路径落 `session_exit`；下次 `session/load` 获取锁后自动 append-only 修复未完成 turn（补合成 `tool_result` + `aborted` assistant），下一次模型请求包含二者且不会重放中断工具；stale 锁（死 pid/过期心跳）由 load 接管，`w8 session check` 报告未完成 turn/stale 锁，`check --fix` 与 `prune` 清理 stale 锁并应用修复（活跃锁保留）。
+
 ## 设置示例（Orca 侧）
 
 **首选（自定义 ACP agent）**：Orca 设置 → 自定义 ACP/Agent（或 settings 的 `customAcpAgents`）：

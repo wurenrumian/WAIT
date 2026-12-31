@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Wait.Cli.Cli;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
@@ -60,7 +62,7 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
 
     await using var transport = new NdjsonTransport(
         Console.OpenStandardInput(),
-        Console.OpenStandardOutput(),
+        NdjsonTransport.OpenStandardOutput(),
         trace);
 
     JsonRpcPeer peer;
@@ -146,23 +148,106 @@ static async Task<int> RunAcpAsync(ParsedCli parsed, IAcpDialect dialect)
     }
 
     using var cts = new CancellationTokenSource();
-    Console.CancelKeyPress += (_, e) =>
+    var signalRequested = 0;
+
+    void RequestShutdown()
+    {
+        Interlocked.Exchange(ref signalRequested, 1);
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    ConsoleCancelEventHandler cancelHandler = (_, e) =>
     {
         e.Cancel = true;
-        cts.Cancel();
+        RequestShutdown();
     };
+    Console.CancelKeyPress += cancelHandler;
 
+    static PosixSignalRegistration? TryRegisterSignal(PosixSignal signal, Action<PosixSignalContext> handler)
+    {
+        try
+        {
+            return PosixSignalRegistration.Create(signal, handler);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    using var sigterm = TryRegisterSignal(PosixSignal.SIGTERM, context =>
+    {
+        context.Cancel = true;
+        RequestShutdown();
+    });
+    using var sighup = TryRegisterSignal(PosixSignal.SIGHUP, context =>
+    {
+        context.Cancel = true;
+        RequestShutdown();
+    });
+
+    var exitReason = "eof";
+    var exitKind = "normal";
+    var fatal = false;
     try
     {
         await peer.RunAsync(cts.Token).ConfigureAwait(false);
     }
+    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+    {
+        // Ctrl+C / SIGTERM: graceful shutdown below.
+    }
+    catch (Exception ex) when (ex is IOException or ObjectDisposedException or TransportClosedException)
+    {
+        trace.Log("error", $"ACP transport closed: {ex.Message}");
+    }
+    catch (Exception ex)
+    {
+        fatal = true;
+        trace.Log("error", $"Fatal ACP runtime error: {ex}");
+    }
     finally
     {
-        await sessions.DisposeAsync().ConfigureAwait(false);
+        Console.CancelKeyPress -= cancelHandler;
+        if (fatal)
+        {
+            exitReason = "fatal";
+            exitKind = "fatal";
+        }
+        else if (Volatile.Read(ref signalRequested) != 0)
+        {
+            exitReason = "signal";
+            exitKind = "signal";
+        }
+        else if (transport.IsFaulted)
+        {
+            exitReason = "stdout_closed";
+            exitKind = "normal";
+        }
+
+        var shutdownWatch = Stopwatch.StartNew();
+        try
+        {
+            await sessions.ShutdownAsync(TimeSpan.FromSeconds(3), exitReason, exitKind).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            trace.Log("warn", $"graceful shutdown failed: {ex.Message}");
+        }
+
         router?.Dispose();
+        trace.Log(
+            "shutdown",
+            $"reason={exitReason} kind={exitKind} elapsedMs={shutdownWatch.ElapsedMilliseconds}");
     }
 
-    return 0;
+    return fatal ? 1 : 0;
 }
 
 static void PrintHelp(IAcpDialect dialect)

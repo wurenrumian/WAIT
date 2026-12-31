@@ -63,7 +63,11 @@ public sealed record SessionCheckResult(
     bool Ok,
     int Sessions,
     IReadOnlyList<SessionCheckIssue> Issues,
-    IReadOnlyList<string> Fixed);
+    IReadOnlyList<string> Fixed)
+{
+    /// <summary>Descriptions of append-only repairs applied by <c>check --fix</c> (repaired turns, stale locks).</summary>
+    public IReadOnlyList<string> Repaired { get; init; } = [];
+}
 
 public sealed record SessionSearchHit(
     string Id,
@@ -98,6 +102,8 @@ public static class SessionAdmin
         SessionEventTypes.ModelChange,
         SessionEventTypes.TitleChange,
         SessionEventTypes.ModelUsage,
+        SessionEventTypes.ToolExecutionStart,
+        SessionEventTypes.SessionExit,
     };
 
     private static readonly HashSet<string> ValidRoles = new(StringComparer.OrdinalIgnoreCase)
@@ -653,6 +659,11 @@ public static class SessionAdmin
 
         var now = options.Now ?? DateTimeOffset.UtcNow;
 
+        if (!options.DryRun)
+        {
+            RemoveStaleLocks(root);
+        }
+
         // 1. Scan sessions (skip unreadable files; locked sessions are protected).
         var sessions = new List<SessionInfo>();
         var lockedIds = new HashSet<string>(StringComparer.Ordinal);
@@ -1025,36 +1036,209 @@ public static class SessionAdmin
         var root = SafeFullPath(rootDir);
         var issues = new List<SessionCheckIssue>();
         var fixedFiles = new List<string>();
+        var repaired = new List<string>();
         if (root is null || !Directory.Exists(root))
         {
             return new SessionCheckResult(true, 0, issues, fixedFiles);
         }
+
+        CleanStaleLocks(root, fix, issues, repaired);
 
         var files = SessionStore.EnumerateSessionFiles(root);
         foreach (var file in files)
         {
             var id = Path.GetFileNameWithoutExtension(file);
             var fileIssues = ValidateSessionFile(id, file);
-            if (fileIssues.Count == 0)
+            if (fileIssues.Count > 0)
+            {
+                issues.AddRange(fileIssues);
+                if (fix)
+                {
+                    try
+                    {
+                        MoveToCorrupt(root, id, file, now ?? DateTimeOffset.UtcNow);
+                        fixedFiles.Add(file);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+
+                continue;
+            }
+
+            CheckUnfinishedTurn(root, id, file, fix, issues, repaired);
+        }
+
+        return new SessionCheckResult(issues.Count == 0, files.Count, issues, fixedFiles)
+        {
+            Repaired = repaired,
+        };
+    }
+
+    private static void CheckUnfinishedTurn(
+        string root,
+        string sessionId,
+        string file,
+        bool fix,
+        List<SessionCheckIssue> issues,
+        List<string> repaired)
+    {
+        SessionStore store;
+        try
+        {
+            store = SessionStore.OpenPath(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            issues.Add(new SessionCheckIssue(sessionId, file, null, $"unreadable session file: {ex.Message}"));
+            return;
+        }
+
+        using (store)
+        {
+            var plan = SessionRepair.Analyze(store);
+            if (!plan.NeedsRepair)
+            {
+                foreach (var issue in plan.Issues)
+                {
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
+                }
+
+                return;
+            }
+
+            foreach (var issue in plan.Issues)
+            {
+                issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
+            }
+
+            if (!fix)
+            {
+                return;
+            }
+
+            if (SessionLock.IsLocked(root, sessionId))
+            {
+                issues.Add(new SessionCheckIssue(
+                    sessionId,
+                    file,
+                    null,
+                    "cannot repair unfinished turn: session is locked by a live process"));
+                return;
+            }
+
+            var result = SessionRepair.RepairIfNeeded(store);
+            if (!result.Repaired)
+            {
+                return;
+            }
+
+            foreach (var action in result.Actions)
+            {
+                repaired.Add($"{sessionId}: {action}");
+                issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+            }
+        }
+    }
+
+    private static void CleanStaleLocks(
+        string root,
+        bool fix,
+        List<SessionCheckIssue> issues,
+        List<string> repaired)
+    {
+        var locksDir = Path.Combine(root, ".locks");
+        if (!Directory.Exists(locksDir))
+        {
+            return;
+        }
+
+        List<string> lockFiles;
+        try
+        {
+            lockFiles = Directory.EnumerateFiles(locksDir, "*.lock", SearchOption.TopDirectoryOnly)
+                .OrderBy(static path => path, StringComparer.Ordinal)
+                .ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        foreach (var lockPath in lockFiles)
+        {
+            var id = Path.GetFileNameWithoutExtension(lockPath);
+            var validId = SessionStore.IsValidSessionId(id);
+            var status = validId
+                ? SessionLock.Inspect(root, id)
+                : new SessionLockStatus(true, false, true, null, lockPath);
+            if (!status.Exists || !status.Stale)
             {
                 continue;
             }
 
-            issues.AddRange(fileIssues);
             if (fix)
             {
-                try
+                var removed = validId ? SessionLock.Remove(root, id) : TryDeleteFile(lockPath);
+                if (removed)
                 {
-                    MoveToCorrupt(root, id, file, now ?? DateTimeOffset.UtcNow);
-                    fixedFiles.Add(file);
+                    repaired.Add($"removed stale lock: {id}");
+                    issues.Add(new SessionCheckIssue(id, lockPath, null, $"repaired: removed stale lock for {id}"));
+                    continue;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            }
+
+            issues.Add(new SessionCheckIssue(id, lockPath, null, $"stale lock file: {lockPath}"));
+        }
+    }
+
+    private static void RemoveStaleLocks(string root)
+    {
+        var locksDir = Path.Combine(root, ".locks");
+        if (!Directory.Exists(locksDir))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var lockPath in Directory.EnumerateFiles(locksDir, "*.lock", SearchOption.TopDirectoryOnly))
+            {
+                var id = Path.GetFileNameWithoutExtension(lockPath);
+                if (!SessionStore.IsValidSessionId(id))
                 {
+                    TryDeleteFile(lockPath);
+                    continue;
+                }
+
+                var status = SessionLock.Inspect(root, id);
+                if (status.Exists && status.Stale)
+                {
+                    SessionLock.Remove(root, id);
                 }
             }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 
-        return new SessionCheckResult(issues.Count == 0, files.Count, issues, fixedFiles);
+    private static bool TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return false;
     }
 
     private static List<SessionCheckIssue> ValidateSessionFile(string sessionId, string file)

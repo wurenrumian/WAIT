@@ -14,6 +14,8 @@ public static class SessionEventTypes
     public const string ModelChange = "model_change";
     public const string TitleChange = "title_change";
     public const string ModelUsage = "model_usage";
+    public const string ToolExecutionStart = "tool_execution_start";
+    public const string SessionExit = "session_exit";
 
     // Legacy v1 event types (read-only compatibility).
     public const string Meta = "meta";
@@ -31,6 +33,13 @@ public sealed class SessionToolCall
     public string CallId { get; set; } = "";
     public string Name { get; set; } = "";
     public string ArgumentsJson { get; set; } = "{}";
+}
+
+/// <summary>Sanitized tool-start arguments persisted on tool_execution_start entries.</summary>
+public sealed class SessionToolStartArgs
+{
+    public string? Command { get; set; }
+    public string? Path { get; set; }
 }
 
 /// <summary>Token usage recorded on assistant messages and side-call audit entries.</summary>
@@ -143,6 +152,19 @@ public sealed class SessionLogEntry
     // model_usage
     public string? Purpose { get; set; }
     public long? DurationMs { get; set; }
+
+    // tool_execution_start
+    [JsonConverter(typeof(SessionTimestampConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long StartedAt { get; set; }
+    public SessionToolStartArgs? Args { get; set; }
+
+    // session_exit
+    public string? Reason { get; set; }
+    [JsonConverter(typeof(SessionTimestampConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long RecordedAt { get; set; }
+    public List<string>? PendingToolCalls { get; set; }
 
     public ReductionEntry ToReductionEntry() => new(
         ReductionId ?? Id,

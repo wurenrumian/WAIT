@@ -75,14 +75,14 @@ tags: [feature-matrix, roadmap]
 
 | 特性 | 状态 | 说明 | 任务 |
 |---|---|---|---|
-| JSONL v2（header/version/id/timestamp/cwd/title/model；消息 parts+usage+stopReason；model_change/title_change/model_usage；compaction firstKeptEntryId；blob 外置 sha256） | ✅ | `SessionStore` + `SessionBlobStore` | T-0033 |
+| JSONL v2（header/version/id/timestamp/cwd/title/model；消息 parts+usage+stopReason；model_change/title_change/model_usage；compaction firstKeptEntryId；blob 外置 sha256；T-0035 增 `tool_execution_start`/`session_exit`） | ✅ | `SessionStore` + `SessionBlobStore` + `SessionRepair` | T-0033/T-0035 |
 | v1 既有会话读取兼容 | ✅ | `LegacySessionLogEntry` | T-0033 |
 | append-only reduction 重放 + 不变量校验 | ✅ | `ReductionReplayer` | T-0004 |
 | 压缩后视图重建（`BuildRawMessages` 应用最新 compaction） | ✅ | | T-0033 |
 | `w8 session list/show/export [--json]` 与 `wait://session/current` | ✅ | table/`--json`/`--raw`/`--limit`/`--format`/`--output`；坏 JSONL 行 warning | T-0029 |
-| 会话锁文件（防并行写冲突/stale 锁清理） | ✅ | `<root>/.locks/<id>.lock`；Runtime open/load 加锁、Dispose 释放、60s 心跳/死 pid 接管；崩溃恢复条目仍待 T-0035 | T-0034/T-0035 |
+| 会话锁文件（防并行写冲突/stale 锁清理） | ✅ | `<root>/.locks/<id>.lock`；Runtime open/load 加锁、Dispose 释放、60s 心跳/死 pid 接管；`check`/`check --fix`/`prune` 清理 stale 锁（活跃锁保留） | T-0034/T-0035 |
 | `w8 session rename/rm/prune/check/search`（`.trash/` 软删、`--purge`/`--dry-run`/`--yes`、retention、孤儿 logs/blobs、`check --fix`→`.corrupt/`） | ✅ | 软删保留 meta.json；`check` 校验 header v2/id/父链/角色；`sessions` 配置 + `pruneOnStart` | T-0034 |
-| 崩溃/宿主退出韧性（`tool_execution_start`/`session_exit` 条目、未完成 turn 修复、有界优雅退出、stdout 断管不崩、后台服务不离线） | ⬜ | | T-0035 |
+| 崩溃/宿主退出韧性（`tool_execution_start`/`session_exit` 条目、未完成 turn 修复、有界优雅退出、stdout 断管不崩、后台服务不离线） | ✅ | 关闭路径 ≤3s 有界收敛并退出码 0；加载/`check --fix` 用同一 append-only 修复（合成 tool_result + aborted assistant，幂等）；stdin 未 EOF 不空闲退出；MCP/shell 子进程经 Job Object 清理 | T-0035 |
 | omp 会话 JSONL 导出 | ❌ | 已退役（v2 方案取代） | T-0033 |
 | 会话树/分支（branch/fork） | ❌ | v0 不提供 | — |
 

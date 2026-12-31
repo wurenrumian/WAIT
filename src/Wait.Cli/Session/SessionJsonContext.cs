@@ -12,6 +12,7 @@ namespace Wait.Cli.Session;
     WriteIndented = false)]
 [JsonSerializable(typeof(SessionHeader))]
 [JsonSerializable(typeof(SessionLogEntry))]
+[JsonSerializable(typeof(SessionToolStartArgs))]
 [JsonSerializable(typeof(LegacySessionLogEntry))]
 public sealed partial class SessionJsonContext : JsonSerializerContext
 {

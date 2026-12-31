@@ -8,6 +8,14 @@
 - 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`--version`（打印方言版本）。
 - 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。协议层采用**全双工异步消息环**（独立 reader loop + pending request map + cancellation），避免 `session/request_permission` 等待审批期间阻塞 `session/cancel` 导致死锁。
 - 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。
+- 优雅退出：stdin EOF、stdout 断管（EPIPE 写失败）或 Ctrl+C/SIGTERM 均走同一有界关闭路径 —— `JsonRpcPeer` 先标记 closed 并取消在飞请求/处理回调，`SessionManager.ShutdownAsync(3s)` 拒绝新帧、取消活动 turn（含 probe）、限时等待 prompt 处理收敛，再并发 dispose 各 `SessionRuntime`（取消 pre-summary/idle、写一次 `session_exit` 并 flush、释放会话锁、释放 MCP），`w8 acp` 以退出码 0 结束；stdout 写失败不抛未处理异常。
+- 后台服务场景：stdin 未 EOF 时进程保持服务（空转 ticker 只做 idle flush/compaction/锁心跳，不主动退出），进行中的 turn 与挂起的 `session/request_permission` 保持等待，供 Orca 后台服务/relay 重连后补发回复。
+
+## 崩溃恢复（T-0035）
+
+- 追加型 v2 条目：`tool_execution_start`（工具执行前写入，含 `toolCallId`/`toolName`/`startedAt` 与脱敏 `args:{command?,path?}`）与 `session_exit`（`reason`/`kind`/`recordedAt`/`pendingToolCalls?`，关闭时写入并 flush 到磁盘）。两类条目只作审计/恢复，`BuildRawMessages` 忽略，不进入模型历史。
+- 加载修复：`SessionStore.Open` 保持只读容忍（未知条目/缺失字段/半行跳过）；`SessionRuntime.OpenAsync`（`session/load` 路径）获取锁后调用 `SessionRepair.RepairIfNeeded`：若尾部存在未完成 tool call、未回答的 user 或 toolResult，则 append-only 补合成 `toolResult`（`isError:true`，`[Tool execution interrupted by process exit]`）与 `stopReason:"aborted"` 的合成 assistant 消息（`[Previous w8 process exited before completing the turn.]`），保证 `ReductionReplayer.ValidateInvariants` 通过且不重放已中断工具；修复幂等（完成尾部不再触发）。
+- 锁与检查：`w8 session check` 报告未完成 turn 与 stale 锁；`check --fix` 调用同一修复逻辑并清理 stale 锁（保留活跃锁）；`prune` 清理 stale 锁；崩溃后死 pid/过期锁由 `session/load` 自动接管。
 
 ## 分层
 
