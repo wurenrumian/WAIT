@@ -21,6 +21,8 @@ only extension surface, and a small memory budget.
 - [Orca compatibility](./docs/orca-compat.md)
 - [Config spec](./docs/config-spec.md)
 - [Context policy](./docs/context-policy.md)
+- [Feature matrix](./docs/feature-matrix.md)
+- [Session CLI](./docs/session-cli.md)
 - [Roadmap](./docs/roadmap.md)
 
 Process memory (state, tasks, journal) lives in [`./tmp/`](./tmp/STATE.md), not in version control.

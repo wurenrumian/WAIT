@@ -35,7 +35,7 @@ tags: [feature-matrix, roadmap]
 | Provider 错误分类（认证/限流/上下文溢出/可重试） | ✅ | `Providers/ProviderErrors.cs` | T-0023 |
 | 流式 thinking/reasoning、tool call 增量、usage 采集 | ✅ | 四协议各自映射 | T-0003 |
 | Anthropic/Google 默认 baseUrl 自动补 `/v1/messages`、`/v1beta` | ✅ | | T-0003 |
-| provider 失败自动重试/退避 | ⬜ | 仅恢复路径（溢出/length）一次重试 | T-0026 |
+| Provider 失败重试/退避 | ✅ | `Providers/ProviderTransport.cs`：可重试状态（408/429/5xx）、超时与网络异常最多 3 次尝试；遵守 `Retry-After`/`retry-after-ms`（上限 30s），否则 100ms 起指数退避；流中断不重试（仅封装为可重试错误）；`TimeProvider` 可注入供测试免等待 | T-0023 |
 | provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；variants/compatibility 不改协议 | T-0032 |
 
 ## 3. 工具
