@@ -59,6 +59,8 @@ A transparent, tightly cropped cutout of the same mark (`viewBox="9.15 9.15 45.7
 
 The same full-tile mark is embedded into the built `w8.exe` via `ApplicationIcon` (`src/Wait.Cli/Assets/w8.ico`, 16–256px PNG frames), so Explorer/taskbar show it too.
 
+`icon-orca.svg` is the transparent cutout for Orca's custom ACP agent Icon URL. Orca only accepts an `https://` URL (≤1024 chars) or a `data:image/svg+xml;base64,…` URL (≤49152 chars); local absolute paths and `file://` URLs are rejected by its validator.
+
 To replace it: drop the new SVG in `icon.svg`, base64-encode it into both `ICON` in `wait.agent.js` and `magpie.icon` in `package.json` (the test keeps all three identical), or switch both to an `https://` URL once the final icon is hosted.
 
 ## Not wired
