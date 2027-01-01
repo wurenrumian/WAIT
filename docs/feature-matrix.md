@@ -36,7 +36,7 @@ tags: [feature-matrix, roadmap]
 | 流式 thinking/reasoning、tool call 增量、usage 采集 | ✅ | 四协议各自映射 | T-0003 |
 | Anthropic/Google 默认 baseUrl 自动补 `/v1/messages`、`/v1beta` | ✅ | | T-0003 |
 | Provider 失败重试/退避 | ✅ | `Providers/ProviderTransport.cs`：可重试状态（408/429/5xx）、超时与网络异常最多 3 次尝试；遵守 `Retry-After`/`retry-after-ms`（上限 30s），否则 100ms 起指数退避；流中断不重试（仅封装为可重试错误）；`TimeProvider` 可注入供测试免等待 | T-0023 |
-| provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；`models.variants` 中带 `effort`/`reasoningEffort` 的启用变体以 `<model>:<variant>` 暴露到 ACP 模型列表并应用到请求，`agent.variant` 作为初始默认；`compatibility`/`options`/`verbosity`/`thinkingBudget` 仍仅解析 | T-0032/T-0050 |
+| provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；`models.variants` 中带 `effort`/`reasoningEffort` 的启用变体以 `<model>:<variant>` 暴露到 ACP 模型列表并应用到请求，`agent.variant` 作为初始默认；`thinking.efforts` 经 ACP `configOptions`（`thought_level` select）接 Orca effort 滑块，`session/set_config_option` 生效并持久化到 `model_change`；`compatibility`/`options`/`verbosity`/`thinkingBudget` 仍仅解析 | T-0032/T-0050/T-0054 |
 
 ## 3. 工具
 
@@ -53,7 +53,7 @@ tags: [feature-matrix, roadmap]
 | MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
-| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（Orca 识别为 skill）与自定义命令；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；`command.agent/model/subtask` 仅元数据 | T-0018 |
+| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（带 `input.hint` 与 `_meta{scope,path}`，Orca 作为 skill 插入可编辑）与自定义命令；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；标题取原始输入；`command.agent/model/subtask` 仅元数据 | T-0018/T-0053/T-0054 |
 | 系统提示（模板化渲染 + cwd/shell/工具说明/技能/命令/MCP/内部 URL；指令文件用户全局 → 项目祖先 `AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md` → `instructions`，`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；尾部 `<project-context>` 块） | ✅ | 对齐 omp 机制（T-0043）；内容按 w8 工具集/能力改写；无 CLAUDE.md/`.agents`/rules/plan 等 omp 扩展 | T-0043 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |

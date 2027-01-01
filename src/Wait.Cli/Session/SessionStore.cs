@@ -73,6 +73,7 @@ public sealed partial class SessionStore : IDisposable
             else if (entry.Type == SessionEventTypes.ModelChange && !string.IsNullOrEmpty(entry.Model))
             {
                 header.Model = entry.Model;
+                CurrentEffort = entry.Effort;
             }
         }
 
@@ -99,6 +100,9 @@ public sealed partial class SessionStore : IDisposable
 
     /// <summary>Session header (first line for v2; synthesized from legacy meta for v1). Title/model track latest changes.</summary>
     public SessionHeader Header { get; }
+
+    /// <summary>Effort from the latest model_change entry (null when the newest change cleared it).</summary>
+    public string? CurrentEffort { get; private set; }
 
     /// <summary>
     /// Loaded entries plus entries appended in this process (malformed/unknown lines excluded).
@@ -389,6 +393,7 @@ public sealed partial class SessionStore : IDisposable
 
             AppendEntryLocked(entry);
             Header.Model = model;
+            CurrentEffort = effort;
             return entry.Id;
         }
     }

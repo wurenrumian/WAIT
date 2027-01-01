@@ -34,6 +34,7 @@ public sealed class SkillInvocationTests
         await h.SendAsync(
             $$$"""{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":{{{JsonSerializer.Serialize(h.WorkDirectory)}}},"mcpServers":[]}}""");
         var commandNames = new List<string>();
+        JsonElement? demoSkillCommand = null;
         string sid;
         using (var created = await h.ReadUntilIdAsync(2, onFrame: root =>
         {
@@ -44,7 +45,12 @@ public sealed class SkillInvocationTests
                 {
                     foreach (var command in update.GetProperty("availableCommands").EnumerateArray())
                     {
-                        commandNames.Add(command.GetProperty("name").GetString()!);
+                        var name = command.GetProperty("name").GetString()!;
+                        commandNames.Add(name);
+                        if (name == "skill:demo")
+                        {
+                            demoSkillCommand = command.Clone();
+                        }
                     }
                 }
             }
@@ -56,6 +62,11 @@ public sealed class SkillInvocationTests
 
         Assert.Contains("skill:demo", commandNames);
         Assert.Contains("greet", commandNames);
+        Assert.NotNull(demoSkillCommand);
+        Assert.Equal("[arguments]", demoSkillCommand!.Value.GetProperty("input").GetProperty("hint").GetString());
+        var meta = demoSkillCommand.Value.GetProperty("_meta");
+        Assert.Equal("repo", meta.GetProperty("scope").GetString());
+        Assert.Equal(Path.Combine(demoDir, "SKILL.md"), meta.GetProperty("path").GetString());
 
         // /skill:demo expands the SKILL.md body and arguments into the stored prompt.
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Skill reply."));
@@ -66,6 +77,12 @@ public sealed class SkillInvocationTests
         Assert.Single(h.ModelServer.Requests);
         Assert.Contains("SKILL_BODY_MARKER_42", h.ModelServer.Requests[^1].Body);
         Assert.Contains("User: focus-42", h.ModelServer.Requests[^1].Body);
+        var titleUpdate = Assert.Single(
+            skillResult.Updates,
+            u => u.TryGetProperty("sessionUpdate", out var kind) &&
+                 kind.GetString() == "session_info_update" &&
+                 u.TryGetProperty("title", out _));
+        Assert.StartsWith("/skill:Demo focus-42", titleUpdate.GetProperty("title").GetString());
 
         // /greet expands the custom command template.
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Greet reply."));

@@ -102,7 +102,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 
 - `skills.paths` 归一化为 `WaitConfig.Skills`（有效 roots）；`disable`/`enabled`/per-skill 覆盖保存于 `WaitConfig.SkillsOptions`；`disable: true` 时有效 `Skills` 为空，原始路径保存在 `SkillsOptions.Paths`。
 - 默认 roots：未配置 `skills.paths` 且未 disable 时，ConfigLoader 追加**存在的** `~/.agents/skills`（omp/Orca 约定）、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`；显式 `paths` 覆盖默认。
-- 调用：`/skill:<name> [args]` 展开 `SKILL.md` 正文 + `[Skill directory: <dir>]` 说明 + `User: <args>` 进 prompt（展开文本写入会话日志，重放不丢失）；未知技能本地回 `Unknown skill: <name>`、不调用模型。技能同时以 `skill:<name>` 广告到 ACP `available_commands_update`（Orca 识别为 skill 命令）。
+- 调用：`/skill:<name> [args]` 展开 `SKILL.md` 正文 + `[Skill directory: <dir>]` 说明 + `User: <args>` 进 prompt（展开文本写入会话日志，重放不丢失）；未知技能本地回 `Unknown skill: <name>`、不调用模型。技能同时以 `skill:<name>` 广告到 ACP `available_commands_update`，带 `input.hint:"[arguments]"` 与 `_meta:{scope:"user"|"repo", path:<SKILL.md 绝对路径>}`：Orca 将其识别为一等 skill（菜单选择后插入命令可继续补参数，不立刻发送）；会话自动标题取原始用户输入而非展开正文。
 - `SkillLoader.DiscoverFromConfig(config)` / `Discover(roots, options)` 应用 disable/enabled/条目过滤；旧一参 `Discover(roots)` 保持原行为（不应用开关）。
 - 旧 `skills: string[]` 目录数组保留（warning）。
 
@@ -153,6 +153,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - `ResolvedProvider` 新增 `Npm`、`DisplayName`、`TimeoutMs`；`ResolvedModel` 新增 `ToolCall`、`Variants`（`IReadOnlyDictionary<string, ModelVariantConfig>`）、`Compatibility`、`Options`。
 - `models.<id>.variants`：启用的变体若含 `effort` 或 `reasoningEffort`，会在 ACP `models.availableModels` 中以额外条目 `<modelId>:<variant>`（名称 `<model> (<variant>)`）暴露，`session/set_model`、`/model` 与 `agent.variant` 均可选择；选中时把该 effort 作为模型请求的 reasoning effort，切回基础模型会清除。`disabled: true` 的变体不暴露；仅含 `verbosity`/`textVerbosity`/`thinkingBudget` 的变体暂不暴露。`compatibility` / model `options` 仍仅解析并暴露，不改变协议请求行为。
 - 会话 `session/load` 会恢复 header 中保存的模型（含 `<model>:<variant>`）；若该变体/模型已从配置移除，回退到基础模型或默认模型。
+- `thinking.efforts`（`ResolvedModel.ThinkingEfforts`）非空时，ACP `session/new`/`session/load` 响应带 `configOptions`：一个 `category:"thought_level"`、`id:"effort"`、`type:"select"` 配置项，选项来自 efforts（名称首字母大写，`xhigh`→Extra high），当前值取会话 effort，否则默认优先 `medium` → `high` → `low` → 中间项。Orca effort 滑块读写该配置项：`session/set_config_option { sessionId, configId:"effort", value }` 更新会话 effort 并写 `model_change`（load 恢复）、发 `config_option_update` 并返回更新后的 `configOptions`；非法值/未知 configId 回 `-32602`。切换模型（`session/set_model`）后也发 `config_option_update`。
 - `ModelCatalog` 的列出/解析与 `DefaultModelId`（`model` → active agent `model` → omp compat 默认模型）逻辑不变。
 
 ### instructions

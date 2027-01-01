@@ -133,7 +133,8 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 - **会话模式 `full` / `ask`**：`session/new` 与 `session/load` 响应带 `modes: { currentModeId, availableModes:[{id:"full",name:"Full access"},{id:"ask",name:"Ask"}] }`；Orca 发 `session/set_mode { sessionId, modeId }` 切换，随后收到 `session/update { sessionUpdate:"current_mode_update", currentModeId }`。`ask` 模式下 `read/glob/grep/mcp_search/webfetch/websearch/compact` 自动放行，`edit/shell/execute/MCP/external_directory` 一律弹审批（覆盖规则里的 allow），显式 deny 仍优先，会话级 `allow_always` 继续生效。新会话/加载默认 `full`。
 - **`usage_update` 实时上下文用量**：w8 在 `session/new`/`session/load` 后、每个 prompt 开始、每次模型流结束（provider usage 锚定 `input + cacheRead + cacheWrite + output`）、每个工具结果落盘后（估算视图 + 工具 schema）、compaction 完成后主动发 `session/update` `{sessionUpdate:"usage_update", used, size}`（值不变不重复）；Orca 后端收到即翻成 `context.usage` 实时刷新，不依赖 `session/prompt` 返回。
-- **`w8` 自身本地斜杠命令**：`/model`、`/context`、`/shake`、`/compact [focus]`（宿主经 `available_commands_update` 展示；斜杠命令只走本地路由，不进模型）。
+- **`w8` 自身本地斜杠命令**：`/model`、`/context`、`/shake`、`/compact [focus]`（宿主经 `available_commands_update` 展示；斜杠命令只走本地路由，不进模型）。`/skill:<name> [args]`（含 `input.hint` + `_meta{scope,path}`，Orca 识别为 skill 并允许插入后补参数）与自定义 `/<command>` 展开进 prompt。
+- **Effort 滑块 `configOptions`**：模型声明 `thinking.efforts` 时，`session/new`/`session/load` 响应与 `config_option_update` 发 `category:"thought_level"` 的 select 配置项（`id:"effort"`，值来自 efforts）；Orca 滑块改动走 `session/set_config_option`，w8 更新会话 effort（持久化到 `model_change`）并回 `config_option_update` + `{ configOptions }`；切换模型后也会刷新该配置项。
 
 ## 待验证（实机，T-0001）
 

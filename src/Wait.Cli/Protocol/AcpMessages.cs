@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Wait.Cli.Protocol;
 
@@ -80,7 +81,30 @@ public sealed record SessionNewParams(
 public sealed record SessionNewResponse(
     string SessionId,
     AcpModelsState? Models = null,
-    AcpModesState? Modes = null);
+    AcpModesState? Modes = null,
+    List<AcpConfigOption>? ConfigOptions = null);
+
+public sealed record AcpConfigOptionChoice(
+    string Value,
+    string Name,
+    string? Description = null);
+
+public sealed record AcpConfigOption(
+    string Id,
+    string Name,
+    string? Description,
+    string? Category,
+    string Type,
+    string CurrentValue,
+    List<AcpConfigOptionChoice> Options);
+
+public sealed record SessionSetConfigOptionParams(
+    string SessionId,
+    string ConfigId,
+    JsonElement Value);
+
+public sealed record SessionSetConfigOptionResponse(
+    List<AcpConfigOption> ConfigOptions);
 
 public sealed record AcpContentBlock(
     string Type,
@@ -127,9 +151,18 @@ public sealed record AcpToolContentItem(
     string? OldText = null,
     string? NewText = null);
 
+public sealed record AcpCommandInput(
+    string Hint);
+
+public sealed record AcpCommandMeta(
+    string Scope,
+    string Path);
+
 public sealed record AcpCommandInfo(
     string Name,
-    string Description);
+    string Description,
+    AcpCommandInput? Input = null,
+    [property: JsonPropertyName("_meta")] AcpCommandMeta? Meta = null);
 
 public sealed record AcpCompactionSummaryEntry(
     string Type,
@@ -147,7 +180,8 @@ public sealed record AcpSessionUpdate(
     List<AcpCommandInfo>? AvailableCommands = null,
     string? CompactionId = null,
     string? Error = null,
-    List<AcpCompactionSummaryEntry>? Summary = null);
+    List<AcpCompactionSummaryEntry>? Summary = null,
+    List<AcpConfigOption>? ConfigOptions = null);
 
 public sealed record AcpToolCallUpdate(
     string SessionUpdate,

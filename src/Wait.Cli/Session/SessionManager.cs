@@ -86,7 +86,9 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             case "session/prompt":
                 return await HandleSessionPromptAsync(parameters, ct).ConfigureAwait(false);
             case "session/set_model":
-                return HandleSetModel(parameters);
+                return await HandleSetModelAsync(parameters, ct).ConfigureAwait(false);
+            case "session/set_config_option":
+                return await HandleSetConfigOptionAsync(parameters, ct).ConfigureAwait(false);
             case "session/set_mode":
                 return await HandleSetModeAsync(parameters, ct).ConfigureAwait(false);
             case "session/load":
@@ -231,10 +233,12 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
     {
         var available = BuildAvailableModels(runtime.Catalog);
         var current = available.FirstOrDefault(m => m.ModelId == runtime.ModelId) ?? available.FirstOrDefault();
+        var configOptions = runtime.BuildConfigOptions();
         var response = new SessionNewResponse(
             SessionId: runtime.SessionId,
             Models: available.Count > 0 && current is not null ? new AcpModelsState(available, current.ModelId) : null,
-            Modes: BuildModesState(runtime.ModeId));
+            Modes: BuildModesState(runtime.ModeId),
+            ConfigOptions: configOptions.Count > 0 ? configOptions : null);
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.SessionNewResponse);
     }
 
@@ -349,7 +353,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
                     Description: "Read, search and fetch run automatically; edit, shell, execute, MCP and external paths ask first."),
             ]);
 
-    private JsonElement HandleSetModel(JsonElement? parameters)
+    private async Task<JsonElement> HandleSetModelAsync(JsonElement? parameters, CancellationToken ct)
     {
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModelParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/set_model params.");
@@ -367,7 +371,59 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
                 throw _dialect.CreateUnknownAcpModelError(req.ModelId);
         }
 
+        await SendConfigOptionUpdateAsync(runtime, ct).ConfigureAwait(false);
         return AcpJsonContext.ToElement(new SessionSetModelResponse(runtime.ModelId), AcpJsonContext.Default.SessionSetModelResponse);
+    }
+
+    private async Task<JsonElement> HandleSetConfigOptionAsync(JsonElement? parameters, CancellationToken ct)
+    {
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetConfigOptionParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/set_config_option params.");
+
+        if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+        {
+            throw _dialect.CreateUnsupportedSessionError(req.SessionId);
+        }
+
+        if (req.Value.ValueKind != JsonValueKind.String)
+        {
+            throw new JsonRpcException(-32602, $"Invalid value for config option: {req.ConfigId}");
+        }
+
+        switch (runtime.TrySetConfigOptionForRequest(req.ConfigId, req.Value.GetString()))
+        {
+            case SessionRuntime.ConfigOptionSetResult.Busy:
+                throw _dialect.CreateSessionBusyError();
+            case SessionRuntime.ConfigOptionSetResult.UnknownOption:
+                throw new JsonRpcException(-32602, $"Unknown config option: {req.ConfigId}");
+            case SessionRuntime.ConfigOptionSetResult.InvalidValue:
+                throw new JsonRpcException(-32602, $"Invalid value for config option: {req.ConfigId}");
+        }
+
+        var configOptions = runtime.BuildConfigOptions();
+        await SendUpdateAsync(
+            runtime.SessionId,
+            new AcpSessionUpdate(SessionUpdate: "config_option_update", ConfigOptions: configOptions),
+            ct).ConfigureAwait(false);
+        return AcpJsonContext.ToElement(
+            new SessionSetConfigOptionResponse(configOptions),
+            AcpJsonContext.Default.SessionSetConfigOptionResponse);
+    }
+
+    private async Task SendConfigOptionUpdateAsync(SessionRuntime runtime, CancellationToken ct)
+    {
+        try
+        {
+            var configOptions = runtime.BuildConfigOptions();
+            await SendUpdateAsync(
+                runtime.SessionId,
+                new AcpSessionUpdate(SessionUpdate: "config_option_update", ConfigOptions: configOptions),
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _trace.Log("warn", $"config_option_update failed: {ex.Message}");
+        }
     }
 
     private static List<AcpModelInfo> BuildAvailableModels(ModelCatalog catalog) =>

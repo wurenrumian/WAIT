@@ -86,6 +86,107 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         return true;
     }
 
+    public const string EffortConfigId = "effort";
+
+    public enum ConfigOptionSetResult
+    {
+        Ok,
+        Busy,
+        UnknownOption,
+        InvalidValue,
+    }
+
+    /// <summary>
+    /// ACP <c>configOptions</c> for the current model: when the model declares thinking efforts,
+    /// expose a <c>thought_level</c> select option so Orca's effort picker maps to session/set_config_option.
+    /// </summary>
+    public List<AcpConfigOption> BuildConfigOptions()
+    {
+        var model = _model;
+        if (model is null || model.ThinkingEfforts.Count == 0)
+        {
+            return [];
+        }
+
+        var efforts = model.ThinkingEfforts;
+        var current = string.IsNullOrWhiteSpace(_effort)
+            ? null
+            : efforts.FirstOrDefault(e => e.Equals(_effort, StringComparison.OrdinalIgnoreCase));
+        current ??= DefaultEffort(efforts);
+        var choices = efforts
+            .Select(effort => new AcpConfigOptionChoice(effort, EffortLabel(effort)))
+            .ToList();
+        return
+        [
+            new AcpConfigOption(
+                Id: EffortConfigId,
+                Name: "Reasoning effort",
+                Description: "Thinking effort for the current model",
+                Category: "thought_level",
+                Type: "select",
+                CurrentValue: current,
+                Options: choices),
+        ];
+    }
+
+    public ConfigOptionSetResult TrySetConfigOptionForRequest(string configId, string? value)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0, CancellationToken.None))
+        {
+            return ConfigOptionSetResult.Busy;
+        }
+
+        try
+        {
+            if (!string.Equals(configId, EffortConfigId, StringComparison.OrdinalIgnoreCase))
+            {
+                return ConfigOptionSetResult.UnknownOption;
+            }
+
+            if (_model is null || string.IsNullOrWhiteSpace(value))
+            {
+                return ConfigOptionSetResult.InvalidValue;
+            }
+
+            var match = _model.ThinkingEfforts.FirstOrDefault(e => e.Equals(value.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (match is null)
+            {
+                return ConfigOptionSetResult.InvalidValue;
+            }
+
+            _effort = match;
+            _store.AppendModelChange(ModelId ?? _modelId, _effort);
+            MarkActivity();
+            return ConfigOptionSetResult.Ok;
+        }
+        finally
+        {
+            _turnGate.Release();
+        }
+    }
+
+    private static string DefaultEffort(IReadOnlyList<string> efforts)
+    {
+        foreach (var preferred in new[] { "medium", "high", "low" })
+        {
+            var match = efforts.FirstOrDefault(e => e.Equals(preferred, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return efforts[efforts.Count / 2];
+    }
+
+    private static string EffortLabel(string effort) => effort.ToLowerInvariant() switch
+    {
+        "minimal" => "Minimal",
+        "xhigh" => "Extra high",
+        "" => "Default",
+        _ => char.ToUpperInvariant(effort[0]) + effort[1..],
+    };
+
     /// <summary>Ask mode forces approval for every mutating/executing tool while read/search/fetch stay auto-allowed.</summary>
     private bool ForceAsk(string action) =>
         ModeId == SessionModes.Ask &&
@@ -397,6 +498,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 registry.Register(new CodeExecuteTool(registry, new JintCodeEngine(), codeMode));
             }
 
+            var initialEffort = createdNew ? initialChoice?.Effort : store.CurrentEffort ?? initialChoice?.Effort;
             return new SessionRuntime(
                 services,
                 host,
@@ -404,7 +506,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 registry,
                 mcp,
                 initialChoice?.Model,
-                initialChoice?.Effort,
+                initialEffort,
                 sessionLock,
                 initialChoice?.VariantName);
         }
@@ -453,10 +555,19 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             yield return new AcpCommandInfo(command.Name, command.Description);
         }
 
+        var userSkillsRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".agents",
+            "skills");
         foreach (var skill in _svc.Skills)
         {
             var description = string.IsNullOrWhiteSpace(skill.Description) ? "Skill" : skill.Description;
-            yield return new AcpCommandInfo($"skill:{skill.Name}", description);
+            var scope = skill.Directory.StartsWith(userSkillsRoot, StringComparison.OrdinalIgnoreCase) ? "user" : "repo";
+            yield return new AcpCommandInfo(
+                $"skill:{skill.Name}",
+                description,
+                new AcpCommandInput("[arguments]"),
+                new AcpCommandMeta(scope, skill.SkillFilePath));
         }
     }
 
@@ -480,6 +591,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             ? PromptInvocations.TryExpand(promptText, _svc.Skills, _svc.Commands)
             : null;
         var promptForModel = invocation?.Text ?? promptText;
+        var titlePrompt = promptText;
         _store.AppendUserMessage(promptForModel, promptImages);
         MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
@@ -503,7 +615,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         // A new real turn cancels any in-flight background summary (its result would race this turn)
         // but keeps an already completed, valid cache for the pre-prompt auto-compact check.
         _compaction.CancelPreSummary(clearCache: false);
-        var stopReason = await RunToolLoopAsync(promptForModel, ct).ConfigureAwait(false);
+        var stopReason = await RunToolLoopAsync(promptForModel, ct, titlePrompt).ConfigureAwait(false);
         _compaction.SchedulePreSummaryIfEligible(_context);
         return stopReason;
     }
@@ -602,7 +714,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
 
     // ---------------- tool loop ----------------
 
-    private async Task<string> RunToolLoopAsync(string userPrompt, CancellationToken ct)
+    private async Task<string> RunToolLoopAsync(string userPrompt, CancellationToken ct, string? titlePrompt = null)
     {
         if (_model is null)
         {
@@ -850,7 +962,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             if (toolCalls.Count == 0)
             {
                 await SendUsageUpdateAsync(ct).ConfigureAwait(false);
-                await SendTitleIfNeededAsync(userPrompt, ct).ConfigureAwait(false);
+                await SendTitleIfNeededAsync(titlePrompt ?? userPrompt, ct).ConfigureAwait(false);
                 return NormalizeStopReason(stopReason, model);
             }
 
