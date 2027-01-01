@@ -1,0 +1,30 @@
+{
+  "name": "magpie-agent-wait",
+  "version": "0.1.0",
+  "description": "Magpie agent plugin for WAIT (w8): puts WAIT on Magpie's Agents page and points it at Magpie's gateway.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "agent",
+    "wait"
+  ],
+  "files": [
+    "wait.agent.js",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/agent.test.mjs"
+  },
+  "magpie": {
+    "name": "WAIT",
+    "summary": {
+      "en": "Adds WAIT (w8) to Magpie's Agents page: writes Magpie's gateway into ~/.config/wait/config.jsonc and restores it on disconnect.",
+      "zh": "让 Magpie 的 Agents 页支持 WAIT（w8）：把 Magpie 网关写入 ~/.config/wait/config.jsonc，断开时还原。"
+    },
+    "agent": "./wait.agent.js",
+    "icon": "data:image/svg+xml;base64,PHN2ZyBmaWxsPSJjdXJyZW50Q29sb3IiIGhlaWdodD0iMWVtIiBzdHlsZT0iZmxleDpub25lO2xpbmUtaGVpZ2h0OjEiIHZpZXdCb3g9IjAgMCAzMiAzMiIgd2lkdGg9IjFlbSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+V0FJVDwvdGl0bGU+PHBhdGggZD0iTTMgOGwzLjYgMTVMMTAuNiAxM2w0IDEwTDE4LjIgOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48L3BhdGg+PGNpcmNsZSBjeD0iMjQuNiIgY3k9IjEyLjMiIHI9IjMuNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMi42Ij48L2NpcmNsZT48Y2lyY2xlIGN4PSIyNC42IiBjeT0iMjEuNiIgcj0iMy45IiBmaWxsPSJub25lIiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIyLjYiPjwvY2lyY2xlPjwvc3ZnPgo="
+  }
+}
