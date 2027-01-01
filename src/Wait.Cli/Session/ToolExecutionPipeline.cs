@@ -68,7 +68,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         }
 
         var rawInput = args;
-        var hasTool = _registry.TryGet(call.Name, out var tool);
+        var hasTool = _registry.TryGetVisible(call.Name, out var tool);
         var displayName = call.Name;
         var title = tool?.Name switch
         {

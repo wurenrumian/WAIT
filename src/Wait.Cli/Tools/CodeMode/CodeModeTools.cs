@@ -58,7 +58,7 @@ public sealed class McpSearchTool : ITool
 
         var matches = new List<IMcpTool>();
         var totalMatches = 0;
-        foreach (var tool in _registry.All)
+        foreach (var tool in _registry.AllTools)
         {
             if (tool is not IMcpTool mcpTool)
             {
@@ -252,7 +252,7 @@ public sealed class CodeExecuteTool : ITool
     private Dictionary<string, IReadOnlyList<CodeToolBinding>> BuildBindings(ToolInvocation invocation)
     {
         var byServer = new Dictionary<string, List<CodeToolBinding>>(StringComparer.Ordinal);
-        foreach (var tool in _registry.All)
+        foreach (var tool in _registry.AllTools)
         {
             if (tool is not IMcpTool mcpTool)
             {

@@ -199,6 +199,88 @@ public sealed class McpStdioTests
     private static string InitResult() =>
         "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}";
 
+    private static string ToolsListResult(string prefix, int count, int schemaPadding = 0)
+    {
+        var padding = schemaPadding > 0 ? new string('x', schemaPadding) : string.Empty;
+        var tools = Enumerable.Range(0, count).Select(i =>
+            $"{{\"name\":\"{prefix}{i}\",\"description\":\"Tool {i}\",\"inputSchema\":{{\"type\":\"object\",\"description\":\"{padding}\",\"properties\":{{}}}}}}");
+        return "{\"tools\":[" + string.Join(',', tools) + "]}";
+    }
+
+    private static Func<FakeChildProcess, int, Task> ListToolsScript(string prefix, int count, int schemaPadding = 0) =>
+        Script((_, _, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, ToolsListResult(prefix, count, schemaPadding));
+                default:
+                    return null;
+            }
+        });
+
+    [Fact]
+    public async Task Stdio_OversizedServer_IsDeferredAndOmittedFromTopLevelTools()
+    {
+        await using var context = await StdioTestContext.CreateAsync(ListToolsScript("t", 13), Config());
+
+        Assert.Equal(13, await context.Manager.ConnectedToolCountAsync());
+        Assert.Equal(13, context.Manager.DeferredToolCount);
+        Assert.Empty(context.Registry.All);
+        Assert.Empty(context.Registry.ToSpecs());
+        Assert.Equal(13, context.Registry.AllTools.Count);
+        Assert.True(context.Registry.TryGet("alpha/t0", out _));
+        Assert.False(context.Registry.TryGetVisible("alpha/t0", out _));
+    }
+
+    [Fact]
+    public async Task Stdio_TwelveTools_StayDirectByDefault()
+    {
+        await using var context = await StdioTestContext.CreateAsync(ListToolsScript("t", 12), Config());
+
+        Assert.Equal(0, context.Manager.DeferredToolCount);
+        Assert.Equal(12, context.Registry.All.Count);
+        Assert.True(context.Registry.TryGetVisible("alpha/t11", out _));
+    }
+
+    [Fact]
+    public async Task Stdio_CodeModeDisabled_NeverDefersOversizedServer()
+    {
+        var config = Config();
+        config.CodeMode = new CodeModeConfig { Enabled = false };
+        await using var context = await StdioTestContext.CreateAsync(ListToolsScript("t", 13), config);
+
+        Assert.Equal(0, context.Manager.DeferredToolCount);
+        Assert.Equal(13, context.Registry.All.Count);
+        Assert.True(context.Registry.TryGetVisible("alpha/t0", out _));
+    }
+
+    [Fact]
+    public async Task Stdio_SchemaTokenBudget_DefersServerPastBudget()
+    {
+        var config = Config();
+        config.CodeMode = new CodeModeConfig { MaxDirectSchemaTokens = 1000 };
+        await using var context = await StdioTestContext.CreateAsync(
+            ListToolsScript("t", 1, schemaPadding: 8000),
+            config);
+
+        Assert.Equal(1, context.Manager.DeferredToolCount);
+        Assert.Empty(context.Registry.All);
+        Assert.True(context.Registry.TryGet("alpha/t0", out _));
+
+        var directConfig = Config();
+        directConfig.CodeMode = new CodeModeConfig { MaxDirectSchemaTokens = 1000 };
+        await using var directContext = await StdioTestContext.CreateAsync(
+            ListToolsScript("t", 1),
+            directConfig);
+        Assert.Equal(0, directContext.Manager.DeferredToolCount);
+        Assert.Single(directContext.Registry.All);
+    }
+
     [Fact]
     public async Task Stdio_RegistersToolsWithPaginationSchemaAndPermissions()
     {

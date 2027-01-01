@@ -313,12 +313,25 @@ public sealed class ImagesConfig
 
 public sealed class CodeModeConfig
 {
-    public bool Enabled { get; set; }
+    /// <summary>
+    /// true = always register <c>mcp_search</c>/<c>code_execute</c>; false = never (MCP tools stay direct);
+    /// null/omitted = auto: register them only when oversized MCP servers are deferred to code-mode.
+    /// </summary>
+    public bool? Enabled { get; set; }
     public string Engine { get; set; } = "jint";
     public string Targets { get; set; } = "mcp";
     public int TimeoutMs { get; set; } = 30000;
     public int MemoryLimitMb { get; set; } = 64;
     public int MaxOutputTokens { get; set; } = 4000;
+
+    public const int DefaultMaxDirectToolsPerServer = 12;
+    public const int DefaultMaxDirectSchemaTokens = 8000;
+
+    /// <summary>Servers with more tools than this are exposed only through code-mode (0 = no limit).</summary>
+    public int MaxDirectToolsPerServer { get; set; } = DefaultMaxDirectToolsPerServer;
+
+    /// <summary>Budget of estimated tokens for top-level MCP tool specs; servers past it are deferred (0 = no limit).</summary>
+    public int MaxDirectSchemaTokens { get; set; } = DefaultMaxDirectSchemaTokens;
 }
 
 public sealed class ProviderConfig

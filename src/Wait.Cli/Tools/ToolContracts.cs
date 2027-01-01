@@ -91,17 +91,35 @@ public interface ITool
 public sealed class ToolRegistry
 {
     private readonly Dictionary<string, ITool> _tools = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _deferred = new(StringComparer.Ordinal);
     private readonly Lock _sync = new();
     private IReadOnlyList<ITool>? _all;
+    private IReadOnlyList<ITool>? _allTools;
     private IReadOnlyList<ToolSpec>? _specs;
 
-    public void Register(ITool tool)
+    public void Register(ITool tool) => Add(tool, deferred: false);
+
+    /// <summary>
+    /// Registers a tool that stays callable (code-mode bindings, <see cref="TryGet"/>) but is
+    /// omitted from the model's top-level tool list (<see cref="All"/>/<see cref="ToSpecs"/>).
+    /// </summary>
+    public void RegisterDeferred(ITool tool) => Add(tool, deferred: true);
+
+    private void Add(ITool tool, bool deferred)
     {
         lock (_sync)
         {
             _tools[tool.Name] = tool;
-            _all = null;
-            _specs = null;
+            if (deferred)
+            {
+                _deferred.Add(tool.Name);
+            }
+            else
+            {
+                _deferred.Remove(tool.Name);
+            }
+
+            Invalidate();
         }
     }
 
@@ -111,21 +129,52 @@ public sealed class ToolRegistry
         {
             if (_tools.TryAdd(tool.Name, tool))
             {
-                _all = null;
-                _specs = null;
+                _deferred.Remove(tool.Name);
+                Invalidate();
             }
         }
     }
 
     public bool TryGet(string name, out ITool tool) => _tools.TryGetValue(name, out tool!);
 
+    /// <summary>Looks up a tool declared to the model (excludes deferred tools; tool is null on a miss).</summary>
+    public bool TryGetVisible(string name, out ITool tool)
+    {
+        if (_tools.TryGetValue(name, out var found) && !_deferred.Contains(found.Name))
+        {
+            tool = found;
+            return true;
+        }
+
+        tool = null!;
+        return false;
+    }
+
+    public bool IsDeferred(string name) => _deferred.Contains(name);
+
+    /// <summary>Top-level tools declared to the model (deferred tools excluded), sorted by name.</summary>
     public IReadOnlyList<ITool> All
     {
         get
         {
             lock (_sync)
             {
-                return _all ??= _tools.Values.OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
+                return _all ??= _tools.Values
+                    .Where(t => !_deferred.Contains(t.Name))
+                    .OrderBy(t => t.Name, StringComparer.Ordinal)
+                    .ToList();
+            }
+        }
+    }
+
+    /// <summary>Every registered tool, including deferred ones (code-mode discovery and sub-tool calls).</summary>
+    public IReadOnlyList<ITool> AllTools
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _allTools ??= _tools.Values.OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
             }
         }
     }
@@ -135,9 +184,17 @@ public sealed class ToolRegistry
         lock (_sync)
         {
             return _specs ??= _tools.Values
+                .Where(t => !_deferred.Contains(t.Name))
                 .OrderBy(t => t.Name, StringComparer.Ordinal)
                 .Select(t => new ToolSpec(t.Name, t.Description, t.ParametersJsonSchema))
                 .ToList();
         }
+    }
+
+    private void Invalidate()
+    {
+        _all = null;
+        _allTools = null;
+        _specs = null;
     }
 }

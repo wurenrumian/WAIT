@@ -275,6 +275,29 @@ public sealed class CodeModeToolsTests
         Assert.True(result.Output.Length < fullChars / 10, $"search output {result.Output.Length} vs full {fullChars}");
     }
 
+    [Fact]
+    public async Task DeferredMcpTools_AreSearchableAndCallableThroughCodeExecute()
+    {
+        var registry = new ToolRegistry();
+        registry.Register(new PlainTool("read", "read"));
+        registry.RegisterDeferred(new FakeMcpTool("big/echo"));
+        Func<string, string, CancellationToken, Task<ToolResult>> caller =
+            (name, args, _) => Task.FromResult(new ToolResult($"called:{name}:{args}"));
+
+        var search = new McpSearchTool(registry);
+        var found = await search.ExecuteAsync(NewInvocation("""{"query":"echo"}"""), CancellationToken.None);
+        Assert.Contains("big/echo", found.Output);
+        Assert.DoesNotContain("read", found.Output);
+
+        var execute = NewExecuteTool(registry);
+        var result = await execute.ExecuteAsync(
+            NewInvocation("""{"code":"console.log(mcp.big.echo({text:\"hi\"}));"}""", caller),
+            CancellationToken.None);
+
+        Assert.False(result.IsError, result.Output);
+        Assert.Equal("""called:big/echo:{"text":"hi"}""", result.Output);
+    }
+
     // ---------------- code_execute ----------------
 
     [Fact]

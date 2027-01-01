@@ -266,12 +266,14 @@ public sealed class ConfigLoaderTests
         Assert.Equal(524288, c.Images.MaxBytes);
         Assert.Equal(0.25, c.Images.EvictionStep);
 
-        Assert.False(c.CodeMode!.Enabled);
+        Assert.Null(c.CodeMode!.Enabled);
         Assert.Equal("jint", c.CodeMode.Engine);
         Assert.Equal("mcp", c.CodeMode.Targets);
         Assert.Equal(30000, c.CodeMode.TimeoutMs);
         Assert.Equal(64, c.CodeMode.MemoryLimitMb);
         Assert.Equal(4000, c.CodeMode.MaxOutputTokens);
+        Assert.Equal(12, c.CodeMode.MaxDirectToolsPerServer);
+        Assert.Equal(8000, c.CodeMode.MaxDirectSchemaTokens);
 
         Assert.NotNull(c.Instructions);
         Assert.NotNull(c.Skills);

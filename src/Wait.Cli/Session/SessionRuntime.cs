@@ -379,7 +379,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 }
             }
 
-            if (services.Config.CodeMode is { Enabled: true } codeMode)
+            var codeMode = services.Config.CodeMode ?? new CodeModeConfig();
+            if (McpToolExposure.ShouldExposeCodeModeTools(codeMode, mcp?.DeferredToolCount ?? 0))
             {
                 // v0 only targets MCP tools; other targets still bind the MCP registry.
                 registry.Register(new McpSearchTool(registry));

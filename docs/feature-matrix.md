@@ -52,6 +52,7 @@ tags: [feature-matrix, roadmap]
 | MCP 客户端（stdio + Streamable HTTP、三源去重、lazy 启动、空闲回收、`<server>/<tool>`） | ✅ | 离线 mock 测试；Magpie hub 实机调用待补 | T-0009 |
 | MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
+| MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
 | `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
 | 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |

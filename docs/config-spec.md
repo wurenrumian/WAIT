@@ -37,7 +37,7 @@
 | `shell` | string/object | `"auto"`（默认）\| `"cmd"` \| `"powershell"` \| `"pwsh"` \| `"git-bash"` \| 路径；对象可带 `{ path, args, timeoutMs }` |
 | `tool_output` | object | `max_lines` / `max_bytes`（OpenCode）+ wait 扩展键，见下 |
 | `images` | object | `{ noAutoResize: false, maxDimension: 1568, maxBytes: 524288, evictionStep: 0.25, blockImages: false }` |
-| `codeMode` | object | `{ enabled: false, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }` |
+| `codeMode` | object | `{ enabled: null, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000, maxDirectToolsPerServer: 12, maxDirectSchemaTokens: 8000 }`；`enabled` 三态：`null`/省略=auto（仅当有 MCP server 被延迟时才注册 `mcp_search`+`code_execute`）、`true`=总是、`false`=从不（MCP 工具一律直接注册） |
 | `provider` | object | OpenCode provider 表（旧别名 `providers`）；见下 |
 | `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
 | `websearch` | object | 网络搜索配置：`{ enabled?, provider?, apiKey?, endpoint?, maxResults?, timeoutMs? }`；`enabled:false` 时不注册 `websearch` 工具（`webfetch` 仍在） |
@@ -249,6 +249,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - 兼容别名 `mcp.<name>` 直接挂在 `mcp` 下：合并进 `mcp.servers.<name>`；同名时显式 `mcp.servers.<name>` 优先。
 - 多源合并优先级（按 server 名称去重，disabled 条目在去重后跳过并遮蔽低源同名条目）：
   `config.jsonc`（`mcp.servers` / `mcp.<name>`） > ACP `session/new` 的 `mcpServers` > omp `~/.omp/agent/mcp.json` 只读兼容输入。
+- 工具按需暴露（对齐 omp namespace 折叠 / OpenCode Code Mode）：server 的工具数 > `codeMode.maxDirectToolsPerServer`（默认 12）或累计顶层 schema token 预算 > `codeMode.maxDirectSchemaTokens`（默认 8000，估算口径 `TokenEstimator`：name+description+inputSchema）时，该 server 的工具**不注册为顶层模型工具**，只保留在 `mcp_search` / `code_execute`（`mcp.<server>.<tool>()`）后面；模型直接调未声明的 `<server>/<tool>` 返回 `Unknown tool`。`codeMode.enabled: false` 时不做延迟（全部直接注册）；阈值设为 0 表示无限制。按 server 解析顺序贪心分配预算，结果确定。
 
 ## compaction
 
@@ -381,7 +382,7 @@ OpenCode v2 新键（推荐）：
 - `shell`: auto / timeoutMs 120000
 - `tool_output.max_lines`: 2000；`max_bytes`: 51200；其余见上
 - `images.noAutoResize`: false；`maxDimension`: 1568；`maxBytes`: 524288；`evictionStep`: 0.25；`blockImages`: false
-- `codeMode.enabled`: false
+- `codeMode.enabled`: null（auto）；`maxDirectToolsPerServer`: 12；`maxDirectSchemaTokens`: 8000
 - `sessions`: `retentionDays` 0；`maxPerDirectory` 0；`maxTotalMB` 0；`trashRetentionDays` 7；`pruneOnStart` false
 - `permissions`: base policy 见上
 

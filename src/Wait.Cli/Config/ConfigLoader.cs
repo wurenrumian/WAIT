@@ -621,6 +621,16 @@ public static partial class ConfigLoader
         NormalizeToolOutput(cfg.ToolOutput);
         cfg.Images ??= new ImagesConfig();
         cfg.CodeMode ??= new CodeModeConfig();
+        if (cfg.CodeMode.MaxDirectToolsPerServer < 0)
+        {
+            cfg.CodeMode.MaxDirectToolsPerServer = 0;
+        }
+
+        if (cfg.CodeMode.MaxDirectSchemaTokens < 0)
+        {
+            cfg.CodeMode.MaxDirectSchemaTokens = 0;
+        }
+
         cfg.Sessions ??= new SessionsConfig();
         if (cfg.Sessions.RetentionDays < 0)
         {

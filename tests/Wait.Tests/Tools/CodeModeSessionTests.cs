@@ -423,6 +423,22 @@ public sealed class CodeModeSessionTests
     }
 
     [Fact]
+    public async Task CodeModeAuto_NoDeferredMcpTools_DoesNotExposeCodeModeTools()
+    {
+        await using var harness = await SessionHarness.StartAsync(
+            BuildConfig(codeModeJson: "{}"));
+        await harness.InitializeAsync();
+        harness.ModelServer.EnqueueSse(FakeModelServer.TextResponse("hello"));
+        var result = await harness.PromptAsync("hi");
+        Assert.True(string.IsNullOrEmpty(result.Error), result.Error);
+
+        var names = ToolNamesInRequest(harness.ModelServer.Requests[0]);
+        Assert.DoesNotContain("mcp_search", names);
+        Assert.DoesNotContain("code_execute", names);
+        Assert.Contains("read", names);
+    }
+
+    [Fact]
     public async Task CodeModeTargetsOtherThanMcp_StillRegistersTools()
     {
         await using var harness = await SessionHarness.StartAsync(

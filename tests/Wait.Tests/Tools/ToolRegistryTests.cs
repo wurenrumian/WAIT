@@ -50,4 +50,27 @@ public sealed class ToolRegistryTests
         registry.RegisterIfAbsent(new NamedTool("beta"));
         Assert.Equal(["alpha", "beta", "middle", "zeta"], registry.ToSpecs().Select(s => s.Name).ToArray());
     }
+
+    [Fact]
+    public void DeferredTool_CallableButHiddenFromAllAndSpecsUntilRegisteredVisible()
+    {
+        var registry = new ToolRegistry();
+        registry.Register(new NamedTool("read"));
+        registry.RegisterDeferred(new NamedTool("srv/tool"));
+
+        Assert.True(registry.TryGet("srv/tool", out var deferred));
+        Assert.Equal("srv/tool", deferred.Name);
+        Assert.True(registry.IsDeferred("srv/tool"));
+        Assert.False(registry.TryGetVisible("srv/tool", out _));
+        Assert.True(registry.TryGetVisible("read", out _));
+        Assert.Equal(["read"], registry.All.Select(t => t.Name).ToArray());
+        Assert.Equal(["read"], registry.ToSpecs().Select(s => s.Name).ToArray());
+        Assert.Equal(["read", "srv/tool"], registry.AllTools.Select(t => t.Name).ToArray());
+
+        registry.Register(new NamedTool("srv/tool"));
+
+        Assert.False(registry.IsDeferred("srv/tool"));
+        Assert.True(registry.TryGetVisible("srv/tool", out _));
+        Assert.Equal(["read", "srv/tool"], registry.ToSpecs().Select(s => s.Name).ToArray());
+    }
 }

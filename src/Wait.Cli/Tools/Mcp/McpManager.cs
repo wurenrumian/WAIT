@@ -41,6 +41,7 @@ public sealed class McpManager : IAsyncDisposable
     private readonly Func<DateTimeOffset> _clock;
     private Task? _reaperTask;
     private int _toolCount;
+    private int _deferredToolCount;
     private int _disposed;
 
     private McpManager(McpManagerOptions options, TraceLogger trace)
@@ -69,6 +70,9 @@ public sealed class McpManager : IAsyncDisposable
 
     /// <summary>Non-fatal connection failures / skipped servers.</summary>
     public IReadOnlyList<string> Warnings => _warnings;
+
+    /// <summary>Tools registered only for code-mode (mcp_search/code_execute), omitted from the top-level list.</summary>
+    public int DeferredToolCount => Volatile.Read(ref _deferredToolCount);
 
     public Task<int> ConnectedToolCountAsync(CancellationToken ct = default)
     {
@@ -167,6 +171,7 @@ public sealed class McpManager : IAsyncDisposable
 
             // Deterministic registration order matches ResolveServers order regardless of which
             // server connected first.
+            var connected = new List<(McpServerSpec Spec, McpServerRuntime Runtime, IReadOnlyList<McpToolDescriptor> Tools)>(specs.Count);
             for (var i = 0; i < specs.Count; i++)
             {
                 var spec = specs[i];
@@ -179,15 +184,44 @@ public sealed class McpManager : IAsyncDisposable
                     continue;
                 }
 
-                foreach (var descriptor in outcome.Tools)
+                connected.Add((spec, outcome.Runtime, outcome.Tools));
+            }
+
+            // Oversized servers go to code-mode only; see McpToolExposure.
+            var loads = new McpServerToolLoad[connected.Count];
+            for (var i = 0; i < connected.Count; i++)
+            {
+                loads[i] = McpServerToolLoad.FromDescriptors(connected[i].Tools);
+            }
+
+            var deferred = McpToolExposure.Plan(config?.CodeMode, loads);
+            for (var i = 0; i < connected.Count; i++)
+            {
+                var (spec, runtime, tools) = connected[i];
+                var isDeferred = deferred[i];
+                foreach (var descriptor in tools)
                 {
-                    registry.RegisterIfAbsent(new McpTool(outcome.Runtime, descriptor));
+                    var tool = new McpTool(runtime, descriptor);
+                    if (isDeferred)
+                    {
+                        registry.RegisterDeferred(tool);
+                    }
+                    else
+                    {
+                        registry.RegisterIfAbsent(tool);
+                    }
                 }
 
-                Interlocked.Add(ref manager._toolCount, outcome.Tools.Count);
-                manager._servers.Add(outcome.Runtime);
+                Interlocked.Add(ref manager._toolCount, tools.Count);
+                if (isDeferred)
+                {
+                    Interlocked.Add(ref manager._deferredToolCount, tools.Count);
+                }
+
+                manager._servers.Add(runtime);
                 manager._serverNames.Add(spec.Name);
-                trace.Log("mcp", $"Connected '{spec.Name}' ({(spec.IsRemote ? "http" : "stdio")}), {outcome.Tools.Count} tool(s)");
+                var note = isDeferred ? " (deferred to code-mode)" : string.Empty;
+                trace.Log("mcp", $"Connected '{spec.Name}' ({(spec.IsRemote ? "http" : "stdio")}), {tools.Count} tool(s){note}");
             }
 
             manager.StartReaper();

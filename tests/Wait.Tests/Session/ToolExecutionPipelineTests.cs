@@ -365,4 +365,38 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         Assert.StartsWith("call_", host.ToolUpdates[0].ToolCallId, StringComparison.Ordinal);
         Assert.Equal("completed", host.ToolUpdates[^1].Status);
     }
+
+    [Fact]
+    public async Task ExecuteAsync_DeferredMcpTool_RejectedTopLevelButCallableAsSubTool()
+    {
+        var registry = new ToolRegistry();
+        registry.Register(new FakeTool());
+        registry.RegisterDeferred(new FakeMcpTool());
+        var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
+        var host = new TestHost();
+        var session = new TestSession { Cwd = _tempRoot, LogsDirectory = overflow.LogsDirectory };
+        var pipeline = new ToolExecutionPipeline(
+            registry,
+            new PermissionCoordinator(new PermissionEngine(PermissionEngine.BasePolicy)),
+            new ToolOutputTruncator(new ToolOutputConfig(), overflow),
+            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec()),
+            host,
+            session,
+            new TraceLogger(null));
+
+        var direct = await pipeline.ExecuteAsync(
+            new SessionToolCall { CallId = "d1", Name = "srv/tool", ArgumentsJson = """{"x":"1"}""" },
+            CancellationToken.None);
+
+        Assert.True(direct.IsError);
+        Assert.Equal("Unknown tool: srv/tool", direct.Output);
+
+        var sub = await pipeline.ExecuteSubToolAsync(
+            "srv/tool",
+            JsonDocument.Parse("""{"x":"2"}""").RootElement.Clone(),
+            CancellationToken.None);
+
+        Assert.False(sub.IsError, sub.Output);
+        Assert.Equal("mcp:2", sub.Output);
+    }
 }

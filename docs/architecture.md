@@ -54,7 +54,8 @@
 - 引擎：C# 侧 Jint（纯托管解释器，无 `Reflection.Emit`；限额 API：TimeoutInterval / MaxStatements / MemoryLimit / 递归）。接口 `ICodeEngine` 留替换（将来可换子进程 V8/QuickJS）。
 - NativeAOT 绑定约束：**禁止把动态 CLR 对象直接通过反射 interop 暴露给 JS**（NativeAOT trimming 易失效）；改用 Jint 原生 `ObjectInstance` / `ClrFunction`（纯 `JsValue`）手工构造 `mcp.<server>.<tool>` 树；并将 `CancellationToken` 透传进每个异步 MCP 调用，防止远端 I/O 挂起绕过语句超时。
 - 绑定行为：console.log 截断；输出走同一套溢出/截断管线；每次 MCP 调用发子 `tool_call` 事件。
-- 配置：`codeMode: { enabled, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000 }`。
+- 配置：`codeMode: { enabled, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000, maxDirectToolsPerServer: 12, maxDirectSchemaTokens: 8000 }`；`enabled` 三态（`null`=auto：仅当有 MCP 工具被延迟时注册 code-mode 工具；`false`=从不延迟）。
+- 按需暴露（T-0046）：超过工具数阈值或 schema token 预算的 MCP server 用 `ToolRegistry.RegisterDeferred` 注册——`TryGet` / code-mode 可调用，但不出现在模型顶层工具列表（`All`/`ToSpecs`）；`ToolExecutionPipeline` 顶层调用只认可见工具，`ExecuteSubToolAsync` 仍走全量注册表并经权限检查。
 
 ## 模型与 HTTP
 

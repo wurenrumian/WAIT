@@ -153,12 +153,28 @@ public static partial class ConfigLoader
             "codeMode": {
               "type": "object",
               "properties": {
-                "enabled": { "type": "boolean", "default": false },
+                "enabled": {
+                  "type": ["boolean", "null"],
+                  "default": null,
+                  "description": "true = always expose mcp_search/code_execute; false = never (MCP tools stay direct); null/omitted = auto (only when oversized MCP servers are deferred to code-mode)"
+                },
                 "engine": { "type": "string", "default": "jint" },
                 "targets": { "type": "string", "default": "mcp" },
                 "timeoutMs": { "type": "integer", "default": 30000 },
                 "memoryLimitMb": { "type": "integer", "default": 64 },
-                "maxOutputTokens": { "type": "integer", "default": 4000 }
+                "maxOutputTokens": { "type": "integer", "default": 4000 },
+                "maxDirectToolsPerServer": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 12,
+                  "description": "MCP servers with more tools than this are registered only through mcp_search/code_execute (0 = no limit)"
+                },
+                "maxDirectSchemaTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 8000,
+                  "description": "Estimated-token budget for top-level MCP tool specs; servers past it are deferred to code-mode (0 = no limit)"
+                }
               }
             },
             "provider": {
