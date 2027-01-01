@@ -76,4 +76,4 @@ The test mimics Magpie's per-key backup → write → restore (including JSONC c
 
 ## License
 
-`UNLICENSED`: the WAIT repository has no `LICENSE` file at this time.
+MIT — see the repository root [`LICENSE`](../../LICENSE).

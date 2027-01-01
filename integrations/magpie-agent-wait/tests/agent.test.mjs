@@ -702,7 +702,9 @@ test("package.json declares the agent plugin and matches the module's icon", () 
   assert.equal(pkg.name, "magpie-agent-wait");
   assert.equal(pkg.version, "0.1.0");
   assert.equal(pkg.type, "module");
-  assert.equal(pkg.license, "UNLICENSED");
+  assert.equal(pkg.license, "MIT");
+  const rootLicense = readFileSync(resolve(PLUGIN_DIR, "../../LICENSE"), "utf8");
+  assert.ok(rootLicense.startsWith("MIT License"), "repository root LICENSE is MIT");
   for (const kw of ["magpie", "magpie-plugin", "agent", "wait"]) {
     assert.ok(pkg.keywords.includes(kw), `keywords include ${kw}`);
   }

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Magpie agent plugin for WAIT (w8): puts WAIT on Magpie's Agents page and points it at Magpie's gateway.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "keywords": [
     "magpie",
     "magpie-plugin",
