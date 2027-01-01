@@ -54,7 +54,7 @@ tags: [feature-matrix, roadmap]
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
 | `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
-| 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
+| 系统提示（模板化渲染 + cwd/shell/工具说明/技能/命令/MCP/内部 URL；指令文件用户全局 → 项目祖先 `AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md` → `instructions`，`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；尾部 `<project-context>` 块） | ✅ | 对齐 omp 机制（T-0043）；内容按 w8 工具集/能力改写；无 CLAUDE.md/`.agents`/rules/plan 等 omp 扩展 | T-0043 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
 | `compact`（agent 主动请求压缩：`focus`/`keep`/`forNext`/`notes`） | ✅ | 工具只登记请求，下一模型步开头以 `method:"agent"` 执行；`notes` 原样保留在摘要后并可被下次压缩吸收；每 turn 一次；低于自动阈值一半直接跳过并提示继续；工具描述/system prompt 写明何时不要调用 | T-0045 |

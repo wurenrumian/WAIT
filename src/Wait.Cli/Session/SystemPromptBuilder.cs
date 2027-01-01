@@ -1,18 +1,35 @@
-using System.Text;
+using System.Runtime.InteropServices;
 using Wait.Cli.Config;
 using Wait.Cli.Tools.Commands;
 using Wait.Cli.Tools.Skills;
 
 namespace Wait.Cli.Session;
 
-/// <summary>Builds the deterministic system prompt from config, project files and launch context.</summary>
+/// <summary>
+/// Builds the session system prompt: renders the bundled template (or an agent/SYSTEM.md/SYSTEM_TEMPLATE.md
+/// override) and appends the trailing &lt;project-context&gt; block with workstation info, instruction
+/// files and the append prompt. A single static prefix stays first so prompt caches share it across sessions.
+/// </summary>
 public static class SystemPromptBuilder
 {
-    private static readonly StringComparer PathComparer =
-        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private static readonly IReadOnlyList<string> DefaultTools =
+    [
+        "read",
+        "write",
+        "edit",
+        "glob",
+        "grep",
+        "shell",
+        "webfetch",
+        "websearch",
+    ];
 
-    private static readonly StringComparison PathComparison =
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static readonly IReadOnlyList<string> InternalUrls =
+    [
+        "local://<N>.log — overflow log for truncated tool output (read with `read`, path: \"local://<N>.log\").",
+        "skill://<name> — full SKILL.md body for a listed skill (read with `read`; disclose details progressively).",
+        "wait://session/current or wait://session/<id> — read-only session transcript (`read`; `grep` accepts it too).",
+    ];
 
     public static string Build(
         WaitConfig config,
@@ -21,192 +38,163 @@ public static class SystemPromptBuilder
         IReadOnlyList<SkillInfo> skills,
         IReadOnlyList<string> mcpServers,
         IReadOnlyList<CommandInfo>? commands = null,
-        Action<string>? onWarning = null)
+        Action<string>? onWarning = null,
+        IReadOnlyList<string>? tools = null,
+        string? userHome = null,
+        bool mcpDeferred = false)
     {
         config ??= new WaitConfig();
-        var sections = new List<string>
-        {
-            BuildBaseSection(cwd ?? string.Empty, shell),
-        };
+        cwd ??= string.Empty;
+        var shellKind = string.IsNullOrWhiteSpace(shell?.Kind) ? "auto" : shell!.Kind;
+        var sources = SystemPromptSources.Discover(config, cwd, userHome, onWarning);
+        var data = BuildData(config, cwd, shellKind, ShellSyntax(shellKind), skills, mcpServers, commands, tools, sources, mcpDeferred);
 
-        var projectSection = BuildProjectInstructions(config, cwd ?? string.Empty, onWarning);
-        if (projectSection is not null)
+        var agentSystem = ResolveAgentSystem(config);
+        var customPrompt = !string.IsNullOrWhiteSpace(agentSystem)
+            ? agentSystem!.Trim()
+            : sources.LiteralSystemPrompt;
+
+        string basePrompt;
+        if (!string.IsNullOrWhiteSpace(customPrompt))
         {
-            sections.Add(projectSection);
+            data["customPrompt"] = customPrompt;
+            basePrompt = PromptTemplate.Render(PromptTemplate.LoadBundled("custom-system-prompt"), data);
+        }
+        else
+        {
+            basePrompt = RenderBasePrompt(sources.TemplateSystemPrompt, data, onWarning);
         }
 
-        var agentSection = BuildAgentSection(config);
-        if (agentSection is not null)
-        {
-            sections.Add(agentSection);
-        }
-
-        if (skills is { Count: > 0 })
-        {
-            sections.Add(BuildSkillsSection(skills));
-        }
-
-        if (mcpServers is { Count: > 0 })
-        {
-            sections.Add(BuildMcpSection(mcpServers));
-        }
-
-        if (commands is { Count: > 0 })
-        {
-            sections.Add(BuildCommandsSection(commands));
-        }
-
-        return string.Join("\n\n", sections).Trim();
+        var projectPrompt = PromptTemplate.Render(PromptTemplate.LoadBundled("project-prompt"), data);
+        return PromptTemplate.NormalizeLayout(basePrompt + "\n\n" + projectPrompt);
     }
 
-    private static string BuildBaseSection(string cwd, ShellPlan? shell)
+    private static string RenderBasePrompt(
+        string? userTemplate,
+        Dictionary<string, object?> data,
+        Action<string>? onWarning)
     {
-        var kind = string.IsNullOrWhiteSpace(shell?.Kind) ? "auto" : shell!.Kind;
-        var syntax = kind.ToLowerInvariant() switch
-        {
-            "git-bash" or "bash" or "sh" or "zsh" or "posix" => "POSIX shell syntax",
-            "cmd" or "cmd.exe" => "cmd.exe syntax",
-            "powershell" or "pwsh" => "PowerShell syntax",
-            _ => "the syntax of the configured shell",
-        };
-
-        var sb = new StringBuilder(512);
-        sb.Append("You are WAIT (w8), a coding agent.\n");
-        sb.Append("Current working directory: ").Append(cwd).Append('\n');
-        sb.Append("Current shell: ").Append(kind).Append(" (").Append(syntax)
-            .Append("). Write commands using ").Append(syntax)
-            .Append("; do not assume any other shell is available.\n");
-        sb.Append("Tool notes:\n");
-        sb.Append("- Large tool outputs are truncated and saved to local://<N>.log; use the read tool with path: \"local://<N>.log\" to read the full output.\n");
-        sb.Append("- The shell tool runs one-shot commands (no persistent process).\n");
-        sb.Append("- read returns up to 2000 lines or 50 KiB per page by default (directory paths list entries); pass offset/limit to page.\n");
-        sb.Append("- Use edit or write to modify files.");
-        return sb.ToString();
-    }
-
-    private static string? BuildProjectInstructions(WaitConfig config, string cwd, Action<string>? onWarning = null)
-    {
-        var blocks = new List<string>();
-        var seen = new HashSet<string>(PathComparer);
-
-        string fullCwd = cwd;
-        if (!string.IsNullOrWhiteSpace(cwd))
+        if (!string.IsNullOrWhiteSpace(userTemplate))
         {
             try
             {
-                fullCwd = Path.GetFullPath(cwd);
+                var rendered = PromptTemplate.Render(userTemplate!, data, lenient: true);
+                if (!string.IsNullOrWhiteSpace(rendered))
+                {
+                    return rendered;
+                }
+
+                onWarning?.Invoke("system prompt template rendered empty; using the bundled prompt");
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            catch (PromptTemplateException ex)
             {
-                fullCwd = cwd;
+                onWarning?.Invoke($"system prompt template failed ({ex.Message}); using the bundled prompt");
             }
         }
 
-        // AGENTS.md / WAIT.md: prefer the nearest directory that has either, reading every
-        // existing file at that level (cwd first, otherwise the first ancestor hit).
-        if (!string.IsNullOrWhiteSpace(fullCwd) && Directory.Exists(fullCwd))
-        {
-            var directory = fullCwd;
-            while (!string.IsNullOrEmpty(directory))
-            {
-                var found = new List<string>(2);
-                foreach (var fileName in new[] { "AGENTS.md", "WAIT.md" })
-                {
-                    var candidate = Path.Combine(directory, fileName);
-                    if (File.Exists(candidate))
-                    {
-                        found.Add(candidate);
-                    }
-                }
-
-                if (found.Count > 0)
-                {
-                    foreach (var file in found)
-                    {
-                        AddInstructionBlock(blocks, seen, file, fullCwd);
-                    }
-
-                    break;
-                }
-
-                var parent = Directory.GetParent(directory)?.FullName;
-                if (parent is null || string.Equals(parent, directory, PathComparison))
-                {
-                    break;
-                }
-
-                directory = parent;
-            }
-        }
-
-        if (config.Instructions is { Count: > 0 } && !string.IsNullOrWhiteSpace(cwd))
-        {
-            foreach (var pattern in config.Instructions)
-            {
-                if (string.IsNullOrWhiteSpace(pattern))
-                {
-                    continue;
-                }
-
-                var matched = false;
-                foreach (var file in ExpandInstructionPattern(pattern, fullCwd))
-                {
-                    matched = true;
-                    AddInstructionBlock(blocks, seen, file, fullCwd);
-                }
-
-                if (!matched)
-                {
-                    onWarning?.Invoke($"instructions pattern matched no files: {pattern}");
-                }
-            }
-        }
-
-        return blocks.Count == 0 ? null : string.Join("\n\n", blocks);
+        return PromptTemplate.Render(PromptTemplate.LoadBundled("system-prompt"), data);
     }
 
-    private static void AddInstructionBlock(List<string> blocks, HashSet<string> seen, string file, string cwd)
+    private static Dictionary<string, object?> BuildData(
+        WaitConfig config,
+        string cwd,
+        string shellKind,
+        string shellSyntax,
+        IReadOnlyList<SkillInfo> skills,
+        IReadOnlyList<string> mcpServers,
+        IReadOnlyList<CommandInfo>? commands,
+        IReadOnlyList<string>? tools,
+        PromptSources sources,
+        bool mcpDeferred)
     {
-        string fullPath;
-        try
+        var toolNames = NormalizeTools(tools);
+        var skillItems = new List<object?>(skills?.Count ?? 0);
+        if (skills is not null)
         {
-            fullPath = Path.GetFullPath(file);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return;
-        }
-
-        if (!seen.Add(fullPath))
-        {
-            return;
-        }
-
-        string content;
-        try
-        {
-            if (!File.Exists(fullPath))
+            foreach (var skill in skills)
             {
-                return;
+                skillItems.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["name"] = skill.Name,
+                    ["description"] = SanitizeLine(skill.Description),
+                });
             }
-
-            content = File.ReadAllText(fullPath).Trim();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+        var serverItems = new List<object?>(mcpServers?.Count ?? 0);
+        if (mcpServers is not null)
         {
-            return;
+            foreach (var server in mcpServers)
+            {
+                if (!string.IsNullOrWhiteSpace(server))
+                {
+                    serverItems.Add(server);
+                }
+            }
         }
 
-        if (content.Length == 0)
+        var commandItems = new List<object?>(commands?.Count ?? 0);
+        if (commands is not null)
         {
-            return;
+            foreach (var command in commands)
+            {
+                commandItems.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["name"] = command.Name,
+                    ["description"] = SanitizeLine(command.Description),
+                });
+            }
         }
 
-        var relative = NormalizeRelative(cwd, fullPath);
-        blocks.Add($"# {Path.GetFileName(fullPath)} ({relative})\n\n{content}");
+        var contextItems = new List<object?>(sources.ContextFiles.Count);
+        foreach (var file in sources.ContextFiles)
+        {
+            contextItems.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["path"] = file.Path,
+                ["content"] = file.Content,
+            });
+        }
+
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["os"] = RuntimeInformation.OSDescription,
+            ["cwd"] = cwd,
+            ["shellKind"] = shellKind,
+            ["shellSyntax"] = shellSyntax,
+            ["tools"] = toolNames.Select(name => (object?)name).ToList(),
+            ["hasMcpSearch"] = toolNames.Contains("mcp_search", StringComparer.Ordinal),
+            ["mcpDeferred"] = mcpDeferred,
+            ["skills"] = skillItems,
+            ["mcpServers"] = serverItems,
+            ["commands"] = commandItems,
+            ["internalUrls"] = InternalUrls.Select(url => (object?)url).ToList(),
+            ["contextFiles"] = contextItems,
+            ["appendPrompt"] = sources.AppendPrompt ?? string.Empty,
+        };
     }
 
-    private static string? BuildAgentSection(WaitConfig config)
+    private static List<string> NormalizeTools(IReadOnlyList<string>? tools)
+    {
+        if (tools is null || tools.Count == 0)
+        {
+            return [.. DefaultTools];
+        }
+
+        var result = new List<string>(tools.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var tool in tools)
+        {
+            if (!string.IsNullOrWhiteSpace(tool) && seen.Add(tool))
+            {
+                result.Add(tool);
+            }
+        }
+
+        return result;
+    }
+
+    private static string? ResolveAgentSystem(WaitConfig config)
     {
         var agentName = string.IsNullOrWhiteSpace(config.DefaultAgent) ? "build" : config.DefaultAgent.Trim();
         AgentConfig? agent = null;
@@ -224,51 +212,19 @@ public static class SystemPromptBuilder
 
         if (agent is { IsAvailable: true } && !string.IsNullOrWhiteSpace(agent.System))
         {
-            return $"# Agent instructions\n\n{agent.System.Trim()}";
+            return agent.System.Trim();
         }
 
         return null;
     }
 
-    private static string BuildSkillsSection(IReadOnlyList<SkillInfo> skills)
+    private static string ShellSyntax(string kind) => kind.ToLowerInvariant() switch
     {
-        var sb = new StringBuilder();
-        sb.Append("# Skills\n");
-        sb.Append("When using a skill, read its SKILL.md body and disclose details progressively on demand.\n");
-        foreach (var skill in skills)
-        {
-            var description = SanitizeLine(skill.Description);
-            sb.Append("- ").Append(skill.Name).Append(": ").Append(description)
-                .Append("（skill: ").Append(skill.Name).Append("）\n");
-        }
-
-        return sb.ToString().TrimEnd();
-    }
-
-    private static string BuildMcpSection(IReadOnlyList<string> mcpServers)
-    {
-        var sb = new StringBuilder();
-        sb.Append("# MCP servers\n");
-        foreach (var server in mcpServers)
-        {
-            sb.Append("- ").Append(server).Append('\n');
-        }
-
-        return sb.ToString().TrimEnd();
-    }
-
-    private static string BuildCommandsSection(IReadOnlyList<CommandInfo> commands)
-    {
-        var sb = new StringBuilder();
-        sb.Append("# Commands\n");
-        foreach (var command in commands)
-        {
-            sb.Append("- /").Append(command.Name).Append(": ")
-                .Append(SanitizeLine(command.Description)).Append('\n');
-        }
-
-        return sb.ToString().TrimEnd();
-    }
+        "git-bash" or "bash" or "sh" or "zsh" or "posix" => "POSIX shell syntax",
+        "cmd" or "cmd.exe" => "cmd.exe syntax",
+        "powershell" or "pwsh" => "PowerShell syntax",
+        _ => "the syntax of the configured shell",
+    };
 
     private static string SanitizeLine(string? text)
     {
@@ -282,228 +238,4 @@ public static class SystemPromptBuilder
             .Replace('\n', ' ')
             .Trim();
     }
-
-    private static string NormalizeRelative(string cwd, string fullPath)
-    {
-        if (string.IsNullOrWhiteSpace(cwd))
-        {
-            return fullPath.Replace('\\', '/');
-        }
-
-        try
-        {
-            var relative = Path.GetRelativePath(cwd, fullPath);
-            return relative.Replace('\\', '/');
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return fullPath.Replace('\\', '/');
-        }
-    }
-
-    private static string ExpandHomeInPattern(string pattern)
-    {
-        if (pattern != "~" &&
-            !pattern.StartsWith("~/", StringComparison.Ordinal) &&
-            !pattern.StartsWith("~\\", StringComparison.Ordinal))
-        {
-            return pattern;
-        }
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrWhiteSpace(home))
-        {
-            home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? string.Empty;
-        }
-
-        if (string.IsNullOrWhiteSpace(home))
-        {
-            return pattern;
-        }
-
-        return pattern.Length == 1 ? home : Path.Combine(home, pattern[2..]);
-    }
-
-    private static IEnumerable<string> ExpandInstructionPattern(string pattern, string cwd)
-    {
-        if (string.IsNullOrWhiteSpace(pattern))
-        {
-            yield break;
-        }
-
-        pattern = ExpandHomeInPattern(pattern);
-
-        string fullPattern;
-        try
-        {
-            fullPattern = Path.IsPathRooted(pattern)
-                ? Path.GetFullPath(pattern)
-                : Path.GetFullPath(Path.Combine(cwd, pattern));
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            yield break;
-        }
-
-        if (!HasWildcard(fullPattern))
-        {
-            if (File.Exists(fullPattern))
-            {
-                if (IsInstructionExtension(fullPattern))
-                {
-                    yield return fullPattern;
-                }
-
-                yield break;
-            }
-
-            if (Directory.Exists(fullPattern))
-            {
-                foreach (var file in EnumerateInstructionFiles(fullPattern, topOnly: true))
-                {
-                    yield return file;
-                }
-            }
-
-            yield break;
-        }
-
-        // Split the absolute pattern into its non-wildcard directory prefix and the remaining
-        // glob suffix, then match candidate files relative to that prefix directory.
-        var root = Path.GetPathRoot(fullPattern) ?? string.Empty;
-        var remainder = fullPattern[root.Length..];
-        var segments = remainder.Split(
-            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-            StringSplitOptions.RemoveEmptyEntries);
-        var prefixSegments = new List<string>();
-        var suffixSegments = new List<string>();
-        var wildcardSeen = false;
-        foreach (var segment in segments)
-        {
-            if (!wildcardSeen && !HasWildcard(segment))
-            {
-                prefixSegments.Add(segment);
-            }
-            else
-            {
-                wildcardSeen = true;
-                suffixSegments.Add(segment);
-            }
-        }
-
-        if (suffixSegments.Count == 0)
-        {
-            yield break;
-        }
-
-        var baseDirectory = root;
-        foreach (var prefix in prefixSegments)
-        {
-            baseDirectory = Path.Combine(baseDirectory, prefix);
-        }
-
-        if (!Directory.Exists(baseDirectory))
-        {
-            yield break;
-        }
-
-        var suffixPattern = string.Join('/', suffixSegments);
-        var recursive = suffixPattern.Contains("**", StringComparison.Ordinal) ||
-                        suffixPattern.Contains('/', StringComparison.Ordinal);
-        var ignoreCase = OperatingSystem.IsWindows();
-
-        var matches = new List<string>();
-        IEnumerable<string> files;
-        try
-        {
-            files = Directory.EnumerateFiles(
-                baseDirectory,
-                "*",
-                new EnumerationOptions
-                {
-                    RecurseSubdirectories = recursive,
-                    IgnoreInaccessible = true,
-                    AttributesToSkip = 0,
-                    ReturnSpecialDirectories = false,
-                });
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            yield break;
-        }
-
-        var scanned = 0;
-        try
-        {
-            foreach (var file in files)
-            {
-                if (++scanned > 10000)
-                {
-                    break;
-                }
-
-                if (!IsInstructionExtension(file))
-                {
-                    continue;
-                }
-
-                var relative = Path.GetRelativePath(baseDirectory, file).Replace('\\', '/');
-                if (PermissionEngine.GlobMatch(suffixPattern, relative, ignoreCase))
-                {
-                    matches.Add(file);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Return whatever was matched before the unreadable directory.
-        }
-
-        matches.Sort(StringComparer.Ordinal);
-        foreach (var match in matches)
-        {
-            yield return match;
-        }
-    }
-
-    private static IEnumerable<string> EnumerateInstructionFiles(string directory, bool topOnly)
-    {
-        List<string> files;
-        try
-        {
-            files = new List<string>(Directory.EnumerateFiles(
-                directory,
-                "*",
-                new EnumerationOptions
-                {
-                    RecurseSubdirectories = !topOnly,
-                    IgnoreInaccessible = true,
-                    AttributesToSkip = 0,
-                    ReturnSpecialDirectories = false,
-                }));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            yield break;
-        }
-
-        files.Sort(StringComparer.Ordinal);
-        foreach (var file in files)
-        {
-            if (IsInstructionExtension(file))
-            {
-                yield return file;
-            }
-        }
-    }
-
-    private static bool IsInstructionExtension(string path)
-    {
-        var extension = Path.GetExtension(path);
-        return extension.Equals(".md", StringComparison.OrdinalIgnoreCase) ||
-               extension.Equals(".txt", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool HasWildcard(string value) =>
-        value.Contains('*', StringComparison.Ordinal) || value.Contains('?', StringComparison.Ordinal);
 }

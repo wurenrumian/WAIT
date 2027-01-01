@@ -9,11 +9,14 @@ namespace Wait.Tests.Session;
 public sealed class SystemPromptBuilderTests : IDisposable
 {
     private readonly string _tempRoot;
+    private readonly string _home;
 
     public SystemPromptBuilderTests()
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), "w8-prompt-" + Guid.NewGuid().ToString("N"));
+        _home = Path.Combine(_tempRoot, "home");
         Directory.CreateDirectory(_tempRoot);
+        Directory.CreateDirectory(_home);
     }
 
     public void Dispose()
@@ -31,18 +34,11 @@ public sealed class SystemPromptBuilderTests : IDisposable
     private static ShellPlan Shell(string kind) => new(kind, kind, [], 120000);
 
     [Fact]
-    public void Build_OrdersAllSectionsAndIncludesRuntimeNotes()
+    public void Build_RendersBundledPromptThenProjectContextWithRuntimeSections()
     {
         var cwd = Path.Combine(_tempRoot, "project");
         Directory.CreateDirectory(cwd);
-        var config = new WaitConfig
-        {
-            DefaultAgent = "build",
-            Agents = new Dictionary<string, AgentConfig>
-            {
-                ["build"] = new() { System = "Agent rules body" },
-            },
-        };
+        File.WriteAllText(Path.Combine(cwd, "AGENTS.md"), "Project rules body");
         var skills = new List<SkillInfo>
         {
             new("alpha", "Alpha skill", Path.Combine(_tempRoot, "alpha"), Path.Combine(_tempRoot, "alpha", "SKILL.md")),
@@ -53,48 +49,64 @@ public sealed class SystemPromptBuilderTests : IDisposable
         };
 
         var prompt = SystemPromptBuilder.Build(
-            config,
+            new WaitConfig(),
             cwd,
             Shell("git-bash"),
             skills,
             new List<string> { "magpie", "github" },
-            commands);
+            commands,
+            tools: ["read", "write", "edit", "glob", "grep", "shell", "mcp_search", "code_execute"],
+            userHome: _home);
 
-        Assert.Contains("WAIT (w8)", prompt);
-        Assert.Contains(cwd, prompt);
-        Assert.Contains("git-bash", prompt);
-        Assert.Contains("POSIX shell syntax", prompt);
+        Assert.StartsWith("You are WAIT (w8), a coding agent", prompt, StringComparison.Ordinal);
+        Assert.Contains("# Engineering", prompt);
+        Assert.Contains("⁂ Runtime", prompt);
+        Assert.Contains("# Skills", prompt);
+        Assert.Contains("Matching skill → MUST read skill://<name> first.", prompt);
+        Assert.Contains("- alpha: Alpha skill", prompt);
+        Assert.Contains("# MCP servers", prompt);
+        Assert.Contains("- magpie", prompt);
+        Assert.Contains("mcp_search", prompt);
+        Assert.Contains("# Commands", prompt);
+        Assert.Contains("- /review: Review code", prompt);
+        Assert.Contains("# Tool Policy", prompt);
         Assert.Contains("local://<N>.log", prompt);
         Assert.Contains("path: \"local://<N>.log\"", prompt);
         Assert.Contains("one-shot", prompt);
         Assert.Contains("2000 lines", prompt);
-        Assert.Contains("offset/limit", prompt);
-        Assert.Contains("edit", prompt);
-        Assert.Contains("write", prompt);
+        Assert.Contains("offset`/`limit", prompt);
 
-        Assert.Contains("# Agent instructions\n\nAgent rules body", prompt);
-        Assert.Contains("SKILL.md", prompt);
-        Assert.Contains("- alpha: Alpha skill（skill: alpha）", prompt);
-        Assert.Contains("# MCP servers", prompt);
-        Assert.Contains("- magpie", prompt);
-        Assert.Contains("- github", prompt);
-        Assert.Contains("- /review: Review code", prompt);
+        Assert.Contains("<project-context>", prompt);
+        Assert.Contains("- CWD: " + cwd, prompt);
+        Assert.Contains("- Shell: git-bash (POSIX shell syntax)", prompt);
+        Assert.Contains("<repo-rules>", prompt);
+        Assert.Contains("<file path=\"AGENTS.md\">\nProject rules body\n</file>", prompt);
 
         var baseIndex = prompt.IndexOf("You are WAIT", StringComparison.Ordinal);
-        var agentIndex = prompt.IndexOf("# Agent instructions", StringComparison.Ordinal);
         var skillsIndex = prompt.IndexOf("# Skills", StringComparison.Ordinal);
         var mcpIndex = prompt.IndexOf("# MCP servers", StringComparison.Ordinal);
         var commandsIndex = prompt.IndexOf("# Commands", StringComparison.Ordinal);
-
-        Assert.True(baseIndex >= 0);
-        Assert.True(baseIndex < agentIndex);
-        Assert.True(agentIndex < skillsIndex);
+        var contextIndex = prompt.IndexOf("<project-context>", StringComparison.Ordinal);
+        var rulesIndex = prompt.IndexOf("<repo-rules>", StringComparison.Ordinal);
+        Assert.True(baseIndex >= 0 && baseIndex < skillsIndex);
         Assert.True(skillsIndex < mcpIndex);
         Assert.True(mcpIndex < commandsIndex);
+        Assert.True(commandsIndex < contextIndex);
+        Assert.True(contextIndex < rulesIndex);
 
         Assert.Equal(prompt.Trim(), prompt);
         Assert.DoesNotContain("\n\n\n", prompt);
-        Assert.Equal(prompt, SystemPromptBuilder.Build(config, cwd, Shell("git-bash"), skills, new List<string> { "magpie", "github" }, commands));
+        Assert.Equal(
+            prompt,
+            SystemPromptBuilder.Build(
+                new WaitConfig(),
+                cwd,
+                Shell("git-bash"),
+                skills,
+                new List<string> { "magpie", "github" },
+                commands,
+                tools: ["read", "write", "edit", "glob", "grep", "shell", "mcp_search", "code_execute"],
+                userHome: _home));
     }
 
     [Theory]
@@ -109,40 +121,58 @@ public sealed class SystemPromptBuilderTests : IDisposable
             _tempRoot,
             Shell(kind),
             [],
-            []);
+            [],
+            userHome: _home);
 
-        Assert.Contains(kind, prompt);
+        Assert.Contains($"Shell: {kind} ({expectedSyntax})", prompt);
         Assert.Contains(expectedSyntax, prompt);
         Assert.Contains("do not assume any other shell is available", prompt);
     }
 
     [Fact]
-    public void Build_ReadsCwdAgentsAndReadsAllFilesAtNearestAncestorWhenCwdHasNone()
+    public void Build_ReadsAllAncestorAgentsFilesFarToNearWithLocalConfigFile()
     {
-        var parent = Path.Combine(_tempRoot, "repo");
-        var cwd = Path.Combine(parent, "src");
-        Directory.CreateDirectory(cwd);
-        File.WriteAllText(Path.Combine(parent, "AGENTS.md"), "Parent agents text");
-        File.WriteAllText(Path.Combine(parent, "WAIT.md"), "Parent wait text");
+        var repo = Path.Combine(_tempRoot, "repo");
+        var cwd = Path.Combine(repo, "pkg");
+        Directory.CreateDirectory(Path.Combine(repo, ".wait"));
+        Directory.CreateDirectory(Path.Combine(cwd, ".wait"));
+        File.WriteAllText(Path.Combine(repo, "AGENTS.md"), "Root agents text");
         File.WriteAllText(Path.Combine(cwd, "AGENTS.md"), "Cwd agents text");
+        File.WriteAllText(Path.Combine(cwd, "WAIT.md"), "Cwd wait text");
+        File.WriteAllText(Path.Combine(cwd, ".wait", "AGENTS.md"), "Config agents text");
 
-        var withCwd = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], []);
+        var prompt = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], [], userHome: _home);
 
-        Assert.Contains("# AGENTS.md (AGENTS.md)", withCwd);
-        Assert.Contains("Cwd agents text", withCwd);
-        Assert.DoesNotContain("Parent agents text", withCwd);
-        Assert.DoesNotContain("Parent wait text", withCwd);
+        Assert.Contains("<file path=\"../AGENTS.md\">\nRoot agents text\n</file>", prompt);
+        Assert.Contains("<file path=\"AGENTS.md\">\nCwd agents text\n</file>", prompt);
+        Assert.Contains("<file path=\"WAIT.md\">\nCwd wait text\n</file>", prompt);
+        Assert.Contains("<file path=\".wait/AGENTS.md\">\nConfig agents text\n</file>", prompt);
 
-        File.Delete(Path.Combine(cwd, "AGENTS.md"));
-        var fromParent = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], []);
+        var rootIndex = prompt.IndexOf("Root agents text", StringComparison.Ordinal);
+        var agentsIndex = prompt.IndexOf("Cwd agents text", StringComparison.Ordinal);
+        var waitIndex = prompt.IndexOf("Cwd wait text", StringComparison.Ordinal);
+        var configIndex = prompt.IndexOf("Config agents text", StringComparison.Ordinal);
+        Assert.True(rootIndex < agentsIndex);
+        Assert.True(agentsIndex < waitIndex);
+        Assert.True(waitIndex < configIndex);
+    }
 
-        Assert.Contains("# AGENTS.md (../AGENTS.md)", fromParent);
-        Assert.Contains("Parent agents text", fromParent);
-        Assert.Contains("# WAIT.md (../WAIT.md)", fromParent);
-        Assert.Contains("Parent wait text", fromParent);
-        Assert.True(
-            fromParent.IndexOf("Parent agents text", StringComparison.Ordinal) <
-            fromParent.IndexOf("Parent wait text", StringComparison.Ordinal));
+    [Fact]
+    public void Build_IncludesUserGlobalAgentsFileBeforeProjectFiles()
+    {
+        var configDir = Path.Combine(_home, ".config", "wait");
+        Directory.CreateDirectory(configDir);
+        File.WriteAllText(Path.Combine(configDir, "AGENTS.md"), "Global agents text");
+        var cwd = Path.Combine(_tempRoot, "proj");
+        Directory.CreateDirectory(cwd);
+        File.WriteAllText(Path.Combine(cwd, "AGENTS.md"), "Local agents text");
+
+        var prompt = SystemPromptBuilder.Build(new WaitConfig(), cwd, Shell("pwsh"), [], [], userHome: _home);
+
+        Assert.Contains("<file path=\"~/.config/wait/AGENTS.md\">\nGlobal agents text\n</file>", prompt);
+        var globalIndex = prompt.IndexOf("Global agents text", StringComparison.Ordinal);
+        var localIndex = prompt.IndexOf("Local agents text", StringComparison.Ordinal);
+        Assert.True(globalIndex >= 0 && globalIndex < localIndex);
     }
 
     [Fact]
@@ -167,7 +197,7 @@ public sealed class SystemPromptBuilderTests : IDisposable
             },
         };
 
-        var prompt = SystemPromptBuilder.Build(config, cwd, Shell("cmd"), [], []);
+        var prompt = SystemPromptBuilder.Build(config, cwd, Shell("cmd"), [], [], userHome: _home);
 
         Assert.Contains("Agents block", prompt);
         Assert.Contains("Guide block", prompt);
@@ -188,13 +218,13 @@ public sealed class SystemPromptBuilderTests : IDisposable
         // guide.md matched by both the glob and the explicit path, but is included once.
         var firstGuide = prompt.IndexOf("Guide block", StringComparison.Ordinal);
         Assert.Equal(-1, prompt.IndexOf("Guide block", firstGuide + 1, StringComparison.Ordinal));
-        Assert.Contains("# guide.md (docs/guide.md)", prompt);
-        Assert.Contains("# deep.md (docs/nested/deep.md)", prompt);
-        Assert.Contains("# notes.txt (docs/notes.txt)", prompt);
+        Assert.Contains("<file path=\"docs/guide.md\">", prompt);
+        Assert.Contains("<file path=\"docs/nested/deep.md\">", prompt);
+        Assert.Contains("<file path=\"docs/notes.txt\">", prompt);
     }
 
     [Fact]
-    public void Build_AgentSectionHonorsDefaultAgent()
+    public void Build_AgentSystemReplacesBasePromptViaCustomTemplate()
     {
         var config = new WaitConfig
         {
@@ -206,19 +236,27 @@ public sealed class SystemPromptBuilderTests : IDisposable
                 ["empty"] = new() { System = "   " },
             },
         };
+        var skills = new List<SkillInfo>
+        {
+            new("alpha", "Alpha skill", Path.Combine(_tempRoot, "alpha"), Path.Combine(_tempRoot, "alpha", "SKILL.md")),
+        };
 
-        var planned = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
-        Assert.Contains("# Agent instructions\n\nPlan system", planned);
+        var planned = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), skills, [], userHome: _home);
+        Assert.StartsWith("Plan system", planned, StringComparison.Ordinal);
         Assert.DoesNotContain("Build system", planned);
+        Assert.DoesNotContain("⁂ Tool Policy", planned);
+        Assert.Contains("<skill name=\"alpha\">", planned);
+        Assert.Contains("<project-context>", planned);
 
         config.DefaultAgent = null;
-        var defaulted = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
-        Assert.Contains("# Agent instructions\n\nBuild system", defaulted);
+        var defaulted = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), skills, [], userHome: _home);
+        Assert.StartsWith("Build system", defaulted, StringComparison.Ordinal);
         Assert.DoesNotContain("Plan system", defaulted);
 
         config.DefaultAgent = "empty";
-        var empty = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), [], []);
-        Assert.DoesNotContain("# Agent instructions", empty);
+        var empty = SystemPromptBuilder.Build(config, _tempRoot, Shell("pwsh"), skills, [], userHome: _home);
+        Assert.StartsWith("You are WAIT (w8)", empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("Build system", empty);
     }
 
     [Fact]
@@ -235,19 +273,39 @@ public sealed class SystemPromptBuilderTests : IDisposable
             new("huge", "Huge skill summary", skillDir, skillFile),
         };
 
-        var prompt = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), skills, []);
+        var prompt = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), skills, [], userHome: _home);
 
-        Assert.Contains("- huge: Huge skill summary（skill: huge）", prompt);
+        Assert.Contains("- huge: Huge skill summary", prompt);
         Assert.DoesNotContain(bodyMarker, prompt);
         Assert.Contains("# Skills", prompt);
         Assert.DoesNotContain("# MCP servers", prompt);
         Assert.DoesNotContain("# Commands", prompt);
 
-        var minimal = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), [], [], []);
+        var minimal = SystemPromptBuilder.Build(new WaitConfig(), _tempRoot, Shell("pwsh"), [], [], [], userHome: _home);
         Assert.DoesNotContain("# Skills", minimal);
         Assert.DoesNotContain("# MCP servers", minimal);
         Assert.DoesNotContain("# Commands", minimal);
         Assert.DoesNotContain("\n\n\n", minimal);
         Assert.Equal(minimal.Trim(), minimal);
+    }
+
+    [Fact]
+    public void Build_DeferredMcpTools_PointsToMcpSearchAndCodeExecute()
+    {
+        var prompt = SystemPromptBuilder.Build(
+            new WaitConfig(),
+            _tempRoot,
+            Shell("pwsh"),
+            [],
+            new List<string> { "magpie" },
+            tools: ["read", "mcp_search", "code_execute"],
+            userHome: _home,
+            mcpDeferred: true);
+
+        Assert.Contains("- magpie", prompt);
+        Assert.Contains("mcp_search", prompt);
+        Assert.Contains("code_execute", prompt);
+        Assert.Contains("reachable only that way", prompt);
+        Assert.DoesNotContain("callable directly as", prompt);
     }
 }

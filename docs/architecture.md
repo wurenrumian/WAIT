@@ -48,6 +48,13 @@
 - 工具名 `shell`（不叫 bash）；system prompt 里声明当前 shell 种类，模型按对应语法写命令。
 - 无 PTY：管道执行一次性命令；PTY 留作以后需要交互式工具时再评估（C++ 核心接 ConPTY）。
 
+## 系统提示（system prompt，对标 omp，T-0043）
+
+- `Session/PromptTemplate.cs`：Jinja 子集模板引擎（`{{ 路径 | filter }}`、`if/elif/else`、`for ... sep`、`and/or/not/in/==/!=`、`??`、`default/join/verbatim`；整行块标签吞换行、渲染后压空行；用户模板宽松、内置模板严格）。
+- `Session/Prompts/*.md`（EmbeddedResource）：`system-prompt.md`（工程/性格/技能/内部 URL/工具策略/探索/工作流/交付，内容由 omp 改写为 w8 工具集与能力）、`custom-system-prompt.md`（自定义提示词替换块 0）、`project-prompt.md`（尾部 `<project-context>`）。
+- `Session/SystemPromptSources.cs`：指令文件（用户全局 → 项目祖先 → `instructions`）、`@path` 引入、段落包含去重、`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖发现。
+- `Session/SystemPromptBuilder.cs`：组装数据（OS/cwd/shell/工具名/skills/MCP/commands/内部 URL/上下文文件/append）→ 渲染基础块 + 尾部 `<project-context>`；静态块在前、动态内容在尾以复用跨会话 prompt cache 前缀。优先级：当前 agent `prompt/system` > 发现的 `SYSTEM.md` > `SYSTEM_TEMPLATE.md` > 内置模板；用户模板失败/为空回退内置并记 warning（trace `prompt`）。
+
 ## code-mode
 
 - 动机：工具（尤其 MCP）多时逐个暴露 JSON schema 吃上下文；改为 `mcp_search`（按需查工具签名）+ `code_execute`（沙箱里跑 JS，调用注入绑定 `mcp.<server>.<tool>(args)`，支持 await）。
@@ -80,7 +87,7 @@
 |---|---|---|
 | 配置格式/键名/合并、权限规则与审批语义 | **OpenCode v2**（`https://opencode.ai/config.json`） | JSONC + `$schema`；`permissions` last-match-wins、`*`/`?`、基础 allow 策略；`mcp.servers`（local/remote、`disabled`、timeout 对象）；`compaction.buffer/keep.tokens`；`providers` package+settings 形状 |
 | 工具名/参数/分页与截断口径 | **OpenCode v2**（docs/tools） | read/write/edit/glob/grep/shell/execute；edit 用 camelCase；read 2000 行/50 KiB；权限 action 与工具对应 |
-| 指令/技能/命令发现 | **OpenCode v2** | `AGENTS.md`、`instructions`、`skills`（SKILL.md）、`commands`（config map + 文件） |
+| 指令/技能/命令发现 | **OpenCode v2**（系统提示模板/覆盖文件对标 omp） | `AGENTS.md`/`WAIT.md` 逐层发现、`instructions`、`skills`（SKILL.md）、`commands`（config map + 文件）；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 与 `@path` 引入 |
 | 上下文管理/压缩/剪枝/恢复 | **omp**（见 [`docs/context-policy.md`](./context-policy.md) 与移植计划） | 只搬机制，不搬 omp 的额外工具/路由 |
 | 协议/宿主交互 | **ACP 标准 + Orca 自定义 ACP 通用方言** | 自定义 ACP 唯一接入；omp 壳/方言退役 |
 | 会话存储 | **自定**（append-only JSONL） | 无外部标准；只读访问走 CLI/`wait://` 选择器 |

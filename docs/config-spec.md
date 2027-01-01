@@ -30,7 +30,7 @@
 | `permissions` | array | 有序规则：`{ action, resource, effect }`（last-match-wins，见下） |
 | `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（对象或旧数字）；兼容直接挂 `mcp.<name>` |
 | `compaction` | object | 见下（OpenCode 新键 + 旧 omp 扁平键别名） |
-| `instructions` | string[] | 额外指令文件/glob 路径（相对 cwd；支持 `*`/`**`、`{env:VAR}`、`~/`；默认还读 `AGENTS.md`/`WAIT.md`；缺失/无匹配忽略并 trace warning） |
+| `instructions` | string[] | 额外指令文件/glob 路径（相对 cwd；支持 `*`/`**`、`{env:VAR}`、`~/`；在自动发现的 `AGENTS.md`/`WAIT.md` 之后追加；缺失/无匹配忽略并 trace warning） |
 | `skills` | object/array | OpenCode `{ paths?, disable?, enabled? }` 或旧目录数组；per-skill map 条目与顶层 `skill.<name>.disable` 别名 |
 | `command` | map | OpenCode 自定义命令：`command.<name>.{ template, description?, agent?, model?, subtask? }`（模板优先于目录文件） |
 | `commands` | array | 旧 wait 自定义命令 markdown 目录（可选，warning） |
@@ -53,7 +53,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
     "description": "Default coding agent",
     "mode": "primary",                 // primary | subagent | all（v0 仅解析）
     "model": "magpie/auto/deepseek-v4.1-flash",
-    "prompt": "extra instructions…",   // 旧别名 system（warning）
+    "prompt": "custom system prompt…", // 替换基础 system prompt 模板（skills/MCP/commands 仍附带）；旧别名 system（warning）
     "temperature": 0.2,
     "tools": { "bash": false, "read": true }, // 旧别名：字符串数组
     "permission": [ { "action": "edit", "resource": "*", "effect": "ask" } ], // 旧别名 permissions；也接受 { "edit": "ask" } 简写
@@ -153,7 +153,21 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 
 ### instructions
 
-`instructions: string[]` 相对 cwd 的 glob/路径（支持 `*`、`**`、`{env:VAR}`、`~/` 展开）；在 `AGENTS.md`/`WAIT.md` 之后追加匹配文件并按绝对路径去重；不存在的文件/无匹配 glob 忽略，并通过 `SystemPromptBuilder.Build(..., onWarning)` 报告。
+`instructions: string[]` 相对 cwd 的 glob/路径（支持 `*`、`**`、`{env:VAR}`、`~/` 展开）；在自动发现的指令文件之后追加匹配文件；不存在的文件/无匹配 glob 忽略，并通过 `SystemPromptBuilder.Build(..., onWarning)` 报告。
+
+### 系统提示（system prompt；对标 omp，T-0043）
+
+- **模板化渲染**：内置模板（`Session/Prompts/*.md`，EmbeddedResource）由 Jinja 子集引擎渲染（`{{ 路径 | default/join }}`、`{% if/elif/else %}`、`{% for %}`、`and/or/not/in`、`??`）；基础块在前，尾部固定追加 `<project-context>` 块（workstation / `<repo-rules>` 指令文件 / 用户 APPEND 指令 / `<critical>`），使不同目录的会话共享静态前缀（prompt cache 友好）。
+- **指令文件发现顺序**（渲染进 `<repo-rules>`，按文件路径 + 段落包含去重）：
+  1. 用户全局 `~/.config/wait/AGENTS.md`；
+  2. 项目逐层祖先目录（`cwd` 向上至 home 边界/盘根，远→近）：`AGENTS.md`、`WAIT.md`、`.wait/AGENTS.md`；
+  3. `instructions` 配置的 glob/路径（配置顺序）。
+  文件内容支持 Claude Code 风格 `@path` 引入（相对引用文件目录、`~/`、围栏/行内代码内不展开、深度 ≤5、单文档 ≤256 次、环不展开、缺失保留原 token）。
+- **覆盖优先级**：
+  - `SYSTEM.md`（字面）/ `SYSTEM_TEMPLATE.md`（模板）：项目 `.wait/`（由近及远）优先于用户 `~/.config/wait/`；同一作用域 `SYSTEM.md` 优先于模板；`SYSTEM.md` 支持 `@path` 引入，替换基础模板（改用 custom 模板，skills/MCP/commands 仍附带）。
+  - `agent.<name>.prompt/system`（当前 agent）> 发现的 `SYSTEM.md`。上下文文件与 APPEND 始终追加。
+  - 用户模板语法错误或渲染为空：warning（trace `prompt`）并回退内置模板。
+  - `APPEND_SYSTEM.md`：项目 `.wait/`（就近）优先于用户 `~/.config/wait/`，支持 `@path`，渲染进 `<project-context>` 的 User Instructions 段。
 
 ## permissions（OpenCode v2 语义）
 

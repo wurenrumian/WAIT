@@ -149,7 +149,10 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             services.Shell,
             services.Skills,
             mcp?.ServerNames ?? [],
-            services.Commands);
+            services.Commands,
+            onWarning: message => services.Trace.Log("prompt", message),
+            tools: registry.All.Select(tool => tool.Name).ToList(),
+            mcpDeferred: mcp is { DeferredToolCount: > 0 });
         _systemEstimateTokens = TokenEstimator.Estimate(_systemPrompt);
         _toolPipeline = new ToolExecutionPipeline(
             registry,
