@@ -30,7 +30,18 @@ public static class ToolActions
     public const string WebSearch = "websearch";
     public const string Execute = "execute";
     public const string Mcp = "mcp";
+    public const string Compact = "compact";
 }
+
+/// <summary>Compact tool arguments handed from the tool layer to the session runtime.</summary>
+public sealed record CompactRequestArgs(
+    string? Focus = null,
+    IReadOnlyList<string>? Keep = null,
+    string? ForNext = null,
+    string? Notes = null);
+
+/// <summary>Outcome of registering a compact request; <paramref name="Message"/> is the tool result text.</summary>
+public sealed record CompactRequestResult(bool Ok, string Message);
 
 public sealed class ToolInvocation
 {
@@ -46,6 +57,12 @@ public sealed class ToolInvocation
     /// name ("&lt;server&gt;/&lt;tool&gt;"), arguments JSON, cancellation token.
     /// </summary>
     public Func<string, string, CancellationToken, Task<ToolResult>>? SubToolCaller { get; init; }
+
+    /// <summary>
+    /// Registers an agent-initiated compaction request with the session. The session summarizes
+    /// earlier turns before the next model step; the tool result only acknowledges the request.
+    /// </summary>
+    public Func<CompactRequestArgs, CompactRequestResult>? RequestCompact { get; init; }
 }
 
 /// <summary>Optional tool capability: compute edit diffs without touching disk, for ACP previews.</summary>

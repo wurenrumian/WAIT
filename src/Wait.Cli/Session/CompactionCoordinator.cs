@@ -40,7 +40,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         string? FirstKeptEntryId,
         bool IsSplitTurn,
         int TurnStartIndex,
-        string? PreviousSummary);
+        string? PreviousSummary,
+        string? PreviousNotes);
 
     private sealed record SummaryCallResult(string Text, SessionUsage Usage, long DurationMs);
 
@@ -166,7 +167,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
         var outcome = await CompactCoreAsync(
             manual: false,
-            focus: null,
+            options: new CompactionOptions(),
             method: "auto",
             allowPreSummaryCache: true,
             ct).ConfigureAwait(false);
@@ -219,7 +220,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         {
             var outcome = await CompactCoreAsync(
                 manual: false,
-                focus: null,
+                options: new CompactionOptions(),
                 method: "idle",
                 allowPreSummaryCache: true,
                 ct).ConfigureAwait(false);
@@ -241,7 +242,10 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
     public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CancellationToken ct) =>
         CompactAsync(trigger, focus: null, ct);
 
-    public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, string? focus, CancellationToken ct)
+    public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, string? focus, CancellationToken ct) =>
+        CompactAsync(trigger, new CompactionOptions(Focus: focus), ct);
+
+    public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CompactionOptions options, CancellationToken ct)
     {
         var (manual, method, allowPreSummaryCache) = trigger switch
         {
@@ -250,9 +254,10 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             CompactionTrigger.Manual => (true, "manual", false),
             CompactionTrigger.Overflow => (false, "overflow", false),
             CompactionTrigger.Incomplete => (false, "incomplete", false),
+            CompactionTrigger.Agent => (false, "agent", false),
             _ => (false, "auto", true),
         };
-        return CompactCoreAsync(manual, focus, method, allowPreSummaryCache, ct);
+        return CompactCoreAsync(manual, options, method, allowPreSummaryCache, ct);
     }
 
     public void SchedulePreSummaryIfEligible(SessionContextState state)
@@ -497,7 +502,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             }
         }
 
-        var previousSummary = summaryCount == 1 ? ExtractPreviousSummary(view[0]) : null;
+        string? previousNotes = null;
+        var previousSummary = summaryCount == 1 ? ExtractPreviousSummary(view[0], out previousNotes) : null;
         var summarized = new List<ChatMessage>(cut.FirstKeptIndex);
         var summarizedIds = new List<string>(cut.FirstKeptIndex);
         for (var i = 0; i < cut.FirstKeptIndex; i++)
@@ -545,7 +551,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             real[cut.FirstKeptIndex].Id,
             cut.IsSplitTurn,
             cut.TurnStartIndex,
-            previousSummary);
+            previousSummary,
+            previousNotes);
     }
 
     private static bool TryValidateCut(
@@ -555,7 +562,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
     {
         var preview = new List<ChatMessage>(1 + (real.Count - cut.FirstKeptIndex))
         {
-            new("compaction-preview", ChatRole.User, [new TextPart("[Conversation summary of earlier turns]\nsummary")]),
+            new("compaction-preview", ChatRole.User, [new TextPart(SummaryBuilder.ComposeCompactionMessageText("summary", null))]),
         };
         for (var i = cut.FirstKeptIndex; i < real.Count; i++)
         {
@@ -579,13 +586,15 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         return false;
     }
 
-    private string? ExtractPreviousSummary(ChatMessage summaryMessage)
+    private string? ExtractPreviousSummary(ChatMessage summaryMessage, out string? previousNotes)
     {
+        previousNotes = null;
         foreach (var entry in _deps.Store.Entries)
         {
             if (entry.Type == SessionEventTypes.Compaction
                 && string.Equals(entry.Id, summaryMessage.Id, StringComparison.Ordinal))
             {
+                previousNotes = entry.Notes;
                 return entry.Summary;
             }
         }
@@ -594,7 +603,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         {
             if (part is TextPart text)
             {
-                const string prefix = "[Conversation summary of earlier turns]\n";
+                const string prefix = SummaryBuilder.SummaryMessagePrefix;
                 return text.Text.StartsWith(prefix, StringComparison.Ordinal) ? text.Text[prefix.Length..] : text.Text;
             }
         }
@@ -606,16 +615,20 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         ResolvedModel model,
         ResolvedProvider provider,
         string serializedConversation,
-        string? focus,
+        CompactionOptions options,
         bool splitTurnPrefix,
         string? previousSummary,
+        string? previousNotes,
         int maxOutputTokens)
     {
         var system = SummaryBuilder.BuildSummarySystemPrompt(
             Config,
-            focus,
+            options.Focus,
             splitTurnPrefix,
-            previousSummary);
+            previousSummary,
+            keep: options.Keep,
+            forNext: options.ForNext,
+            previousNotes: previousNotes);
         var messages = new List<ChatMessage>(1)
         {
             new("compact-request", ChatRole.User, [new TextPart(serializedConversation)]),
@@ -638,7 +651,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         ResolvedProvider provider,
         IReadOnlyList<ChatMessage> messages,
         string? previousSummary,
-        string? focus,
+        string? previousNotes,
+        CompactionOptions options,
         bool splitTurnPrefix,
         string? compactionId,
         CancellationToken ct)
@@ -646,7 +660,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         var cfg = Config;
         var budget = SummaryBuilder.ComputeBudget(cfg, model.ContextWindow);
         var minWindowBudget = SummaryBuilder.MinimumWindowBudget(budget);
-        var options = new SummarySerializeOptions();
+        var serializeOptions = new SummarySerializeOptions();
         var maxOutput = (int)Math.Min(budget.SummaryMaxTokens, int.MaxValue);
         var totals = new SessionUsage();
         var totalMs = 0L;
@@ -673,16 +687,17 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 window = SummaryBuilder.BuildNextWindow(
                     pending,
                     windowBudget,
-                    options,
+                    serializeOptions,
                     lastAllowed ? 1 : int.MaxValue)
                     ?? throw new InvalidOperationException("empty summary window");
                 var request = BuildSummaryRequest(
                     model,
                     provider,
                     window.Text,
-                    focus,
+                    options,
                     splitTurnPrefix,
                     carried,
+                    windowIndex == 0 ? previousNotes : null,
                     maxOutput);
                 var stopwatch = Stopwatch.StartNew();
                 try
@@ -798,7 +813,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         ResolvedModel model,
         ResolvedProvider provider,
         CompactionPlan plan,
-        string? focus,
+        CompactionOptions options,
         string? compactionId,
         CancellationToken ct)
     {
@@ -816,7 +831,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 provider,
                 plan.MainMessages,
                 plan.PreviousSummary,
-                focus,
+                plan.PreviousNotes,
+                options,
                 splitTurnPrefix: false,
                 compactionId,
                 ct).ConfigureAwait(false);
@@ -832,7 +848,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 provider,
                 plan.TurnPrefixMessages,
                 hasMain ? null : plan.PreviousSummary,
-                focus,
+                hasMain ? null : plan.PreviousNotes,
+                options,
                 splitTurnPrefix: true,
                 compactionId,
                 ct).ConfigureAwait(false);
@@ -907,7 +924,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         string compactionId,
         CancellationToken ct)
     {
-        var summaryMessageText = "[Conversation summary of earlier turns]\n" + cache.SummaryText;
+        var summaryMessageText = SummaryBuilder.ComposeCompactionMessageText(cache.SummaryText, null);
         var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
         {
             new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
@@ -963,7 +980,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
     private async Task<CompactionOutcome> CompactCoreAsync(
         bool manual,
-        string? focus,
+        CompactionOptions options,
         string method,
         bool allowPreSummaryCache,
         CancellationToken ct)
@@ -1015,7 +1032,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         long durationMs;
         try
         {
-            (finalSummary, usage, durationMs) = await GenerateSummaryAsync(model, provider, plan, focus, compactionId, ct).ConfigureAwait(false);
+            (finalSummary, usage, durationMs) = await GenerateSummaryAsync(model, provider, plan, options, compactionId, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(finalSummary))
             {
                 throw new InvalidOperationException("empty summary");
@@ -1038,7 +1055,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             return new CompactionOutcome(false, null, ex.Message);
         }
 
-        var summaryMessageText = "[Conversation summary of earlier turns]\n" + finalSummary;
+        var notes = string.IsNullOrWhiteSpace(options.Notes) ? null : options.Notes.Trim();
+        var summaryMessageText = SummaryBuilder.ComposeCompactionMessageText(finalSummary, notes);
         var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
         {
             new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
@@ -1067,7 +1085,8 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             afterTokens,
             plan.SummarizedIds,
             plan.FirstKeptEntryId,
-            method);
+            method,
+            notes);
         _deps.Store.AppendModelUsage(
             method == "manual" ? "compaction:manual" : $"compaction:{method}",
             model.Id,
@@ -1111,7 +1130,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 model,
                 provider,
                 plan,
-                focus: null,
+                new CompactionOptions(),
                 compactionId: null,
                 ct).ConfigureAwait(false);
             stopwatch.Stop();

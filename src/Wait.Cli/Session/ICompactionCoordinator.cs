@@ -11,7 +11,15 @@ public enum CompactionTrigger
     Manual,
     Overflow,
     Incomplete,
+    Agent,
 }
+
+/// <summary>Optional guidance supplied by an agent-initiated <c>compact</c> tool call.</summary>
+public sealed record CompactionOptions(
+    string? Focus = null,
+    IReadOnlyList<string>? Keep = null,
+    string? ForNext = null,
+    string? Notes = null);
 
 public sealed record CompactionOutcome(bool Applied, string? Reply, string? Error);
 
@@ -27,6 +35,8 @@ public interface ICompactionCoordinator : IAsyncDisposable
     Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CancellationToken ct);
 
     Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, string? focus, CancellationToken ct);
+
+    Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CompactionOptions options, CancellationToken ct);
 
     void SchedulePreSummaryIfEligible(SessionContextState state);
 

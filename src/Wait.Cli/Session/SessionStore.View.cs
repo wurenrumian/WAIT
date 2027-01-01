@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Wait.Cli.Context;
 using Wait.Cli.Providers;
 
 namespace Wait.Cli.Session;
@@ -74,11 +75,11 @@ public sealed partial class SessionStore : IDisposable
         var applyCompaction = compaction is not null && (firstKeptIndex >= 0 || targetIds is not null);
         if (applyCompaction)
         {
-            var summaryText = compaction!.Summary ?? "";
+            var summaryText = SummaryBuilder.ComposeCompactionMessageText(compaction!.Summary ?? "", compaction.Notes);
             messages.Add(new ChatMessage(
                 compaction.Id,
                 ChatRole.User,
-                [new TextPart($"[Conversation summary of earlier turns]\n{summaryText}")]));
+                [new TextPart(summaryText)]));
         }
 
         for (var i = 0; i < _entries.Count; i++)

@@ -598,6 +598,50 @@ public sealed class SessionFormatV2Tests : IDisposable
     }
 
     [Fact]
+    public void Compaction_WithNotes_PersistsAndRendersVerbatimNotesAfterSummary()
+    {
+        var cwd = Path.Combine(_root, "work", "proj-compact-notes");
+        Directory.CreateDirectory(cwd);
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string sessionId;
+        string u2;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd))
+        {
+            sessionId = store.SessionId;
+            var u1 = store.AppendUserMessage("old one");
+            var a1 = store.AppendAssistantMessage("old answer");
+            u2 = store.AppendUserMessage("kept question");
+            store.AppendAssistantMessage("kept answer");
+            store.AppendCompaction(
+                "SUMMARY-WITH-NOTES",
+                tokensBefore: 120,
+                tokensAfter: 50,
+                targetEventIds: [u1, a1],
+                firstKeptEntryId: u2,
+                method: "agent",
+                notes: "NEXT: finish the parser change");
+
+            var docs = ReadLines(store.FilePath);
+            var comp = Assert.Single(docs, d => d.GetProperty("type").GetString() == "compaction");
+            Assert.Equal("agent", comp.GetProperty("method").GetString());
+            Assert.Equal("NEXT: finish the parser change", comp.GetProperty("notes").GetString());
+
+            var raw = store.BuildRawMessages();
+            var summaryText = Assert.Single(raw[0].Parts).ToString();
+            Assert.Contains("SUMMARY-WITH-NOTES", summaryText);
+            Assert.Contains("## Notes for next steps\nNEXT: finish the parser change", summaryText);
+        }
+
+        using var reopened = SessionStore.Open(sessionsRoot, sessionId);
+        Assert.NotNull(reopened);
+        var reopenedText = Assert.Single(reopened!.BuildRawMessages()[0].Parts).ToString();
+        Assert.Contains("## Notes for next steps\nNEXT: finish the parser change", reopenedText);
+        var reopenedCompaction = reopened.Entries.Single(e => e.Type == SessionEventTypes.Compaction);
+        Assert.Equal("NEXT: finish the parser change", reopenedCompaction.Notes);
+    }
+
+    [Fact]
     public async Task Runtime_ManualCompact_WritesFirstKeptEntryIdAndMethod()
     {
         var config = RealAcpHarness.DefaultConfig.Replace(

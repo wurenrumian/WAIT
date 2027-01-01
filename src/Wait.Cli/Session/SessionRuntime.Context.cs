@@ -252,6 +252,30 @@ public sealed partial class SessionRuntime
         return view.ToList();
     }
 
+    /// <summary>
+    /// Appends a trailing ephemeral user message with the estimated context usage so the model can
+    /// decide when to call <c>compact</c> proactively. Not persisted and not part of the usage
+    /// anchor/fingerprint view, keeping prompt-cache prefixes stable.
+    /// </summary>
+    private IReadOnlyList<ChatMessage> AppendContextUsageHint(IReadOnlyList<ChatMessage> view, ResolvedModel model)
+    {
+        if (model.ContextWindow <= 0)
+        {
+            return view;
+        }
+
+        var used = EstimateCurrentContextTokens();
+        var percent = Math.Clamp((int)Math.Round(used * 100.0 / model.ContextWindow), 0, 100);
+        var hint = new ChatMessage(
+            $"context-usage-{_stepCounter}",
+            ChatRole.User,
+            [new TextPart($"<context-usage>{used}/{model.ContextWindow} tokens ({percent}%)</context-usage>")]);
+        var messages = new List<ChatMessage>(view.Count + 1);
+        messages.AddRange(view);
+        messages.Add(hint);
+        return messages;
+    }
+
     private List<ImagePart> PrepareImagesForStorage(IReadOnlyList<ImagePart> images)
     {
         var prepared = _images.Prepare(images, out var warning);

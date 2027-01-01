@@ -50,6 +50,10 @@ public static class SummaryBuilder
     public const string ConversationClose = "</conversation>";
     public const string PreviousSummaryOpen = "<previous-summary>";
     public const string PreviousSummaryClose = "</previous-summary>";
+    public const string PreviousNotesOpen = "<previous-notes>";
+    public const string PreviousNotesClose = "</previous-notes>";
+    public const string SummaryMessagePrefix = "[Conversation summary of earlier turns]\n";
+    public const string NotesSectionHeading = "\n\n## Notes for next steps\n";
     public const string TruncatedMarker = "[truncated]";
     public const string MainInstruction =
         "You are summarizing an earlier part of a conversation so it can be replaced by this summary. Capture goals, decisions, constraints, file paths, commands, tool results and open issues that matter for continuing the work. Be dense and factual, no preamble.";
@@ -414,13 +418,35 @@ public static class SummaryBuilder
         CompactionConfig? config,
         string? focus,
         bool splitTurnPrefix,
-        string? previousSummary)
+        string? previousSummary,
+        IReadOnlyList<string>? keep = null,
+        string? forNext = null,
+        string? previousNotes = null)
     {
         var sb = new StringBuilder();
         sb.Append(splitTurnPrefix ? SplitTurnInstruction : MainInstruction);
         if (!string.IsNullOrWhiteSpace(focus))
         {
             sb.Append(" Focus especially on: ").Append(focus.Trim()).Append('.');
+        }
+
+        if (forNext is not null && !string.IsNullOrWhiteSpace(forNext))
+        {
+            sb.Append(" The assistant will next work on: ").Append(forNext.Trim())
+                .Append(". Weight the summary toward what is needed for that next step.");
+        }
+
+        if (keep is { Count: > 0 })
+        {
+            var items = keep.Where(static item => !string.IsNullOrWhiteSpace(item)).Select(static item => item.Trim()).ToList();
+            if (items.Count > 0)
+            {
+                sb.Append("\n\nFacts that must be preserved verbatim in the summary:");
+                foreach (var item in items)
+                {
+                    sb.Append("\n- ").Append(item);
+                }
+            }
         }
 
         if (config?.CompactionInstructions is { Length: > 0 } extra && !string.IsNullOrWhiteSpace(extra))
@@ -435,7 +461,24 @@ public static class SummaryBuilder
                 .Append(PreviousSummaryClose);
         }
 
+        if (!string.IsNullOrWhiteSpace(previousNotes))
+        {
+            sb.Append("\n\n").Append(PreviousNotesOpen).Append('\n')
+                .Append(previousNotes.Trim()).Append('\n')
+                .Append(PreviousNotesClose);
+        }
+
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Renders the message that replaces compacted history: the summary, optionally followed by
+    /// verbatim handoff notes the agent wrote for its next steps.
+    /// </summary>
+    public static string ComposeCompactionMessageText(string summary, string? notes)
+    {
+        var text = SummaryMessagePrefix + summary;
+        return string.IsNullOrWhiteSpace(notes) ? text : text + NotesSectionHeading + notes.Trim();
     }
 
     /// <summary>

@@ -82,4 +82,6 @@ public interface IToolExecutionSession
     IReadOnlyList<string> GetWrittenToolResultCallIds(int entriesBefore);
 
     Task SendUsageUpdateAsync(bool useEstimate, CancellationToken ct);
+
+    CompactRequestResult RequestCompact(CompactRequestArgs request);
 }

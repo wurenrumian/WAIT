@@ -188,7 +188,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - 独立工具函数：`PermissionEngine.WildcardMatch(pattern, text)`；旧的 `PermissionEngine.GlobMatch`（支持 `**` 路径段）保留为通用路径工具。
 - v0 简化：shell 整串匹配（不拆复合命令）；`allow_always` 仅会话级内存缓存，不持久化为项目规则（后续任务）。
 - `external_directory`：路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）；已接入 `read`/`edit` 工具前置检查（`wait://`、`local://` 不算外部目录）。
-- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch` 保持自动放行；显式 `deny` 规则始终优先；会话级 `allow_always` 缓存仍生效。
+- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch`/`compact` 保持自动放行；显式 `deny` 规则始终优先；会话级 `allow_always` 缓存仍生效。
 
 ### 动作与工具对应
 
@@ -204,6 +204,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 | `code_execute`（CodeMode 外层） | `execute` | `*` |
 | `webfetch` | `webfetch` | URL |
 | `websearch` | `websearch` | 查询串 |
+| `compact`（agent 主动压缩上下文） | `compact` | 空串 |
 | 工作区外路径 | `external_directory` | 完整路径（read/edit 前置检查） |
 
 ### 权限配置示例

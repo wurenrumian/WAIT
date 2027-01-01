@@ -75,6 +75,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             "shell" => $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}",
             "webfetch" => $"webfetch: {TruncateText(GetString(args, "url") ?? call.Name, 80)}",
             "websearch" => $"websearch: {TruncateText(GetString(args, "query") ?? call.Name, 80)}",
+            "compact" => "compact: summarize earlier turns",
             _ => $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}",
         };
         var kind = tool?.PermissionAction switch
@@ -226,6 +227,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                 Cwd = _session.Cwd,
                 LogsDirectory = _session.LogsDirectory,
                 SubToolCaller = ExecuteSubToolFromJsonAsync,
+                RequestCompact = _session.RequestCompact,
             };
             result = await tool.ExecuteAsync(invocation, ct).ConfigureAwait(false);
         }

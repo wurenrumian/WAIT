@@ -314,7 +314,8 @@ public sealed partial class SessionStore : IDisposable
         long tokensAfter,
         IReadOnlyList<string>? targetEventIds = null,
         string? firstKeptEntryId = null,
-        string method = "manual")
+        string method = "manual",
+        string? notes = null)
     {
         ArgumentNullException.ThrowIfNull(summary);
         lock (_gate)
@@ -328,6 +329,7 @@ public sealed partial class SessionStore : IDisposable
             {
                 Type = SessionEventTypes.Compaction,
                 Summary = summary,
+                Notes = string.IsNullOrWhiteSpace(notes) ? null : notes.Trim(),
                 TokensBefore = tokensBefore,
                 TokensAfter = tokensAfter,
                 TargetEventIds = targetEventIds is { Count: > 0 } ? new List<string>(targetEventIds) : null,
@@ -654,6 +656,11 @@ public sealed partial class SessionStore : IDisposable
         WriteParentId(writer, entry.ParentId);
         writer.WriteString("timestamp", FormatIso(entry.Timestamp));
         writer.WriteString("summary", entry.Summary ?? "");
+        if (!string.IsNullOrEmpty(entry.Notes))
+        {
+            writer.WriteString("notes", entry.Notes);
+        }
+
         if (entry.FirstKeptEntryId is null)
         {
             writer.WriteNull("firstKeptEntryId");

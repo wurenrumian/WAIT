@@ -366,6 +366,13 @@ public static partial class SessionAdmin
                     sb.Append("## Compaction (`").Append(entry.Method ?? "manual").Append("`)\n\n");
                     AppendMarkdownText(sb, entry.Summary);
                     sb.Append('\n');
+                    if (!string.IsNullOrWhiteSpace(entry.Notes))
+                    {
+                        sb.Append("### Notes for next steps\n\n");
+                        AppendMarkdownText(sb, entry.Notes);
+                        sb.Append('\n');
+                    }
+
                     break;
                 case SessionEventTypes.Reduction:
                     sb.Append("## Reduction `").Append(entry.Kind ?? "shake").Append("`\n\n");

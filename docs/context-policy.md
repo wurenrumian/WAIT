@@ -2,7 +2,7 @@
 
 来源：omp 文档 `docs/compaction.md`、`docs/settings.md` 与本机 config（727 键）核对；默认值均为 omp 默认。
 
-核心原则：**原始内容永不改写**。所有修剪都记成会话里的 reduction 条目，回放时生效；切到旧分支（如 `/tree`）时缩减自然不生效。溢出物可再被 `read` 读回（`local://N.log`）。
+核心原则：**原始内容永不改写**。所有修剪都记成会话里的 reduction 条目，回放时生效；历史回退/分支切换不在支持范围（未实现会话树），缩减只作用于当前对话。溢出物可再被 `read` 读回（`local://N.log`）。
 
 ## 第 1 层：工具输出进门之前
 
@@ -58,7 +58,7 @@
 1. **工具调用成对合法**：绝不删除带对应 `tool_result` 的 `tool_use`（反之亦然）；修剪只替换 `tool_result` 正文为占位文本或 `local://N.log` 引用。
 2. **思考块安全边界**：Anthropic 启用 extended thinking 时的签名 `thinking`/`redacted_thinking` 块与 OpenAI Responses API 的 encrypted reasoning item，仅允许在**已完成的历史 assistant turn** 上整段剥离，绝不在当前工具循环的未完成 turn 中截断或局部修改。
 
-## 第 5 层：soft compaction（v1，调模型一次）
+## 第 5 层：soft compaction（调模型一次）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -70,6 +70,7 @@
 | 配置指令 | `compactionInstructions`（omp 有） | 摘要提示 |
 | 预摘要 | `compaction.preSummary: true`, `preSummaryAtPercent: 0.8` | turn 结束空闲时达到阈值 80% 即后台摘要缓存；下一轮到阈值直接落 `compaction` 条目（不再调模型），上下文变化则丢弃缓存 |
 | idle compaction | `compaction.auto: true` | 无活跃 turn、距上次模型请求 ≥ 300s 且估算上下文 ≥ `min(window, 200_000)` 时触发一次 `method: "idle"` 压缩（受冷却约束，失败只记 trace；下一轮入口或空闲 ticker 触发） |
+| agent 主动压缩 | 内置工具 `compact` | 模型在上下文约 60%+ 或有任务边界时主动调用：`compact({focus?, keep?, forNext?, notes?})`；工具只登记请求并返回 ack，压缩在**下一模型步开头**（本批工具结果全部落盘后）以 `method: "agent"` 执行，每 turn 最多一次。`keep` 喂给摘要器“必须原样保留”；`forNext` 给摘要加权；`notes` 原样放在摘要消息后（`## Notes for next steps`），下次压缩时作为 `<previous-notes>` 传给摘要器吸收；请求尾部附 `<context-usage>` 临时消息（不入库、不进锚点/指纹），system prompt 的上下文维护段引导模型在 ~60% 或任务边界主动调用；`ask` 模式下 `compact` 动作自动放行 |
 
 - Orca 侧事件：`compaction_update`（开始/结束）与 `compaction_summary_chunk`（摘要流）；回执文本格式见 orca-compat（`compaction failed:`、`tokensBefore/tokensAfter`）。
 
@@ -93,7 +94,7 @@
 - **条目类型**：
   - `message`：`role` 为 `user` / `assistant` / `toolResult`；`content` 为 parts 数组（`text`、`thinking`、`toolCall`、`image`）。`toolResult` 是独立 message（带 `toolCallId`/`toolName`/`isError`），不是 part。assistant 额外带 `api`、`provider`、`model`、`usage`（`input`/`output`/`cacheRead`/`cacheWrite`/`totalTokens`）与 `stopReason`（`stop` / `toolUse` / `aborted` / `length` / `error`）。
   - `model_change`：`{ "model", "effort" }`；`title_change`：`{ "title", "source":"auto"|"user" }`；`model_usage`：侧调用审计（`purpose`、`model`、`usage`、`durationMs`），重建对话时忽略。
-  - `compaction`：`{ "summary", "firstKeptEntryId", "targetEventIds", "tokensBefore", "tokensAfter", "method":"manual"|"auto"|"pre-summary"|"idle"|"overflow" }`；历史视图 = 摘要消息 + 从 `firstKeptEntryId` 起的保留尾部。
+  - `compaction`：`{ "summary", "notes"?, "firstKeptEntryId", "targetEventIds", "tokensBefore", "tokensAfter", "method":"manual"|"auto"|"pre-summary"|"idle"|"overflow"|"agent" }`；历史视图 = 摘要消息（+ 可选 `## Notes for next steps` 原文）+ 从 `firstKeptEntryId` 起的保留尾部。
   - `reduction`：`kind`/`targetEventIds`/`replacementText`/`replacementRef`/`dropPartKinds`/`tokensBefore`/`tokensAfter`；回放时按序重写当前窗口。
 - **图片外置**：`image` part 只存 `mimeType`/`blob`（sha256）/`bytes`，字节存于 `<sessionDir>/blobs/<sha256>`（内容寻址、写一次、同内容去重）；加载消息时按 sha256 读回。
 - **容错**：未知 `type`、坏 JSON / 半行跳过并记入 `LoadWarnings`；文末缺换行时追加前自动补 `\n`。

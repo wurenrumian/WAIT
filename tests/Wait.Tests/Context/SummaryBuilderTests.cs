@@ -268,4 +268,43 @@ public sealed class SummaryBuilderTests
         Assert.Equal(0, SummaryBuilder.EstimateCarriedTokens(null));
         Assert.True(SummaryBuilder.EstimateCarriedTokens("OLD-SUMMARY") > 0);
     }
+
+    [Fact]
+    public void BuildSummarySystemPrompt_EmbedsAgentGuidanceAndPreviousNotes()
+    {
+        var prompt = SummaryBuilder.BuildSummarySystemPrompt(
+            null,
+            "parser rewrite",
+            splitTurnPrefix: false,
+            previousSummary: "OLD-SUMMARY",
+            keep: ["User wants no new dependencies", "  "],
+            forNext: "add the regression test",
+            previousNotes: "NEXT: run dotnet test");
+
+        Assert.Contains("Focus especially on: parser rewrite.", prompt);
+        Assert.Contains("The assistant will next work on: add the regression test.", prompt);
+        Assert.Contains("Facts that must be preserved verbatim in the summary:\n- User wants no new dependencies", prompt);
+        Assert.DoesNotContain("\n-   ", prompt);
+        Assert.Contains("<previous-summary>\nOLD-SUMMARY\n</previous-summary>", prompt);
+        Assert.Contains("<previous-notes>\nNEXT: run dotnet test\n</previous-notes>", prompt);
+
+        var plain = SummaryBuilder.BuildSummarySystemPrompt(null, null, splitTurnPrefix: false, previousSummary: null);
+        Assert.DoesNotContain("<previous-notes>", plain);
+        Assert.DoesNotContain("Facts that must be preserved", plain);
+        Assert.DoesNotContain("will next work on", plain);
+    }
+
+    [Fact]
+    public void ComposeCompactionMessageText_AppendsNotesOnlyWhenPresent()
+    {
+        Assert.Equal(
+            "[Conversation summary of earlier turns]\nS",
+            SummaryBuilder.ComposeCompactionMessageText("S", null));
+        Assert.Equal(
+            "[Conversation summary of earlier turns]\nS",
+            SummaryBuilder.ComposeCompactionMessageText("S", "  "));
+        Assert.Equal(
+            "[Conversation summary of earlier turns]\nS\n\n## Notes for next steps\nNEXT: run tests",
+            SummaryBuilder.ComposeCompactionMessageText("S", "  NEXT: run tests  "));
+    }
 }

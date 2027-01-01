@@ -63,6 +63,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     private long _lastCacheWriteTokens;
     private long _toolsEstimateTokens = -1;
     private int _stepCounter;
+    private CompactionOptions? _pendingAgentCompaction;
+    private bool _agentCompactionRequested;
     private readonly ConcurrentDictionary<string, string> _pendingToolCalls = new(StringComparer.Ordinal);
     private int _disposed;
     private int _disposeStarted;
@@ -87,7 +89,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     /// <summary>Ask mode forces approval for every mutating/executing tool while read/search/fetch stay auto-allowed.</summary>
     private bool ForceAsk(string action) =>
         ModeId == SessionModes.Ask &&
-        action is not ("read" or "glob" or "grep" or "mcp_search" or "webfetch" or "websearch");
+        action is not ("read" or "glob" or "grep" or "mcp_search" or "webfetch" or "websearch" or "compact");
     public string Cwd { get; }
     public string SessionDirectory => _store.SessionDirectory;
     public string? ModelId => _modelId;
@@ -581,14 +583,33 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         var provider = _svc.Catalog.ProviderFor(model)
             ?? throw _svc.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
         var specs = _registry.ToSpecs();
+        _pendingAgentCompaction = null;
+        _agentCompactionRequested = false;
 
         for (var step = 0; step < MaxToolSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
             _stepCounter++;
 
+            var agentCompacted = false;
+            if (_pendingAgentCompaction is { } pending)
+            {
+                _pendingAgentCompaction = null;
+                var pendingOutcome = await _compaction.CompactAsync(CompactionTrigger.Agent, pending, ct).ConfigureAwait(false);
+                agentCompacted = pendingOutcome.Applied;
+                _svc.Trace.Log(
+                    "context",
+                    $"agent compaction: applied={pendingOutcome.Applied}"
+                    + (pendingOutcome.Error is { Length: > 0 } pendingError ? $" ({pendingError})" : string.Empty));
+                if (agentCompacted)
+                {
+                    model = _model!;
+                    provider = _svc.Catalog.ProviderFor(model)!;
+                }
+            }
+
             var stepFingerprints = await _compaction.MaybeAutoReduceAsync(_context, ct).ConfigureAwait(false);
-            if (await _compaction.TryAutoCompactAsync(model, ct).ConfigureAwait(false))
+            if (!agentCompacted && await _compaction.TryAutoCompactAsync(model, ct).ConfigureAwait(false))
             {
                 // Re-read model/provider after compaction (no changes, just clarity).
                 model = _model!;
@@ -629,7 +650,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                     model,
                     provider,
                     _systemPrompt,
-                    view,
+                    AppendContextUsageHint(view, model),
                     specs,
                     SessionId,
                     _effort,

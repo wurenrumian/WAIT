@@ -1,5 +1,6 @@
 using Wait.Cli.Context;
 using Wait.Cli.Providers;
+using Wait.Cli.Tools;
 
 namespace Wait.Cli.Session;
 
@@ -63,6 +64,32 @@ public sealed partial class SessionRuntime
 
     Task IToolExecutionSession.SendUsageUpdateAsync(bool useEstimate, CancellationToken ct) =>
         SendUsageUpdateAsync(ct, useEstimate);
+
+    CompactRequestResult IToolExecutionSession.RequestCompact(CompactRequestArgs request)
+    {
+        if (_agentCompactionRequested)
+        {
+            return new CompactRequestResult(false, "Compaction was already requested in this turn; continue with the current context.");
+        }
+
+        if (_model is null)
+        {
+            return new CompactRequestResult(false, "No model is selected; cannot compact.");
+        }
+
+        _agentCompactionRequested = true;
+        _pendingAgentCompaction = new CompactionOptions(
+            Focus: string.IsNullOrWhiteSpace(request.Focus) ? null : request.Focus.Trim(),
+            Keep: request.Keep is { Count: > 0 } ? request.Keep : null,
+            ForNext: string.IsNullOrWhiteSpace(request.ForNext) ? null : request.ForNext.Trim(),
+            Notes: string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim());
+        var notesHint = _pendingAgentCompaction.Notes is not null
+            ? " Your notes will be preserved verbatim after the summary."
+            : string.Empty;
+        return new CompactRequestResult(
+            true,
+            "Compaction requested: earlier turns will be summarized before your next model step; recent messages stay intact." + notesHint);
+    }
 
     private static PendingToolCall EnsureCall(List<PendingToolCall> calls, int index)
     {

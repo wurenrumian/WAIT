@@ -103,6 +103,9 @@ public sealed class ToolExecutionPipelineTests : IDisposable
             UsageUpdates.Add(useEstimate);
             return Task.CompletedTask;
         }
+
+        public CompactRequestResult RequestCompact(CompactRequestArgs request) =>
+            new(true, "Compaction requested.");
     }
 
     private sealed class FakeTool : ITool

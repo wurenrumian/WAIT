@@ -56,6 +56,7 @@ tags: [feature-matrix, roadmap]
 | 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
+| `compact`（agent 主动请求压缩：`focus`/`keep`/`forNext`/`notes`） | ✅ | 工具只登记请求，下一模型步开头以 `method:"agent"` 执行；`notes` 原样保留在摘要后并可被下次压缩吸收；每 turn 一次 | T-0045 |
 | `todo` 工具 / 后台 task 工具 / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉）；网络工具只做 `webfetch`/`websearch` | — |
 | `wait://session/*` 只读会话选择器 | ✅ | read/grep 读取渲染 transcript（offset/limit/literal/caseSensitive/context/limit），权限 resource 保持原始 URI | T-0029 |
 
@@ -68,6 +69,7 @@ tags: [feature-matrix, roadmap]
 | L3/L4 `CacheAwareGate` + `ReductionPlanner`（append-only reduction、thinking/tool 输出/图片/elide） | ✅ | | T-0011 |
 | Token 估算（ASCII/非 ASCII 启发式 + framing + provider usage 锚定） | ✅ | `Context/ContextTokenEstimator.cs`；compaction/reduction/system 变化失效回退 | T-0011/T-0025 |
 | 自动阈值压缩 + 手动 `/compact [focus]` + `keepRecentTokens` | ✅ | | T-0014 |
+| agent 主动 `compact` 工具 + 每次请求尾部 `<context-usage>` 提示 + 触发指引 | ✅ | 与手动/自动共用同一压缩管线；`method:"agent"`；`focus`/`keep`/`forNext` 进入摘要提示，`notes` 原样保留在摘要消息后 | T-0045 |
 | 后台预摘要（80% 预警、下轮零模型接入） | ✅ | | T-0014 |
 | 压缩切点不拆 `tool_use`/`tool_result` + split-turn 双摘要 + 落盘前配对校验 | ✅ | `Context/CompactionPlanner.cs`；切点/配对/回退测试 | T-0022 |
 | 溢出/length 恢复、压缩进度门与冷却、摘要分窗折叠/`<previous-summary>`/输出上限、`<files>` 段 | ✅ | `Context/SummaryBuilder.cs` + `SessionRuntime` 恢复路径 | T-0026 |

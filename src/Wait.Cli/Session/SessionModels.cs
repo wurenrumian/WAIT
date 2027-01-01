@@ -136,6 +136,7 @@ public sealed class SessionLogEntry
 
     // compaction
     public string? Summary { get; set; }
+    public string? Notes { get; set; }
     public string? FirstKeptEntryId { get; set; }
     public string? Method { get; set; }
     public List<string>? TargetEventIds { get; set; }

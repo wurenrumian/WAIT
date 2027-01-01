@@ -151,6 +151,19 @@ public sealed class ToolSchemaAlignmentTests
     }
 
     [Fact]
+    public void Compact_SchemaHasGuidanceParametersWithoutRequiredFields()
+    {
+        using var h = new ToolHarness();
+        var schema = Schema(h, "compact");
+
+        Assert.Equal(new[] { "focus", "forNext", "keep", "notes" }, PropertyNames(schema));
+        Assert.False(schema.TryGetProperty("required", out var required) && required.GetArrayLength() > 0);
+        Assert.Equal("array", schema.GetProperty("properties").GetProperty("keep").GetProperty("type").GetString());
+        Assert.True(h.Registry.TryGet("compact", out var tool));
+        Assert.Equal("compact", tool.PermissionAction);
+    }
+
+    [Fact]
     public void ToolOutputConfig_DefaultsAlignWithOpenCode()
     {
         var output = new ToolOutputConfig();

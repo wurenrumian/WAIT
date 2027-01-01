@@ -26,6 +26,8 @@ public static class BuiltinTools
         {
             registry.Register(new WebSearchTool(config));
         }
+
+        registry.Register(new CompactTool());
     }
 
     public static ShellPlan ResolveShell(WaitConfig config)

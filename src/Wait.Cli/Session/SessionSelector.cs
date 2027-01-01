@@ -251,6 +251,11 @@ public static class SessionSelector
         }
 
         AppendText(sb, entry.Summary);
+        if (!string.IsNullOrWhiteSpace(entry.Notes))
+        {
+            sb.Append("\n### notes for next steps\n");
+            AppendText(sb, entry.Notes);
+        }
     }
 
     private static void AppendReduction(StringBuilder sb, SessionLogEntry entry)
