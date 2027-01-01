@@ -24,7 +24,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     private static readonly TimeSpan IdleTickInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LockHeartbeatInterval = TimeSpan.FromSeconds(15);
 
-    private int MaxToolSteps => Math.Max(1, _svc.Config.Runtime?.MaxToolSteps ?? RuntimeConfig.DefaultMaxToolSteps);
+    private int MaxToolSteps => Math.Max(0, _svc.Config.Runtime?.MaxToolSteps ?? RuntimeConfig.DefaultMaxToolSteps);
     private int MaxRequestImages => Math.Max(0, _svc.Config.Runtime?.MaxRequestImages ?? RuntimeConfig.DefaultMaxRequestImages);
     private int MaxIncompleteRecoveries => Math.Max(0, _svc.Config.Runtime?.IncompleteRecoveries ?? RuntimeConfig.DefaultIncompleteRecoveries);
 
@@ -731,7 +731,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         _pendingAgentCompaction = null;
         _agentCompactionRequested = false;
 
-        for (var step = 0; step < MaxToolSteps; step++)
+        var maxSteps = MaxToolSteps;
+        for (var step = 0; maxSteps <= 0 || step < maxSteps; step++)
         {
             ct.ThrowIfCancellationRequested();
             _stepCounter++;

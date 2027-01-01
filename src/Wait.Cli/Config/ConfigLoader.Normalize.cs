@@ -548,7 +548,7 @@ public static partial class ConfigLoader
 
     private static void NormalizeRuntime(Dictionary<string, object?> runtime, string path, List<string> warnings)
     {
-        NormalizeRangedLong(runtime, "maxToolSteps", "runtime.maxToolSteps", path, warnings, 1, 10000);
+        NormalizeRangedLong(runtime, "maxToolSteps", "runtime.maxToolSteps", path, warnings, 0, int.MaxValue);
         NormalizeRangedLong(runtime, "maxRequestImages", "runtime.maxRequestImages", path, warnings, 0, 1000);
         NormalizeRangedLong(runtime, "incompleteRecoveries", "runtime.incompleteRecoveries", path, warnings, 0, 100);
         NormalizeRangedLong(runtime, "shutdownTimeoutMs", "runtime.shutdownTimeoutMs", path, warnings, 100, 60000);

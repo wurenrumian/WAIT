@@ -393,7 +393,7 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
     }
   },
   "runtime": {
-    "maxToolSteps": 50,               // 单 turn 工具循环步数上限（1..10000）
+    "maxToolSteps": 0,                // 单 turn 工具循环步数上限（0 = 不限制）
     "maxRequestImages": 8,            // 单请求图片上限（超出逐出）
     "incompleteRecoveries": 3,        // 模型空/未完成响应后的压缩重试次数
     "shutdownTimeoutMs": 3000         // 有界优雅关闭预算（100..60000）
@@ -415,7 +415,7 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
 | `context.reduction.minSavingTokens` | `8000` | 同时用于 `CacheAwareGate`（计划节省/最近一次节省低于它则不为自动缩减打断缓存）与 `ReductionPlanner` 的自动计划总节省门槛 |
 | `context.reduction.protectRecentTokens` | `40000` | `PlanAuto`/`ComputeAutoPlan` 保护最近 N token；`/shake` 仍用命令参数（默认 20000，`16k`/`4k`） |
 | `context.reduction.cacheTtlSeconds` | `300` | `CacheAwareGate` 的冷缓存 TTL；0 表示上次请求立即视为冷 |
-| `runtime.maxToolSteps` | `50` | 单 turn 模型↔工具循环上限，超过后结束本 turn |
+| `runtime.maxToolSteps` | `0`（不限制） | 单 turn 模型↔工具循环上限；`0` 不封顶（长任务可一直跑），正数超过后追加 `[Stopped: maximum tool steps reached.]` 并以 `max_turn_requests` 结束本 turn |
 | `runtime.maxRequestImages` | `8` | 单请求图片计数（含 tool_result 图片）超过时逐出最旧图片并写 reduction |
 | `runtime.incompleteRecoveries` | `3` | 空/未完成响应触发的压缩重试上限，超过报错 |
 | `runtime.shutdownTimeoutMs` | `3000` | ACP 有界关闭、`SessionManager.DisposeAsync` 的等待预算（≤ 该值收敛） |

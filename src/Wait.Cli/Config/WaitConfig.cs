@@ -346,7 +346,8 @@ public sealed class ReductionConfig
 /// <summary>wait extension: runtime bounds (<c>runtime.*</c>).</summary>
 public sealed class RuntimeConfig
 {
-    public const int DefaultMaxToolSteps = 50;
+    /// <summary>0 = unlimited; a positive value caps model↔tool loop steps in one turn.</summary>
+    public const int DefaultMaxToolSteps = 0;
     public const int DefaultMaxRequestImages = 8;
     public const int DefaultIncompleteRecoveries = 3;
     public const int DefaultShutdownTimeoutMs = 3000;

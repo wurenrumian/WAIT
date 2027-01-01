@@ -265,7 +265,7 @@ public static partial class ConfigLoader
               "type": "object",
               "description": "wait extension: runtime bounds",
               "properties": {
-                "maxToolSteps": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 50, "description": "Maximum model-tool loop steps in one turn" },
+                "maxToolSteps": { "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 0, "description": "Maximum model-tool loop steps in one turn; 0 = unlimited, a positive value caps the loop" },
                 "maxRequestImages": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 8, "description": "Maximum images attached to one model request; images beyond it are evicted" },
                 "incompleteRecoveries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "Compaction retries after an empty/incomplete model response" },
                 "shutdownTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 3000, "description": "Graceful shutdown budget in milliseconds" }

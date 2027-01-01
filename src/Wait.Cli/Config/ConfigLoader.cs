@@ -658,9 +658,9 @@ public static partial class ConfigLoader
         }
 
         cfg.Runtime ??= new RuntimeConfig();
-        if (cfg.Runtime.MaxToolSteps < 1)
+        if (cfg.Runtime.MaxToolSteps < 0)
         {
-            cfg.Runtime.MaxToolSteps = RuntimeConfig.DefaultMaxToolSteps;
+            cfg.Runtime.MaxToolSteps = 0;
         }
 
         if (cfg.Runtime.MaxRequestImages < 0)

@@ -703,7 +703,7 @@ public sealed class ConfigLoaderTests
             {
               "compaction": { "agentCompactMinRatio": 5, "cooldownSteps": -4, "idle": { "thresholdTokens": -1, "afterSeconds": -2 }, "summaryMaxTokens": 0 },
               "context": { "reduction": { "minSavingTokens": -9 } },
-              "runtime": { "maxToolSteps": 0, "maxRequestImages": -1, "incompleteRecoveries": -1, "shutdownTimeoutMs": 50 },
+              "runtime": { "maxToolSteps": -5, "maxRequestImages": -1, "incompleteRecoveries": -1, "shutdownTimeoutMs": 50 },
               "retry": { "attempts": 99, "maxDelayMs": -5 }
             }
             """);
@@ -716,7 +716,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(0, result.Config.Compaction.IdleAfterSeconds);
         Assert.Equal(1, result.Config.Compaction.SummaryMaxTokens);
         Assert.Equal(0, result.Config.Context!.Reduction!.MinSavingTokens);
-        Assert.Equal(1, result.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(0, result.Config.Runtime!.MaxToolSteps);
         Assert.Equal(0, result.Config.Runtime.MaxRequestImages);
         Assert.Equal(0, result.Config.Runtime.IncompleteRecoveries);
         Assert.Equal(100, result.Config.Runtime.ShutdownTimeoutMs);
@@ -742,7 +742,7 @@ public sealed class ConfigLoaderTests
         Assert.Contains(invalid.Warnings, w => w.Contains("invalid context.reduction.cacheTtlSeconds", StringComparison.Ordinal));
         Assert.Equal(3, invalid.Config.Compaction!.CooldownSteps);
         Assert.Equal(200_000, invalid.Config.Compaction.IdleThresholdTokens);
-        Assert.Equal(50, invalid.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(0, invalid.Config.Runtime!.MaxToolSteps);
         Assert.Equal(3, invalid.Config.Retry!.Attempts);
         Assert.Equal(300, invalid.Config.Context!.Reduction!.CacheTtlSeconds);
     }

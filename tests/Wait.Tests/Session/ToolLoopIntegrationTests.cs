@@ -374,6 +374,54 @@ public sealed class ToolLoopIntegrationTests
     }
 
     [Fact]
+    public async Task ToolLoop_DefaultMaxToolSteps_IsUnlimited()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        const int steps = 60;
+        for (var i = 0; i < steps; i++)
+        {
+            h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+                $"call_{i}", "write", JsonSerializer.Serialize(new { path = $"f{i}.txt", content = $"n{i}" })));
+        }
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Done after many steps."));
+
+        await h.SendAsync(PromptJson(7, sid, "write many files"));
+        var res = await h.ReadPromptResultAsync(7);
+
+        Assert.Equal("Done after many steps.", res.Text);
+        Assert.Equal("end_turn", res.StopReason);
+        Assert.DoesNotContain("maximum tool steps reached", res.Text, StringComparison.Ordinal);
+        Assert.Equal(steps + 1, h.ModelServer.Requests.Count);
+        Assert.True(File.Exists(Path.Combine(h.WorkDirectory, $"f{steps - 1}.txt")));
+    }
+
+    [Fact]
+    public async Task ToolLoop_ExplicitMaxToolSteps_CapsAndReportsStopReason()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"runtime\": { \"maxToolSteps\": 2 }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_a", "write", JsonSerializer.Serialize(new { path = "a.txt", content = "a" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_b", "write", JsonSerializer.Serialize(new { path = "b.txt", content = "b" })));
+
+        await h.SendAsync(PromptJson(8, sid, "keep writing"));
+        var res = await h.ReadPromptResultAsync(8);
+
+        Assert.Equal("max_turn_requests", res.StopReason);
+        Assert.Contains("maximum tool steps reached", res.Text, StringComparison.Ordinal);
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+        Assert.True(File.Exists(Path.Combine(h.WorkDirectory, "b.txt")));
+    }
+
+    [Fact]
     public async Task ManualCompact_SummarizesOlderTurns_AndNextRequestCarriesSummary()
     {
         var config = RealAcpHarness.DefaultConfig.Replace(
