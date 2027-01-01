@@ -10,7 +10,7 @@ only extension surface, and a small memory budget.
 - Binary: `w8` (`w8 acp` runs the ACP stdio server; also `config`, `doctor`, `memory`, `bench` subcommands)
 - Config: `~/.config/wait/config.jsonc` (OpenCode-shaped: JSONC, `$schema`,
   `permissions`, `mcp.servers`, …)
-- Orca integration: register as a custom ACP agent (`command=w8.exe`, `args=["acp"]`);
+- Orca integration: register as a custom ACP agent (`command=D:\Project\WAIT\out\win-x64\w8.exe` — absolute path to `w8.exe`, `args=["acp"]`);
   the legacy omp shell path is retired
 - Other entry points: local HTTP/SSE mode (`w8 serve`) is planned for later; no TUI, no GUI, no MCP server wrapper
 - Integrations: Magpie community agent plugin in [`integrations/magpie-agent-wait`](./integrations/magpie-agent-wait/README.md)

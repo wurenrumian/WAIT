@@ -98,7 +98,7 @@
 
 - **主入口：ACP over stdio（`w8 acp`）**——NDJSON JSON-RPC 2.0，Orca 与任意 ACP 客户端均可直接拉起；核心逻辑与协议无关，全部在 `SessionManager`/`SessionRuntime` 里。
 - **Orca 接入**：
-  - Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=w8.exe`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
+  - Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=<w8.exe 绝对路径>`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
   - 方言实现：`Dialect/OrcaAcpDialect.cs`。不再提供 omp 借壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、`_meta.steering` / `_session/steering` 或 `planEndsReply` 等分支；`~/.omp/agent` 仅作为 Magpie 模型/MCP 配置的只读兼容输入保留。
 - **可选入口（不提供 TUI/GUI；MCP 套壳明确不做）**：
   - 本机 HTTP/SSE 入口（`w8 serve`，后续实现）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。

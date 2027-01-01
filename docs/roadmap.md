@@ -7,7 +7,7 @@
 ## M0 — 冒烟与 ACP 骨架（已完成）
 
 - `w8 acp`：全双工异步 NDJSON JSON-RPC 2.0；`initialize`（`protocolVersion: 1`、`mcpCapabilities: { http: true }`）、`session/new`（`models`/`modes`）、`session/prompt`、`session/cancel`、`session/set_model`、`session/set_mode`、`session/load`、反向 `session/request_permission`；`--version` 输出 `1.0.0`。
-- 接入只走 Orca「自定义 ACP agent」（`customAcpAgents`: `command=w8.exe`, `args=["acp"]`，通用 ACP 方言）；omp 借壳已退役（T-0028 清理）。
+- 接入只走 Orca「自定义 ACP agent」（`customAcpAgents`: `command=<w8.exe 绝对路径>`, `args=["acp"]`，通用 ACP 方言）；omp 借壳已退役（T-0028 清理）。
 - 已验证：NativeAOT 发布、`w8 acp` 与本机 Magpie 网关的真实流式对话、取消、权限/压缩/usage 事件。Orca UI 实机验收待 T-0001。
 
 ## M1 — 配置、多协议模型客户端、会话骨架（已完成）
@@ -42,8 +42,8 @@
 
 ## 后续
 
-- **T-0001** Orca 实机联调与黄金帧固化（注册 `w8.exe acp`，走通普通对话、`session/set_model`、`session/load`、权限弹窗、Cancel、`/context`；抓脱敏 fixture）。
-- **T-0019** 仓库基线：`LICENSE`（许可证类型待用户决定）、git remote、CI。
+- **T-0001** Orca 实机联调与黄金帧固化（`command` 填 `w8.exe` 的绝对路径 + `args=["acp"]`，走通普通对话、`session/set_model`、`session/load`、权限弹窗、Cancel、`/context`；抓脱敏 fixture）。
+- **T-0019** 仓库基线：MIT `LICENSE` 已加（2027-01-01）；待办：git remote、CI、npm 发布。
 - **T-0020** `w8 serve`：本机 HTTP/SSE 入口（`POST /rpc` + `GET /events`，loopback + bearer；方案见 `tmp/docs/plans/network-entry-points.md`）。
 - **T-0016** v1：linux-x64 / osx-arm64 原语（setsid/killpg、flock、图片编解码）、`StandardAcpDialect`、ACP Registry 打包。
 - **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library`（指令/skills 根）与 `own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
