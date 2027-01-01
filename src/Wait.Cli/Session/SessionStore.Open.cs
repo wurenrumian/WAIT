@@ -217,6 +217,22 @@ public sealed partial class SessionStore : IDisposable
         return null;
     }
 
+    /// <summary>
+    /// Permanently deletes the session log for <paramref name="sessionId"/> (the shared cwd
+    /// directory, logs and blobs are left alone). Returns true when a session file was removed.
+    /// </summary>
+    public static bool DeleteSessionFile(string rootDir, string sessionId)
+    {
+        var file = FindSessionFile(rootDir, sessionId);
+        if (file is null)
+        {
+            return false;
+        }
+
+        File.Delete(file);
+        return true;
+    }
+
     /// <summary>Directory containing the session file, or null when the session does not exist.</summary>
     public static string? GetSessionDirectory(string rootDir, string sessionId)
     {

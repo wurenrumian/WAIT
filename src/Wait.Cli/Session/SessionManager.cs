@@ -93,6 +93,10 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
                 return await HandleSetModeAsync(parameters, ct).ConfigureAwait(false);
             case "session/load":
                 return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
+            case "session/close":
+                return await HandleSessionCloseAsync(parameters, ct).ConfigureAwait(false);
+            case "session/delete":
+                return await HandleSessionDeleteAsync(parameters, ct).ConfigureAwait(false);
             default:
                 throw new JsonRpcException(-32601, $"Method not found: {method}");
         }
@@ -144,7 +148,11 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             AgentInfo: new AcpAgentInfo("wait", _dialect.AdvertisedVersion),
             AgentCapabilities: new AcpAgentCapabilities(
                 LoadSession: _svc is not null,
-                McpCapabilities: new AcpMcpCapabilities(Http: true, Sse: false)));
+                McpCapabilities: new AcpMcpCapabilities(Http: true, Sse: false),
+                PromptCapabilities: new AcpPromptCapabilities(Image: true),
+                SessionCapabilities: new AcpSessionCapabilities(
+                    Delete: new AcpSessionCapability(),
+                    Close: new AcpSessionCapability())));
 
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.InitializeResponse);
     }
@@ -303,6 +311,44 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             runtime.EndTurn(turnCts);
             pending.Completion.TrySetResult();
         }
+    }
+
+    private async Task<JsonElement> HandleSessionCloseAsync(JsonElement? parameters, CancellationToken ct)
+    {
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionCloseParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/close params.");
+        if (string.IsNullOrWhiteSpace(req.SessionId))
+        {
+            throw new JsonRpcException(-32602, "Invalid session/close params.");
+        }
+
+        if (_runtimes.TryRemove(req.SessionId, out var runtime))
+        {
+            await DisposeRuntimeSafeAsync(runtime, "normal", "normal").ConfigureAwait(false);
+            _trace.Log("session", $"session/close id={req.SessionId}");
+        }
+
+        return AcpJsonContext.ToElement(new SessionCloseResponse(), AcpJsonContext.Default.SessionCloseResponse);
+    }
+
+    private async Task<JsonElement> HandleSessionDeleteAsync(JsonElement? parameters, CancellationToken ct)
+    {
+        var req = parameters?.Deserialize(AcpJsonContext.Default.SessionDeleteParams)
+            ?? throw new JsonRpcException(-32602, "Invalid session/delete params.");
+        if (!SessionStore.IsValidSessionId(req.SessionId))
+        {
+            throw new JsonRpcException(-32602, "Invalid session/delete params.");
+        }
+
+        if (_runtimes.TryRemove(req.SessionId, out var runtime))
+        {
+            await DisposeRuntimeSafeAsync(runtime, "deleted", "normal").ConfigureAwait(false);
+        }
+
+        var root = SessionStore.ResolveRoot(_svc!.SessionRootOverride);
+        var deleted = SessionStore.DeleteSessionFile(root, req.SessionId);
+        _trace.Log("session", $"session/delete id={req.SessionId} deleted={deleted}");
+        return AcpJsonContext.ToElement(new SessionDeleteResponse(), AcpJsonContext.Default.SessionDeleteResponse);
     }
 
     private async Task<JsonElement> HandleSetModeAsync(JsonElement? parameters, CancellationToken ct)

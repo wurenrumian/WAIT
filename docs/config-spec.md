@@ -102,7 +102,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 
 - `skills.paths` 归一化为 `WaitConfig.Skills`（有效 roots）；`disable`/`enabled`/per-skill 覆盖保存于 `WaitConfig.SkillsOptions`；`disable: true` 时有效 `Skills` 为空，原始路径保存在 `SkillsOptions.Paths`。
 - 默认 roots：未配置 `skills.paths` 且未 disable 时，ConfigLoader 追加**存在的** `~/.agents/skills`（omp/Orca 约定）、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`；显式 `paths` 覆盖默认。
-- 调用：`/skill:<name> [args]` 展开 `SKILL.md` 正文 + `[Skill directory: <dir>]` 说明 + `User: <args>` 进 prompt（展开文本写入会话日志，重放不丢失）；未知技能本地回 `Unknown skill: <name>`、不调用模型。技能同时以 `skill:<name>` 广告到 ACP `available_commands_update`，带 `input.hint:"[arguments]"` 与 `_meta:{scope:"user"|"repo", path:<SKILL.md 绝对路径>}`：Orca 将其识别为一等 skill（菜单选择后插入命令可继续补参数，不立刻发送）；会话自动标题取原始用户输入而非展开正文。
+- 调用：`/skill:<name> [args]` 展开 `SKILL.md` 正文 + `[Skill directory: <dir>]` 说明 + `User: <args>` 进 prompt（展开文本写入会话日志，重放不丢失）；未知技能本地回 `Unknown skill: <name>`、不调用模型。技能同时以 `skill:<name>` 广告到 ACP `available_commands_update`，带 `input.hint:"[arguments]"` 与 `_meta:{scope:"user"|"repo", path:<SKILL.md 绝对路径>}`；当前 Orca 自定义 ACP 方言不读 `_meta` 判定 skill，菜单选中后的插入/直发行为以实机为准；会话自动标题取原始用户输入而非展开正文。
 - `SkillLoader.DiscoverFromConfig(config)` / `Discover(roots, options)` 应用 disable/enabled/条目过滤；旧一参 `Discover(roots)` 保持原行为（不应用开关）。
 - 旧 `skills: string[]` 目录数组保留（warning）。
 

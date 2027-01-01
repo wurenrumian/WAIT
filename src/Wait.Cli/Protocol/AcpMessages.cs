@@ -33,9 +33,20 @@ public sealed record AcpMcpCapabilities(
     bool Http = true,
     bool Sse = false);
 
+public sealed record AcpPromptCapabilities(
+    bool Image = false);
+
+public sealed record AcpSessionCapability;
+
+public sealed record AcpSessionCapabilities(
+    AcpSessionCapability? Delete = null,
+    AcpSessionCapability? Close = null);
+
 public sealed record AcpAgentCapabilities(
     bool LoadSession = false,
-    AcpMcpCapabilities? McpCapabilities = null);
+    AcpMcpCapabilities? McpCapabilities = null,
+    AcpPromptCapabilities? PromptCapabilities = null,
+    AcpSessionCapabilities? SessionCapabilities = null);
 
 public sealed record InitializeParams(
     int ProtocolVersion,
@@ -139,6 +150,16 @@ public sealed record SessionSetModeParams(
     string ModeId);
 
 public sealed record SessionSetModeResponse;
+
+public sealed record SessionDeleteParams(
+    string SessionId);
+
+public sealed record SessionDeleteResponse;
+
+public sealed record SessionCloseParams(
+    string SessionId);
+
+public sealed record SessionCloseResponse;
 
 public sealed record AcpToolLocation(
     string Path,

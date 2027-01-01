@@ -12,7 +12,7 @@ tags: [feature-matrix, roadmap]
 | 特性 | 状态 | 说明 | 任务 |
 |---|---|---|---|
 | ACP over stdio（JSON-RPC 全双工 NDJSON，NativeAOT） | ✅ | `w8 acp` | T-0001 |
-| `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` | ✅ | Orca 方言已适配 | T-0001 |
+| `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` / `session/close` / `session/delete` | ✅ | Orca 方言已适配；`initialize` 广告 `promptCapabilities.image` 与 `sessionCapabilities.delete/close`；`session/delete` 删除会话日志（供 Orca 无会话时的 `/` 命令探测/模型列表探测清理临时会话），`session/close` 释放运行时但保留会话可再 `session/load` | T-0001/T-0054/T-0055 |
 | `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always`；`allow_always` 按 (action, tool) 持久化到项目 `.wait/always-allow.json` | T-0010/T-0050 |
 | ACP 模式 `full`（默认）/ `ask`（`session/set_mode` + `current_mode_update`；ask 对 edit/shell/execute/MCP/external_directory 强制审批） | ✅ | `read/glob/grep/mcp_search/webfetch/websearch` 在 ask 自动放行；显式 deny 优先；load 默认 full | T-0038 |
 | Orca 自定义 ACP agent 注册（`customAcpAgents`，不再借壳 omp） | 🟡 | 服务端 schema 已确认；实机注册/黄金帧待验证 | T-0001 |
@@ -53,7 +53,7 @@ tags: [feature-matrix, roadmap]
 | MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
-| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（带 `input.hint` 与 `_meta{scope,path}`，Orca 作为 skill 插入可编辑）与自定义命令；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；标题取原始输入；`command.agent/model/subtask` 仅元数据 | T-0018/T-0053/T-0054 |
+| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（带 `input.hint:"[arguments]"` 与 `_meta{scope,path}`）与自定义命令；当前 Orca 自定义 ACP 方言不按 `_meta` 判定 skill，菜单选中后插入/直发行为待实机复核；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；标题取原始输入；`command.agent/model/subtask` 仅元数据 | T-0018/T-0053/T-0054/T-0055 |
 | 系统提示（模板化渲染 + cwd/shell/工具说明/技能/命令/MCP/内部 URL；指令文件用户全局 → 项目祖先 `AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md` → `instructions`，`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；尾部 `<project-context>` 块） | ✅ | 对齐 omp 机制（T-0043）；内容按 w8 工具集/能力改写；无 CLAUDE.md/`.agents`/rules/plan 等 omp 扩展 | T-0043 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
