@@ -19,6 +19,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
     private readonly int _maxListPages;
     private readonly int _timeoutMs;
     private readonly int _startupTimeoutMs;
+    private readonly int _catalogTimeoutMs;
     private McpConnection? _connection;
     private long _lastUsedTicks;
     private int _activeCalls;
@@ -43,6 +44,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         _maxListPages = options.MaxToolListPages > 0 ? options.MaxToolListPages : 20;
         _timeoutMs = spec.TimeoutMs > 0 ? spec.TimeoutMs : McpServerConfigResolver.DefaultTimeoutMs;
         _startupTimeoutMs = spec.EffectiveStartupTimeoutMs > 0 ? spec.EffectiveStartupTimeoutMs : _timeoutMs;
+        _catalogTimeoutMs = spec.EffectiveCatalogTimeoutMs > 0 ? spec.EffectiveCatalogTimeoutMs : _timeoutMs;
         Touch();
     }
 
@@ -53,7 +55,7 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         {
             await DisposeConnectionLockedAsync().ConfigureAwait(false);
             await CreateConnectionLockedAsync(ct).ConfigureAwait(false);
-            var tools = await _connection!.ListToolsAsync(ct, _maxListPages).ConfigureAwait(false);
+            var tools = await _connection!.ListToolsAsync(ct, _maxListPages, _catalogTimeoutMs).ConfigureAwait(false);
             Touch();
             return tools;
         }

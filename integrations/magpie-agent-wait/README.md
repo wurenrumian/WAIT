@@ -63,7 +63,7 @@ To replace it: drop the new SVG in `icon.svg`, base64-encode it into both `ICON`
 
 - No `own()` model picker: WAIT's own models are whatever the user configured; Magpie lists the current one as-is.
 - No `library`: WAIT's MCP servers live in `config.jsonc` under `mcp.servers.<name>` with WAIT's own server schema, which is not Magpie's `opencode` MCP file shape; WAIT has no verified user-level instructions file or default skills directory to point Magpie's Library at. Omitting `library` means Magpie leaves the Library alone for WAIT.
-- No `effort` field: WAIT's config has no per-model effort setting (`variants` are parsed but not wired).
+- No `effort` field: WAIT takes reasoning effort from model variants (`provider.<p>.models.<id>.variants.<name>.effort`, selectable as `<model>:<variant>`); Magpie's agent-level effort is not written.
 - No `ua`: WAIT sends no identifying `User-Agent`; Magpie counts its requests under the `magpie-wait` gateway key instead.
 
 ## Tests

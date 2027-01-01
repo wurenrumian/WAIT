@@ -13,24 +13,29 @@ public enum PermissionOutcomeKind
 
 /// <summary>
 /// Evaluates the ordered PermissionEngine, remembers session-level allow_always / reject_always,
-/// and asks the host via ACP session/request_permission when needed.
+/// and asks the host via ACP session/request_permission when needed. allow_always decisions are
+/// also persisted project-wide through <see cref="AlwaysAllowStore"/>; reject_always stays
+/// session-scoped.
 /// </summary>
 public sealed class PermissionCoordinator
 {
     private readonly PermissionEngine _engine;
-    private readonly HashSet<string> _alwaysAllow = new(StringComparer.Ordinal);
+    private readonly AlwaysAllowStore _store;
+    private readonly HashSet<string> _alwaysAllow;
     private readonly HashSet<string> _alwaysReject = new(StringComparer.Ordinal);
 
-    public PermissionCoordinator(PermissionEngine engine)
+    public PermissionCoordinator(PermissionEngine engine, AlwaysAllowStore? store = null)
     {
         _engine = engine;
+        _store = store ?? AlwaysAllowStore.None;
+        _alwaysAllow = _store.Load();
     }
 
     /// <summary>OpenCode-style external_directory check for read/edit paths outside the session cwd.</summary>
     public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null) =>
         _engine.CheckExternalDirectory(path, cwd, worktreeRoot);
 
-    private static string CacheKey(string action, string toolName) => action + "\u0000" + toolName;
+    internal static string CacheKey(string action, string toolName) => action + "\u0000" + toolName;
 
     public async Task<PermissionOutcomeKind> AuthorizeAsync(
         string action,
@@ -100,6 +105,7 @@ public sealed class PermissionCoordinator
                 return PermissionOutcomeKind.Allow;
             case "allow_always":
                 _alwaysAllow.Add(key);
+                _store.Save(action, toolName);
                 return PermissionOutcomeKind.Allow;
             case "reject_always":
                 _alwaysReject.Add(key);

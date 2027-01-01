@@ -8,6 +8,58 @@ namespace Wait.Tests.Tools;
 public sealed class McpServerConfigResolverTests
 {
     [Fact]
+    public void Resolve_CatalogTimeout_PerServerOverrideAndFallbacks()
+    {
+        var config = new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Timeout = new McpTimeoutConfig { Startup = 111, Execution = 222, Catalog = 150 },
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    ["inherits"] = new() { Type = "remote", Url = "http://inherits/mcp" },
+                    ["override"] = new()
+                    {
+                        Type = "remote",
+                        Url = "http://override/mcp",
+                        Timeout = new McpTimeoutConfig { Catalog = 333 },
+                    },
+                    ["per-server-execution"] = new()
+                    {
+                        Type = "remote",
+                        Url = "http://exec/mcp",
+                        Timeout = new McpTimeoutConfig { Execution = 444 },
+                    },
+                },
+            },
+        };
+
+        var specs = McpServerConfigResolver.Resolve(config, compat: null, sessionServers: null);
+        Assert.Equal(150, specs[0].EffectiveCatalogTimeoutMs);
+        Assert.Equal(333, specs[1].EffectiveCatalogTimeoutMs);
+        Assert.Equal(444, specs[2].EffectiveCatalogTimeoutMs);
+    }
+
+    [Fact]
+    public void Resolve_CatalogTimeout_FallsBackToExecutionWhenUnset()
+    {
+        var config = new WaitConfig
+        {
+            Mcp = new McpConfig
+            {
+                Timeout = new McpTimeoutConfig { Startup = 111, Execution = 222 },
+                Servers = new Dictionary<string, McpServerConfig>
+                {
+                    ["alpha"] = new() { Type = "remote", Url = "http://alpha/mcp" },
+                },
+            },
+        };
+
+        var specs = McpServerConfigResolver.Resolve(config, compat: null, sessionServers: null);
+        Assert.Equal(222, specs[0].EffectiveCatalogTimeoutMs);
+    }
+
+    [Fact]
     public void Resolve_PriorityDisabledAndEnvInterpolation()
     {
         var envVar = "W8_MCP_RESOLVER_" + Guid.NewGuid().ToString("N");

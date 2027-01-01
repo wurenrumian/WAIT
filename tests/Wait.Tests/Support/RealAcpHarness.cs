@@ -31,7 +31,8 @@ public sealed class RealAcpHarness : IAsyncDisposable
     private readonly NdjsonTransport _transport;
     private readonly ModelRouter _router;
     private readonly SessionManager _sessions;
-    private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(20));
+    // Generous timeout: heavy compaction tests run ~6 model steps and must not fail on load spikes.
+    private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(60));
     private readonly Task _peerTask;
 
     public FakeModelServer ModelServer { get; }

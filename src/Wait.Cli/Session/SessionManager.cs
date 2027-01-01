@@ -371,9 +371,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
     }
 
     private static List<AcpModelInfo> BuildAvailableModels(ModelCatalog catalog) =>
-        catalog.Models
-            .Select(m => new AcpModelInfo(m.Id, m.Name, $"{m.Api} · {m.ContextWindow / 1000}k"))
-            .ToList();
+        ModelSelection.BuildAvailableModels(catalog);
 
     // ---------------- ISessionHostSink ----------------
 

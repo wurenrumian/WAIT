@@ -174,7 +174,7 @@ public sealed class McpStdioTests
         }
     }
 
-    private static WaitConfig Config(string name = "alpha", int timeoutMs = 3000)
+    private static WaitConfig Config(string name = "alpha", int timeoutMs = 3000, int? startupTimeoutMs = null)
     {
         return new WaitConfig
         {
@@ -186,7 +186,10 @@ public sealed class McpStdioTests
                     {
                         Type = "local",
                         Command = new List<string> { "fake-mcp", "--root" },
-                        TimeoutMs = timeoutMs,
+                        TimeoutMs = startupTimeoutMs is null ? timeoutMs : null,
+                        Timeout = startupTimeoutMs is null
+                            ? null
+                            : new McpTimeoutConfig { Startup = startupTimeoutMs, Execution = timeoutMs },
                     },
                 },
             },
@@ -414,7 +417,8 @@ public sealed class McpStdioTests
             }
         });
 
-        await using var context = await StdioTestContext.CreateAsync(script, Config(timeoutMs: 120));
+        // Only the tools/call timeout is under test; give startup a deterministic margin under load.
+        await using var context = await StdioTestContext.CreateAsync(script, Config(timeoutMs: 120, startupTimeoutMs: 5000));
         Assert.True(context.Registry.TryGet("alpha/slow", out var tool));
 
         var result = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);

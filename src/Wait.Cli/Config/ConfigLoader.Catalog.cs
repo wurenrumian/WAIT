@@ -424,7 +424,7 @@ public static partial class ConfigLoader
         }
     }
 
-    private static AgentConfig? FindActiveAgent(WaitConfig cfg)
+    internal static AgentConfig? FindActiveAgent(WaitConfig cfg)
     {
         if (!string.IsNullOrWhiteSpace(cfg.DefaultAgent))
         {

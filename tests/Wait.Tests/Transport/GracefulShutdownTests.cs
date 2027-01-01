@@ -332,13 +332,13 @@ public sealed class GracefulShutdownTests
             var client = StdioMcpClient.Start(spec, runner, trace);
             try
             {
-                await WaitUntilAsync(() => File.Exists(pidFile) && File.ReadAllText(pidFile).Trim().Length > 0, TimeSpan.FromSeconds(10));
+                await WaitUntilAsync(() => TryReadNonEmptyPid(pidFile), TimeSpan.FromSeconds(20));
                 var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
                 Assert.True(ProcessTestUtil.IsProcessAlive(pid));
 
                 await client.DisposeAsync();
                 Assert.True(
-                    await ProcessTestUtil.WaitUntilProcessGoneAsync(pid, TimeSpan.FromSeconds(3)),
+                    await ProcessTestUtil.WaitUntilProcessGoneAsync(pid, TimeSpan.FromSeconds(5)),
                     $"MCP child process {pid} survived client disposal.");
             }
             finally
@@ -360,6 +360,18 @@ public sealed class GracefulShutdownTests
             {
                 // Best-effort cleanup.
             }
+        }
+    }
+
+    private static bool TryReadNonEmptyPid(string path)
+    {
+        try
+        {
+            return File.Exists(path) && File.ReadAllText(path).Trim().Length > 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

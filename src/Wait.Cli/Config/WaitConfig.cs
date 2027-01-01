@@ -71,7 +71,7 @@ public sealed class AgentConfig
     public double? Temperature { get; set; }
     /// <summary>Hidden agents are omitted from the available agent list.</summary>
     public bool? Hidden { get; set; }
-    /// <summary>Default model variant name for this agent (parsed, not wired to ACP model list yet).</summary>
+    /// <summary>Default model variant name for this agent; selects the matching enabled variant as the initial session model.</summary>
     public string? Variant { get; set; }
     /// <summary>Disabled agents are omitted from the available agent list.</summary>
     public bool? Disable { get; set; }
@@ -110,7 +110,7 @@ public sealed class McpTimeoutConfig
     /// <summary>Connection/startup timeout in milliseconds (default 30000).</summary>
     public int? Startup { get; set; }
 
-    /// <summary>Catalog (tools/list) timeout in milliseconds; accepted for OpenCode compatibility and currently ignored.</summary>
+    /// <summary>Catalog (tools/list) timeout in milliseconds; falls back to the execution timeout when unset.</summary>
     public int? Catalog { get; set; }
 
     /// <summary>Tool call execution timeout in milliseconds (default 30000).</summary>
@@ -218,7 +218,7 @@ public sealed class McpServerConfig
     /// <summary>OpenCode v2: disabled servers are not loaded.</summary>
     public bool? Disabled { get; set; }
 
-    /// <summary>Per-server timeouts (startup = connect, execution = tool call, catalog ignored).</summary>
+    /// <summary>Per-server timeouts (startup = connect/initialize, catalog = tools/list, execution = tools/call).</summary>
     [JsonConverter(typeof(McpTimeoutJsonConverter))]
     public McpTimeoutConfig? Timeout { get; set; }
 
@@ -235,6 +235,9 @@ public sealed class McpServerConfig
 
     public int ResolveExecutionTimeout(int fallback) =>
         Timeout?.Execution is > 0 ? Timeout.Execution.Value : TimeoutMs is > 0 ? TimeoutMs.Value : fallback;
+
+    public int ResolveCatalogTimeout(int fallback) =>
+        Timeout?.Catalog is > 0 ? Timeout.Catalog.Value : ResolveExecutionTimeout(fallback);
 
     public bool IsRemote =>
         string.Equals(Type, "remote", StringComparison.OrdinalIgnoreCase) ||

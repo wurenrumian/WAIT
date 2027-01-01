@@ -53,6 +53,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     private DateTimeOffset? _lastFlushActivityAt;
     private ResolvedModel? _model;
     private string _modelId = string.Empty;
+    private string? _variantName;
     private string _modeId = SessionModes.Full;
     private string? _effort;
     private bool _titleSet;
@@ -91,7 +92,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         action is not ("read" or "glob" or "grep" or "mcp_search" or "webfetch" or "websearch" or "compact");
     public string Cwd { get; }
     public string SessionDirectory => _store.SessionDirectory;
-    public string? ModelId => _modelId;
+    public string? ModelId => _modelId.Length == 0 ? _modelId : ModelSelection.AcpId(_model!, _variantName);
     public ModelCatalog Catalog => _svc.Catalog;
     public IReadOnlyList<ReductionEntry> Reductions => _store.Reductions;
     public ResolvedModel? Model => _model;
@@ -107,8 +108,9 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         McpManager? mcp,
         ResolvedModel? model,
         string? effort,
-        SessionLock? sessionLock = null)
-        : this(services, (ISessionHostSink)manager, store, registry, mcp, model, effort, sessionLock)
+        SessionLock? sessionLock = null,
+        string? variantName = null)
+        : this(services, (ISessionHostSink)manager, store, registry, mcp, model, effort, sessionLock, variantName)
     {
     }
 
@@ -120,7 +122,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         McpManager? mcp,
         ResolvedModel? model,
         string? effort,
-        SessionLock? sessionLock = null)
+        SessionLock? sessionLock = null,
+        string? variantName = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(host);
@@ -132,11 +135,14 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         _mcp = mcp;
         _model = model;
         _modelId = model?.Id ?? string.Empty;
+        _variantName = variantName;
         _effort = effort;
         _titleSet = !string.IsNullOrEmpty(store.Header.Title);
         Cwd = store.Cwd;
         _overflow = new OverflowStore(store.LogsDirectory);
-        var permissions = new PermissionCoordinator(services.Permissions);
+        var permissions = new PermissionCoordinator(
+            services.Permissions,
+            new AlwaysAllowStore(Cwd, services.FileStore, services.Trace));
         var truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
         _images = new ImagePipeline(services.Config.Images!, services.ImageCodec);
         _planner = new ReductionPlanner(services.Config, _overflow);
@@ -207,13 +213,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     /// </summary>
     public ModelSetResult TrySetModelForRequest(string selector)
     {
-        var match = _svc.Catalog.Find(selector);
-        if (match is null)
+        if (!ModelSelection.TryResolve(_svc.Catalog, selector, out var choice) || choice is null)
         {
             return ModelSetResult.UnknownModel;
         }
 
-        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0))
+        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0, CancellationToken.None))
         {
             return ModelSetResult.Busy;
         }
@@ -225,7 +230,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 return ModelSetResult.Busy;
             }
 
-            ApplyModelSelection(match);
+            ApplyModelSelection(choice);
             return ModelSetResult.Ok;
         }
         finally
@@ -237,19 +242,21 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     /// <summary>Model switch from the /model slash command, already serialized under the turn gate.</summary>
     private bool TryApplyModelForSlash(string selector)
     {
-        var match = _svc.Catalog.Find(selector);
-        if (match is null)
+        if (!ModelSelection.TryResolve(_svc.Catalog, selector, out var choice) || choice is null)
         {
             return false;
         }
 
-        ApplyModelSelection(match);
+        ApplyModelSelection(choice);
         return true;
     }
 
-    private void ApplyModelSelection(ResolvedModel match)
+    private void ApplyModelSelection(ModelChoice choice)
     {
-        var changed = !string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase);
+        var match = choice.Model;
+        var acpId = choice.AcpId;
+        var changed = !string.Equals(_modelId, match.Id, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(_variantName, choice.VariantName, StringComparison.OrdinalIgnoreCase);
         if (changed)
         {
             _context.ModelOrSystemChanged = true;
@@ -259,9 +266,11 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
 
         _model = match;
         _modelId = match.Id;
-        if (changed || !string.Equals(_store.Header.Model, match.Id, StringComparison.OrdinalIgnoreCase))
+        _variantName = choice.VariantName;
+        _effort = choice.Effort;
+        if (changed || !string.Equals(_store.Header.Model, acpId, StringComparison.OrdinalIgnoreCase))
         {
-            _store.AppendModelChange(match.Id, _effort);
+            _store.AppendModelChange(acpId, _effort);
             MarkActivity();
         }
     }
@@ -284,8 +293,8 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         CancellationToken ct)
     {
         var root = SessionStore.ResolveRoot(services.SessionRootOverride);
-        var initialModel = services.Catalog.Find(services.Catalog.DefaultModelId);
         SessionStore store;
+        ModelChoice? initialChoice;
         var createdNew = false;
         if (!string.IsNullOrEmpty(existingSessionId))
         {
@@ -296,10 +305,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             }
 
             store = opened;
+            initialChoice = ModelSelection.ResolveInitial(services.Catalog, services.Config, store.Header.Model);
         }
         else
         {
-            store = SessionStore.Create(root, cwd, model: initialModel?.Id);
+            initialChoice = ModelSelection.ResolveInitial(services.Catalog, services.Config, storedModelId: null);
+            store = SessionStore.Create(root, cwd, model: initialChoice?.AcpId);
             createdNew = true;
         }
 
@@ -392,9 +403,10 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 store,
                 registry,
                 mcp,
-                initialModel,
-                effort: null,
-                sessionLock);
+                initialChoice?.Model,
+                initialChoice?.Effort,
+                sessionLock,
+                initialChoice?.VariantName);
         }
         catch
         {
@@ -529,7 +541,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     {
         SessionId = SessionId,
         Dialect = _svc.Dialect,
-        CurrentModelId = () => _modelId,
+            CurrentModelId = () => ModelId ?? string.Empty,
         TryApplyModel = TryApplyModelForSlash,
         BuildContextReport = BuildContextReport,
         BuildViewMessages = BuildViewMessages,

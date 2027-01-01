@@ -13,7 +13,7 @@ tags: [feature-matrix, roadmap]
 |---|---|---|---|
 | ACP over stdio（JSON-RPC 全双工 NDJSON，NativeAOT） | ✅ | `w8 acp` | T-0001 |
 | `session/new` / `session/prompt` / `session/load` / `session/cancel` / `session/set_model` | ✅ | Orca 方言已适配 | T-0001 |
-| `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always` | T-0010 |
+| `session/request_permission` 审批与取消传播 | ✅ | 会话级 `allow_always`/`reject_always`；`allow_always` 按 (action, tool) 持久化到项目 `.wait/always-allow.json` | T-0010/T-0050 |
 | ACP 模式 `full`（默认）/ `ask`（`session/set_mode` + `current_mode_update`；ask 对 edit/shell/execute/MCP/external_directory 强制审批） | ✅ | `read/glob/grep/mcp_search/webfetch/websearch` 在 ask 自动放行；显式 deny 优先；load 默认 full | T-0038 |
 | Orca 自定义 ACP agent 注册（`customAcpAgents`，不再借壳 omp） | 🟡 | 服务端 schema 已确认；实机注册/黄金帧待验证 | T-0001 |
 | omp 借壳模式（argv `--plugin-dir` 等、`_session/steering`、`planEndsReply`） | ❌ | 已退役并清理（T-0028） | T-0028 |
@@ -36,7 +36,7 @@ tags: [feature-matrix, roadmap]
 | 流式 thinking/reasoning、tool call 增量、usage 采集 | ✅ | 四协议各自映射 | T-0003 |
 | Anthropic/Google 默认 baseUrl 自动补 `/v1/messages`、`/v1beta` | ✅ | | T-0003 |
 | Provider 失败重试/退避 | ✅ | `Providers/ProviderTransport.cs`：可重试状态（408/429/5xx）、超时与网络异常最多 3 次尝试；遵守 `Retry-After`/`retry-after-ms`（上限 30s），否则 100ms 起指数退避；流中断不重试（仅封装为可重试错误）；`TimeProvider` 可注入供测试免等待 | T-0023 |
-| provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；variants/compatibility 不改协议 | T-0032 |
+| provider/model/agents 配置形状对齐 OpenCode v2（providers map、options/headers、limit、compatibility、variants、agent hidden/disable/variant/tools/permission） | ✅ | 解析并暴露到 ResolvedProvider/Model 与 `AvailableAgents()`；`models.variants` 中带 `effort`/`reasoningEffort` 的启用变体以 `<model>:<variant>` 暴露到 ACP 模型列表并应用到请求，`agent.variant` 作为初始默认；`compatibility`/`options`/`verbosity`/`thinkingBudget` 仍仅解析 | T-0032/T-0050 |
 
 ## 3. 工具
 
@@ -100,13 +100,13 @@ tags: [feature-matrix, roadmap]
 | JSONC 配置分层合并、`{env:}` 替换、`config dump/schema`、只读兼容层 | ✅ | | T-0002 |
 | 权限 last-match-wins 合并顺序（base→user→project→overlay→agent→managed）、`*`/`?` 整值匹配、shell 尾随 ` *`、`~`/`$HOME` 展开 | ✅ | | T-0030 |
 | OpenCode 基础策略（`*/* allow`、`read *.env ask`、`*.env.example allow`） | ✅ | 默认行为由 ask 变为 allow；`max_lines` 已接入截断 | T-0030 |
-| MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | catalog timeout 接受但暂忽略；stdio cwd 已传 | T-0030 |
+| MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | `catalog` timeout 已接入 tools/list（缺省回退 execution）；stdio cwd 已传 | T-0030/T-0050 |
 | compaction 键映射（`auto`/`background`/`buffer`/`keep.tokens`/`reserved`）、tool_output（`max_lines`/`max_bytes`） | ✅ | | T-0030 |
 | 文件搜索顺序（直接文件远→近、`.wait` 目录远→近、用户级、managed） | ✅ | | T-0030 |
 | 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/`compact`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定；`ask` 模式 `compact`/`mcp_search` 自动放行 | T-0030/T-0038/T-0045 |
 | `codeMode` 配置（`enabled` 三态 null=auto/true/false、`targets`、`timeoutMs`、`memoryLimitMb`、`maxOutputTokens`、`maxDirectToolsPerServer=12`、`maxDirectSchemaTokens=8000`） | ✅ | 负阈值归一化为 0（不限）；`w8 config schema` 暴露全部键 | T-0046 |
-| 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
-| 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
+| 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | `allow_always` 同时持久化到项目 `.wait/always-allow.json`；`reject_always` 仅会话 | T-0010 |
+| 审批规则跨会话持久化（OpenCode `permission` 保存） | ✅ | `allow_always` 按 (action, tool) 写入项目 `.wait/always-allow.json`（不写回 `config.jsonc` 规则）；`reject_always` 不持久化 | T-0050 |
 | commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env}`；旧数组形状保留 warning | T-0032 |
 | `sessions` 配置（retentionDays / maxPerDirectory / maxTotalMB / trashRetentionDays / pruneOnStart） | ✅ | schema/dump 已接入；非正数归一化；pruneOnStart 在进入 ACP 前执行 | T-0034 |
 

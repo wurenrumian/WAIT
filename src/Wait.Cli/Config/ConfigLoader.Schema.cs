@@ -262,7 +262,7 @@ public static partial class ConfigLoader
                 },
                 "hidden": { "type": "boolean", "description": "Hidden agents are excluded from the available agent list" },
                 "disable": { "type": "boolean", "description": "Disabled agents are excluded from the available agent list" },
-                "variant": { "type": "string", "description": "Default model variant name (parsed; not wired to ACP model list yet)" }
+                "variant": { "type": "string", "description": "Default model variant name; selects the matching enabled model variant as the initial session model" }
               }
             },
             "command": {
@@ -294,7 +294,7 @@ public static partial class ConfigLoader
               "type": "object",
               "properties": {
                 "startup": { "type": "integer", "minimum": 1, "default": 30000, "description": "Connect/startup timeout (ms)" },
-                "catalog": { "type": "integer", "minimum": 1, "description": "Accepted for OpenCode compatibility and ignored" },
+                "catalog": { "type": "integer", "minimum": 1, "description": "tools/list (catalog) timeout (ms); falls back to the execution timeout" },
                 "execution": { "type": "integer", "minimum": 1, "default": 30000, "description": "Tool call timeout (ms)" }
               }
             },
@@ -399,7 +399,7 @@ public static partial class ConfigLoader
                 "thinking": { "$ref": "#/$defs/thinking" },
                 "variants": {
                   "type": "object",
-                  "description": "OpenCode model variants (parsed and exposed only; not applied to requests or ACP models)",
+                  "description": "OpenCode model variants. Enabled variants with effort/reasoningEffort are exposed as ACP models '<model>:<variant>' and applied to requests; other keys are parsed only",
                   "additionalProperties": {
                     "type": "object",
                     "properties": {

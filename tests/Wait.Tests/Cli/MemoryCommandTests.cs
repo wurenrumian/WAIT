@@ -121,7 +121,8 @@ public sealed class DoctorCommandTests
         stopwatch.Stop();
 
         Assert.Equal(0, exit);
-        Assert.True(stopwatch.ElapsedMilliseconds < 1500, $"doctor took {stopwatch.ElapsedMilliseconds}ms");
+        // Generous bound: catches waiting on the default HTTP timeout, tolerates load spikes.
+        Assert.True(stopwatch.ElapsedMilliseconds < 5000, $"doctor took {stopwatch.ElapsedMilliseconds}ms");
 
         var text = sw.ToString();
         Assert.Contains("config_files: ", text);

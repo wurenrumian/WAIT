@@ -78,7 +78,7 @@ public sealed class Win32JobProcessRunnerTests
     }
 
     [Fact]
-    public async Task RunShellAsync_TimeoutKillsGrandchildTree()
+    public async Task RunShellAsync_CancellationKillsGrandchildTree()
     {
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
@@ -100,25 +100,31 @@ public sealed class Win32JobProcessRunnerTests
         var command = $"powershell -NoProfile -ExecutionPolicy Bypass -File \"{parentScript}\"";
         var parentPid = 0;
         var grandPid = 0;
+        using var cts = new CancellationTokenSource();
         try
         {
-            var result = await runner.RunShellAsync(plan, command, temp.Root, CancellationToken.None, timeoutMs: 3000);
-
-            Assert.True(result.TimedOut);
-            Assert.True(File.Exists(parentPidFile), "Parent PID file was not written before timeout.");
-            Assert.True(File.Exists(grandPidFile), "Grandchild PID file was not written before timeout.");
+            // Wait for the observed PID files instead of racing a fixed timeout against PowerShell startup.
+            var runTask = runner.RunShellAsync(plan, command, temp.Root, cts.Token, timeoutMs: 30000);
+            Assert.True(
+                await WaitForPidFilesAsync(parentPidFile, grandPidFile, TimeSpan.FromSeconds(15)),
+                "Parent/grandchild PID files were not written before cancellation.");
             parentPid = int.Parse(File.ReadAllText(parentPidFile).Trim(), CultureInfo.InvariantCulture);
             grandPid = int.Parse(File.ReadAllText(grandPidFile).Trim(), CultureInfo.InvariantCulture);
+            cts.CancelAfter(50);
 
+            var result = await runTask;
+            Assert.True(result.Cancelled);
+            Assert.False(result.TimedOut);
             Assert.True(
-                await ProcessTestUtil.WaitUntilProcessGoneAsync(parentPid, TimeSpan.FromSeconds(2)),
+                await ProcessTestUtil.WaitUntilProcessGoneAsync(parentPid, TimeSpan.FromSeconds(5)),
                 $"Parent process {parentPid} still alive after job termination.");
             Assert.True(
-                await ProcessTestUtil.WaitUntilProcessGoneAsync(grandPid, TimeSpan.FromSeconds(2)),
+                await ProcessTestUtil.WaitUntilProcessGoneAsync(grandPid, TimeSpan.FromSeconds(5)),
                 $"Grandchild process {grandPid} still alive after job termination.");
         }
         finally
         {
+            cts.Cancel();
             foreach (var pid in new[] { parentPid, grandPid })
             {
                 if (pid > 0 && ProcessTestUtil.IsProcessAlive(pid))
@@ -133,6 +139,44 @@ public sealed class Win32JobProcessRunnerTests
                     }
                 }
             }
+        }
+    }
+
+    private static async Task<bool> WaitForPidFilesAsync(string parentPidFile, string grandPidFile, TimeSpan timeout)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < timeout)
+        {
+            if (TryReadPid(parentPidFile, out _) && TryReadPid(grandPidFile, out _))
+            {
+                return true;
+            }
+
+            await Task.Delay(25);
+        }
+
+        return false;
+    }
+
+    private static bool TryReadPid(string path, out int pid)
+    {
+        pid = 0;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            return int.TryParse(
+                File.ReadAllText(path).Trim(),
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out pid) && pid > 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

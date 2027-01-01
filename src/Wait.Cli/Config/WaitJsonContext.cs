@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Wait.Cli.Session;
 
 namespace Wait.Cli.Config;
 
@@ -44,6 +45,8 @@ namespace Wait.Cli.Config;
 [JsonSerializable(typeof(OmpMcpFile))]
 [JsonSerializable(typeof(OmpMcpEntry))]
 [JsonSerializable(typeof(PermissionRule))]
+[JsonSerializable(typeof(AlwaysAllowEntry))]
+[JsonSerializable(typeof(AlwaysAllowFile))]
 [JsonSerializable(typeof(ShellPlan))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]

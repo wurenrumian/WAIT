@@ -74,11 +74,11 @@ public sealed class ShellToolTests
         using var h = new ToolHarness();
         var stopwatch = Stopwatch.StartNew();
 
-        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand()), ("timeout_ms", 300)));
+        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand()), ("timeout_ms", 150)));
 
         stopwatch.Stop();
         Assert.True(result.IsError);
-        Assert.Contains("[timed out after 300ms]", result.Output);
+        Assert.Contains("[timed out after 150ms]", result.Output);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
         var raw = JsonSerializer.Deserialize(result.RawOutput!.Value, BuiltinJsonContext.Default.ShellRawOutput);
         Assert.NotNull(raw);
@@ -90,11 +90,11 @@ public sealed class ShellToolTests
         using var h = new ToolHarness();
         var stopwatch = Stopwatch.StartNew();
 
-        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand()), ("timeout", 300)));
+        var result = await h.RunAsync("shell", h.Args(("command", SlowCommand()), ("timeout", 150)));
 
         stopwatch.Stop();
         Assert.True(result.IsError);
-        Assert.Contains("[timed out after 300ms]", result.Output);
+        Assert.Contains("[timed out after 150ms]", result.Output);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
     }
 
@@ -103,7 +103,7 @@ public sealed class ShellToolTests
     {
         var config = new WaitConfig
         {
-            Shell = new ShellConfig { Kind = "auto", TimeoutMs = 300 },
+            Shell = new ShellConfig { Kind = "auto", TimeoutMs = 150 },
             ToolOutput = new ToolOutputConfig(),
             Images = new ImagesConfig(),
         };
@@ -114,7 +114,7 @@ public sealed class ShellToolTests
 
         stopwatch.Stop();
         Assert.True(result.IsError);
-        Assert.Contains("[timed out after 300ms]", result.Output);
+        Assert.Contains("[timed out after 150ms]", result.Output);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2.5), $"Timeout took {stopwatch.Elapsed}.");
     }
 

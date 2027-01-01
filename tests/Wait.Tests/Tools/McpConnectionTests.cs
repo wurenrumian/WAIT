@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Wait.Cli.Tools.Mcp;
 using Wait.Cli.Transport;
@@ -47,6 +48,33 @@ public sealed class McpConnectionTests
     }
 
     private static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement.Clone();
+
+    [Fact]
+    public async Task ListTools_UsesCatalogTimeoutOverride()
+    {
+        var transport = new DelegateTransport
+        {
+            OnRequest = async (method, _, ct) =>
+            {
+                if (method == "tools/list")
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                }
+
+                return Json("{}");
+            },
+        };
+        var trace = new TraceLogger(null);
+        await using var connection = new McpConnection(transport, timeoutMs: 5000, trace);
+
+        var stopwatch = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<TimeoutException>(
+            () => connection.ListToolsAsync(CancellationToken.None, maxPages: 20, timeoutMs: 80));
+        stopwatch.Stop();
+
+        Assert.Contains("80 ms", ex.Message);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2), $"Catalog timeout took {stopwatch.Elapsed}.");
+    }
 
     [Fact]
     public async Task Initialize_SendsProtocolVersionAndInitializedNotification()

@@ -14,10 +14,14 @@ public sealed record McpServerSpec(
     IReadOnlyDictionary<string, string> Headers,
     int TimeoutMs,
     int StartupTimeoutMs = 0,
-    string? Cwd = null)
+    string? Cwd = null,
+    int CatalogTimeoutMs = 0)
 {
     /// <summary>Startup/connect timeout; falls back to <see cref="TimeoutMs"/> when unset.</summary>
     public int EffectiveStartupTimeoutMs => StartupTimeoutMs > 0 ? StartupTimeoutMs : TimeoutMs;
+
+    /// <summary>Catalog (tools/list) timeout; falls back to the execution timeout when unset.</summary>
+    public int EffectiveCatalogTimeoutMs => CatalogTimeoutMs > 0 ? CatalogTimeoutMs : TimeoutMs;
 }
 
 /// <summary>
@@ -41,6 +45,7 @@ public static class McpServerConfigResolver
 
         var defaultStartup = config.Mcp?.Timeout?.Startup is > 0 ? config.Mcp.Timeout.Startup.Value : DefaultTimeoutMs;
         var defaultExecution = config.Mcp?.Timeout?.Execution is > 0 ? config.Mcp.Timeout.Execution.Value : DefaultTimeoutMs;
+        var defaultCatalog = config.Mcp?.Timeout?.Catalog is > 0 ? config.Mcp.Timeout.Catalog.Value : defaultExecution;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var result = new List<McpServerSpec>();
 
@@ -78,7 +83,8 @@ public static class McpServerConfigResolver
                     InterpolateMap(server.Headers),
                     server.ResolveExecutionTimeout(defaultExecution),
                     server.ResolveStartupTimeout(defaultStartup),
-                    server.Cwd is null ? null : Interpolate(server.Cwd)));
+                    server.Cwd is null ? null : Interpolate(server.Cwd),
+                    server.ResolveCatalogTimeout(defaultCatalog)));
             }
         }
 

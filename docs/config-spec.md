@@ -59,7 +59,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
     "permission": [ { "action": "edit", "resource": "*", "effect": "ask" } ], // 旧别名 permissions；也接受 { "edit": "ask" } 简写
     "hidden": false,                   // true：不进入可用 agent 列表（AvailableAgents）
     "disable": false,                  // true：不进入可用 agent 列表，也不能被 default_agent 选中
-    "variant": "high"                  // agent 默认 variant 名（仅解析保存）
+    "variant": "high"                  // agent 默认 variant 名（匹配 models.<id>.variants，作为新会话初始模型）
   }
 }
 ```
@@ -67,7 +67,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 - `agent.<name>.permission` 规则进入权限合并的 agent 层（project 之上、managed 之下，见下）。
 - `hidden`/`disable` 的 agent 保留在 `WaitConfig.Agents`（供 dump），`WaitConfig.AvailableAgents()` 过滤掉；ACP 目前没有 agent 列表接口。
 - `tools` map 归一化为 `agent.<name>.toolSwitches`；旧字符串数组保留为 `tools`。
-- `variant` 仅保存，尚未接线到模型请求/ACP 模型列表。
+- `variant` 选中默认模型上同名且启用的 variant（形如 `<model>:<variant>`，见 providers/models）；不存在或被禁用时忽略，回退到默认模型本身。
 
 ### commands
 
@@ -148,7 +148,8 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - 旧 wait 扁平字段：`providers.<id>.{ api, baseUrl/baseURL, auth, apiKeyEnv, apiKey, promptCacheSessionHeader, headers }` 与 `models.<id>.{ provider, contextWindow, maxOutput, vision, thinking }` 继续工作（静默，避免旧配置 warning 噪音）。
 - `options.apiKey` 支持 `{env:VAR}`（缺失时 warning 并替换为空串，同其它字段）。
 - `ResolvedProvider` 新增 `Npm`、`DisplayName`、`TimeoutMs`；`ResolvedModel` 新增 `ToolCall`、`Variants`（`IReadOnlyDictionary<string, ModelVariantConfig>`）、`Compatibility`、`Options`。
-- `compatibility` / `variants` / model `options` 目前仅解析并暴露，不改变协议请求行为，也未接入 ACP 模型列表（`agents.variants` 映射见后续任务）。
+- `models.<id>.variants`：启用的变体若含 `effort` 或 `reasoningEffort`，会在 ACP `models.availableModels` 中以额外条目 `<modelId>:<variant>`（名称 `<model> (<variant>)`）暴露，`session/set_model`、`/model` 与 `agent.variant` 均可选择；选中时把该 effort 作为模型请求的 reasoning effort，切回基础模型会清除。`disabled: true` 的变体不暴露；仅含 `verbosity`/`textVerbosity`/`thinkingBudget` 的变体暂不暴露。`compatibility` / model `options` 仍仅解析并暴露，不改变协议请求行为。
+- 会话 `session/load` 会恢复 header 中保存的模型（含 `<model>:<variant>`）；若该变体/模型已从配置移除，回退到基础模型或默认模型。
 - `ModelCatalog` 的列出/解析与 `DefaultModelId`（`model` → active agent `model` → omp compat 默认模型）逻辑不变。
 
 ### instructions
@@ -200,9 +201,10 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - `shell` 规则 resource 以 ` *` 结尾时也匹配无参数命令：`git status *` 匹配 `git status`。
 - `resource` 在 `read` / `edit` / `external_directory` 开头为 `~`、`~/`、`$HOME`、`$HOME/` 时在加载时展开为用户目录一次。
 - 独立工具函数：`PermissionEngine.WildcardMatch(pattern, text)`；旧的 `PermissionEngine.GlobMatch`（支持 `**` 路径段）保留为通用路径工具。
-- v0 简化：shell 整串匹配（不拆复合命令）；`allow_always` 仅会话级内存缓存，不持久化为项目规则（后续任务）。
+- v0 简化：shell 整串匹配（不拆复合命令）。
+- `allow_always` 持久化：按 (action, tool) 键写入会话 cwd 下的 `.wait/always-allow.json`（project 作用域，格式 `{ "version": 1, "entries": [{ "action": "...", "tool": "..." }] }`）；新会话自动加载，多次写入按磁盘现有条目合并；读写失败只记 trace 不阻断放行；删除该文件即撤销持久授权。`reject_always` 不持久化（仅会话内存缓存）。
 - `external_directory`：路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）；已接入 `read`/`edit` 工具前置检查（`wait://`、`local://` 不算外部目录）。
-- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch`/`compact` 保持自动放行；显式 `deny` 规则始终优先；会话级 `allow_always` 缓存仍生效。
+- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch`/`compact` 保持自动放行；显式 `deny` 规则始终优先；会话级与持久化的 `allow_always` 缓存仍生效。
 
 ### 动作与工具对应
 
@@ -258,7 +260,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - `disabled: true` 不加载；旧键 `enabled` 作为反义别名并 warning（`enabled is deprecated, use disabled`），两者同时存在时 `disabled` 优先。
 - `timeout`：
   - 顶层 `mcp.timeout` 接受对象 `{ startup, catalog, execution }` 或旧数字；旧数字映射 `startup` 与 `execution`（默认均 30000ms）。
-  - 每个 server 的 `timeout: { startup?, catalog?, execution? }`：`startup` → 连接/初始化超时；`execution` → 工具调用超时；`catalog` 接受但忽略（v0 工具列表沿用默认/执行超时）。缺省回退顶层值。
+  - 每个 server 的 `timeout: { startup?, catalog?, execution? }`：`startup` → 连接/初始化超时；`catalog` → `tools/list` 超时（未设置时回退 `execution`）；`execution` → 工具调用超时。缺省回退顶层值。
   - 旧 per-server `timeoutMs` 作为别名（映射 startup + execution）并 warning；同层出现 `timeout` 时新键优先。
 - 兼容别名 `mcp.<name>` 直接挂在 `mcp` 下：合并进 `mcp.servers.<name>`；同名时显式 `mcp.servers.<name>` 优先。
 - 多源合并优先级（按 server 名称去重，disabled 条目在去重后跳过并遮蔽低源同名条目）：
@@ -409,4 +411,4 @@ OpenCode v2 新键（推荐）：
 - 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
 - OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
 - wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
-- 已知差异：managed 层以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令（整串匹配）；`allow_always` 不持久化；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`mcp.timeout.catalog` 忽略；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。
+- 已知差异：managed 层以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令（整串匹配）；`allow_always` 持久化到项目 `.wait/always-allow.json` 而不是写回 `config.jsonc` 规则；`models.variants` 仅 `effort`/`reasoningEffort` 生效（`verbosity`/`textVerbosity`/`thinkingBudget` 与 `compatibility`/`options` 仍仅解析保存/暴露）；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

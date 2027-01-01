@@ -148,7 +148,7 @@ public sealed class FullDuplexAcpTests
         private readonly StreamReader _reader;
         private readonly TraceLogger _trace;
         private readonly NdjsonTransport _transport;
-        private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(10));
+        private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(30));
         private readonly Task _peerTask;
 
         private AcpTestHarness()

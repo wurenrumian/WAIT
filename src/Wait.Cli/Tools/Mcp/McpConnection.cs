@@ -123,7 +123,7 @@ public sealed class McpConnection : IAsyncDisposable
     /// Lists tools, following nextCursor pagination. Stops on empty/repeated cursor or after
     /// <paramref name="maxPages"/> pages to guard against runaway servers.
     /// </summary>
-    public async Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(CancellationToken ct, int maxPages = 20)
+    public async Task<IReadOnlyList<McpToolDescriptor>> ListToolsAsync(CancellationToken ct, int maxPages = 20, int timeoutMs = 0)
     {
         if (maxPages < 1)
         {
@@ -148,7 +148,7 @@ public sealed class McpConnection : IAsyncDisposable
             JsonElement result;
             try
             {
-                result = await RequestCoreAsync("tools/list", parameters, ct).ConfigureAwait(false);
+                result = await RequestCoreAsync("tools/list", parameters, ct, timeoutMs).ConfigureAwait(false);
             }
             finally
             {
@@ -358,10 +358,11 @@ public sealed class McpConnection : IAsyncDisposable
         return server ?? "object";
     }
 
-    private async Task<JsonElement> RequestCoreAsync(string method, JsonElement? parameters, CancellationToken ct)
+    private async Task<JsonElement> RequestCoreAsync(string method, JsonElement? parameters, CancellationToken ct, int timeoutMs = 0)
     {
+        var effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : _timeoutMs;
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_timeoutMs);
+        timeoutCts.CancelAfter(effectiveTimeoutMs);
         try
         {
             return await _transport.RequestAsync(method, parameters, timeoutCts.Token).ConfigureAwait(false);
@@ -372,7 +373,7 @@ public sealed class McpConnection : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            throw new TimeoutException($"MCP request '{method}' timed out after {_timeoutMs} ms.");
+            throw new TimeoutException($"MCP request '{method}' timed out after {effectiveTimeoutMs} ms.");
         }
     }
 
