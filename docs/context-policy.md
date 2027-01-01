@@ -70,7 +70,7 @@
 | 配置指令 | `compactionInstructions`（omp 有） | 摘要提示 |
 | 预摘要 | `compaction.preSummary: true`, `preSummaryAtPercent: 0.8` | turn 结束空闲时达到阈值 80% 即后台摘要缓存；下一轮到阈值直接落 `compaction` 条目（不再调模型），上下文变化则丢弃缓存 |
 | idle compaction | `compaction.auto: true` | 无活跃 turn、距上次模型请求 ≥ 300s 且估算上下文 ≥ `min(window, 200_000)` 时触发一次 `method: "idle"` 压缩（受冷却约束，失败只记 trace；下一轮入口或空闲 ticker 触发） |
-| agent 主动压缩 | 内置工具 `compact` | 模型在上下文约 60%+ 或有任务边界时主动调用：`compact({focus?, keep?, forNext?, notes?})`；工具只登记请求并返回 ack，压缩在**下一模型步开头**（本批工具结果全部落盘后）以 `method: "agent"` 执行，每 turn 最多一次。`keep` 喂给摘要器“必须原样保留”；`forNext` 给摘要加权；`notes` 原样放在摘要消息后（`## Notes for next steps`），下次压缩时作为 `<previous-notes>` 传给摘要器吸收；请求尾部附 `<context-usage>` 临时消息（不入库、不进锚点/指纹），system prompt 的上下文维护段引导模型在 ~60% 或任务边界主动调用；`ask` 模式下 `compact` 动作自动放行 |
+| agent 主动压缩 | 内置工具 `compact` | 模型在上下文约 60%+ 或有任务边界时主动调用：`compact({focus?, keep?, forNext?, notes?})`；工具只登记请求并返回 ack，压缩在**下一模型步开头**（本批工具结果全部落盘后）以 `method: "agent"` 执行，每 turn 最多一次；估算用量低于自动触发阈值一半（约 42%，提示文案称 ~50%）时**直接跳过**并返回非错误提示让模型继续，不调摘要模型。`keep` 喂给摘要器“必须原样保留”；`forNext` 给摘要加权；`notes` 原样放在摘要消息后（`## Notes for next steps`），下次压缩时作为 `<previous-notes>` 传给摘要器吸收；请求尾部附 `<context-usage>` 临时消息（不入库、不进锚点/指纹）；system prompt 与工具描述明确“何时不要调用”（低用量、增量小修改中途、同一任务反复调用）；`ask` 模式下 `compact` 动作自动放行 |
 
 - Orca 侧事件：`compaction_update`（开始/结束）与 `compaction_summary_chunk`（摘要流）；回执文本格式见 orca-compat（`compaction failed:`、`tokensBefore/tokensAfter`）。
 

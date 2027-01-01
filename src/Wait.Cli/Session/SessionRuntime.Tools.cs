@@ -78,6 +78,27 @@ public sealed partial class SessionRuntime
         }
 
         _agentCompactionRequested = true;
+
+        // Don't let the agent spend a summary call when context usage is low: compaction is for
+        // freeing meaningful space, not a ritual. Refuse below half the auto-compact trigger and
+        // tell the model to continue with the current context.
+        var compactionConfig = _svc.Config.Compaction!;
+        var model = _model;
+        if (model.ContextWindow > 0)
+        {
+            var trigger = ComputeAutoCompactTrigger(compactionConfig, model.ContextWindow);
+            var minimum = Math.Max(1, trigger / 2);
+            var used = EstimateCurrentContextTokens();
+            if (used < minimum)
+            {
+                var percent = (int)Math.Round(used * 100.0 / model.ContextWindow);
+                return new CompactRequestResult(
+                    true,
+                    $"Compaction skipped: context usage is {used}/{model.ContextWindow} tokens ({percent}%), below the ~50% threshold. "
+                    + "Continue working with the current context; call compact again in a later turn if usage grows.");
+            }
+        }
+
         _pendingAgentCompaction = new CompactionOptions(
             Focus: string.IsNullOrWhiteSpace(request.Focus) ? null : request.Focus.Trim(),
             Keep: request.Keep is { Count: > 0 } ? request.Keep : null,

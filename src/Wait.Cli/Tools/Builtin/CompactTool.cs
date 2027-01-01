@@ -16,7 +16,9 @@ public sealed class CompactTool : ITool
 
     public string Description =>
         "Summarize earlier conversation to free context while keeping recent messages intact. " +
-        "Call proactively when context usage passes ~60% and more work remains, or after finishing a subtask before starting an unrelated one. " +
+        "Call proactively ONLY when context usage passes ~60% and more work remains, or after finishing a subtask before starting an unrelated large one. " +
+        "Do NOT call when usage is low (< ~50%), while you are mid-way through small incremental edits or reasoning, or repeatedly within the same task — " +
+        "below ~50% usage the request is skipped and you should just continue. " +
         "Optional guidance: focus (what the summary should cover), keep (facts/constraints/paths that must be preserved verbatim), " +
         "forNext (what you plan to do next, used to weight the summary), notes (handoff notes for your future self, preserved verbatim after compaction). " +
         "Compaction runs before your next model step; at most one request per turn.";

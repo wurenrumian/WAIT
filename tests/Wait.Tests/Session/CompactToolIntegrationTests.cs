@@ -20,10 +20,15 @@ public sealed class CompactToolIntegrationTests
         });
 
     private static string ConfigWithSmallKeep() =>
-        RealAcpHarness.DefaultConfig.Replace(
-            "\"mcp\": { \"servers\": {} }",
-            "\"mcp\": { \"servers\": {} }, \"compaction\": { \"keepRecentTokens\": 1, \"preSummary\": false }",
-            StringComparison.Ordinal);
+        RealAcpHarness.DefaultConfig
+            .Replace("\"contextWindow\": 200000", "\"contextWindow\": 30000", StringComparison.Ordinal)
+            .Replace(
+                "\"mcp\": { \"servers\": {} }",
+                "\"mcp\": { \"servers\": {} }, \"compaction\": { \"keepRecentTokens\": 1, \"preSummary\": false, \"reservePercent\": 10, \"reserveMinTokens\": 100, \"maxTokens\": 100000 }",
+                StringComparison.Ordinal);
+
+    private static string LongPrompt(string marker) =>
+        marker + " " + new string('x', 45000);
 
     private static string MultiToolCallResponse(IReadOnlyList<(string CallId, string ToolName, string ArgumentsJson)> calls)
     {
@@ -90,7 +95,7 @@ public sealed class CompactToolIntegrationTests
         var sid = await h.InitializeAndNewSessionAsync();
 
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("FIRST-ANSWER"));
-        await h.SendAsync(PromptJson(3, sid, "first question"));
+        await h.SendAsync(PromptJson(3, sid, LongPrompt("OLD-QUESTION-MARKER")));
         var first = await h.ReadPromptResultAsync(3);
         Assert.Equal("FIRST-ANSWER", first.Text);
         Assert.Contains("context-usage", h.ModelServer.Requests[0].Body);
@@ -127,7 +132,7 @@ public sealed class CompactToolIntegrationTests
         Assert.Contains("## Notes for next steps", afterBody);
         Assert.Contains("NEXT: finish the parser change", afterBody);
         Assert.Contains("context-usage", afterBody);
-        Assert.DoesNotContain("first question", afterBody);
+        Assert.DoesNotContain("OLD-QUESTION-MARKER", afterBody);
 
         Assert.Contains(second.Updates, u =>
             u.GetProperty("sessionUpdate").GetString() == "tool_call" &&
@@ -167,7 +172,7 @@ public sealed class CompactToolIntegrationTests
         var sid = await h.InitializeAndNewSessionAsync();
 
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("FIRST-ANSWER"));
-        await h.SendAsync(PromptJson(3, sid, "first question"));
+        await h.SendAsync(PromptJson(3, sid, LongPrompt("OLD-QUESTION-MARKER")));
         await h.ReadPromptResultAsync(3);
 
         h.ModelServer.EnqueueSse(MultiToolCallResponse(
@@ -201,5 +206,32 @@ public sealed class CompactToolIntegrationTests
         var compaction = Assert.Single(entries, e =>
             e.TryGetProperty("type", out var t) && t.GetString() == "compaction");
         Assert.Equal("agent", compaction.GetProperty("method").GetString());
+    }
+
+    [Fact]
+    public async Task CompactTool_BelowThreshold_IsSkippedWithoutSummaryRequest()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse("call_compact", "compact", """{"focus":"too early"}"""));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("KEPT-GOING"));
+
+        await h.SendAsync(PromptJson(3, sid, "short task"));
+        var result = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("KEPT-GOING", result.Text);
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+
+        var entries = ReadLogEntries(SessionFile(h, sid));
+        Assert.DoesNotContain(entries, e =>
+            e.TryGetProperty("type", out var t) && t.GetString() == "compaction");
+        var toolResult = Assert.Single(entries, e =>
+            e.TryGetProperty("type", out var t) && t.GetString() == "message" &&
+            e.TryGetProperty("role", out var r) && r.GetString() == "toolResult" &&
+            e.TryGetProperty("toolCallId", out var id) && id.GetString() == "call_compact");
+        Assert.False(toolResult.TryGetProperty("isError", out var isError) && isError.GetBoolean());
+        Assert.Contains("Compaction skipped", toolResult.GetRawText());
+        Assert.Contains("threshold", toolResult.GetRawText(), StringComparison.OrdinalIgnoreCase);
     }
 }

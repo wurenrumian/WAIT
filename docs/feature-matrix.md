@@ -56,7 +56,7 @@ tags: [feature-matrix, roadmap]
 | 系统提示（cwd/shell/工具说明/项目指令 AGENTS.md/CLAUDE.md 等） | ✅ | | T-0018 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
-| `compact`（agent 主动请求压缩：`focus`/`keep`/`forNext`/`notes`） | ✅ | 工具只登记请求，下一模型步开头以 `method:"agent"` 执行；`notes` 原样保留在摘要后并可被下次压缩吸收；每 turn 一次 | T-0045 |
+| `compact`（agent 主动请求压缩：`focus`/`keep`/`forNext`/`notes`） | ✅ | 工具只登记请求，下一模型步开头以 `method:"agent"` 执行；`notes` 原样保留在摘要后并可被下次压缩吸收；每 turn 一次；低于自动阈值一半直接跳过并提示继续；工具描述/system prompt 写明何时不要调用 | T-0045 |
 | `todo` 工具 / 后台 task 工具 / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉）；网络工具只做 `webfetch`/`websearch` | — |
 | `wait://session/*` 只读会话选择器 | ✅ | read/grep 读取渲染 transcript（offset/limit/literal/caseSensitive/context/limit），权限 resource 保持原始 URI | T-0029 |
 
