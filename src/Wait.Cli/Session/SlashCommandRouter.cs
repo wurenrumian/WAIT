@@ -10,6 +10,21 @@ namespace Wait.Cli.Session;
 /// </summary>
 public sealed class SlashCommandRouter
 {
+    /// <summary>True when <paramref name="userText"/> starts with one of the local session commands handled here.</summary>
+    public static bool IsBuiltin(string userText)
+    {
+        if (string.IsNullOrEmpty(userText) || userText[0] != '/')
+        {
+            return false;
+        }
+
+        var commandLine = userText.Split('\n', 2)[0].Trim();
+        return commandLine == "/model" || commandLine.StartsWith("/model ", StringComparison.Ordinal) ||
+               commandLine == "/context" ||
+               commandLine == "/shake" || commandLine.StartsWith("/shake ", StringComparison.Ordinal) ||
+               commandLine == "/compact" || commandLine.StartsWith("/compact ", StringComparison.Ordinal);
+    }
+
     public static async Task<bool> TryHandleAsync(string userText, SlashCommandContext ctx, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(userText);

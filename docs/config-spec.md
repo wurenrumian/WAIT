@@ -84,7 +84,8 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 ```
 
 - config 命令模板优先于目录同名命令（`CommandLoader.ReadTemplate` 读取 `CommandInfo.Template`）；同名目录命令的 `FilePath` 保留，config-only 命令 `FilePath` 为空。
-- `description` 缺省取模板首行；`agent`/`model`/`subtask` 保存到 `CommandInfo` 供 `SystemPromptBuilder`/`BuildAvailableCommands` 使用；`AcpHost` 通过 `CommandLoader.DiscoverFromConfig(config)` 加载（`command` map 优先于目录同名命令）。
+- `description` 缺省取模板首行；`agent`/`model`/`subtask` 保存到 `CommandInfo` 供 `SystemPromptBuilder`/`BuildAvailableCommands` 使用（仅元数据，不改 agent/model）；`AcpHost` 通过 `CommandLoader.DiscoverFromConfig(config)` 加载（`command` map 优先于目录同名命令）。
+- 调用：`/<name> [args]` 在会话内展开模板进 prompt（`$ARGUMENTS` 替换为 args；无占位符且 args 非空时附加到模板末尾），展开后的文本写入会话日志；模板不可读时本地回 `Command '/<name>' has no readable template.`。本地内建命令（`/model` `/context` `/shake` `/compact`）优先于同名自定义命令。
 - 旧 `commands: string[]` 目录数组保留（warning）；`commands` 写为 map 时作为 `command` 别名并 warning。
 
 ### skills
@@ -100,6 +101,8 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 ```
 
 - `skills.paths` 归一化为 `WaitConfig.Skills`（有效 roots）；`disable`/`enabled`/per-skill 覆盖保存于 `WaitConfig.SkillsOptions`；`disable: true` 时有效 `Skills` 为空，原始路径保存在 `SkillsOptions.Paths`。
+- 默认 roots：未配置 `skills.paths` 且未 disable 时，ConfigLoader 追加**存在的** `~/.agents/skills`（omp/Orca 约定）、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`；显式 `paths` 覆盖默认。
+- 调用：`/skill:<name> [args]` 展开 `SKILL.md` 正文 + `[Skill directory: <dir>]` 说明 + `User: <args>` 进 prompt（展开文本写入会话日志，重放不丢失）；未知技能本地回 `Unknown skill: <name>`、不调用模型。技能同时以 `skill:<name>` 广告到 ACP `available_commands_update`（Orca 识别为 skill 命令）。
 - `SkillLoader.DiscoverFromConfig(config)` / `Discover(roots, options)` 应用 disable/enabled/条目过滤；旧一参 `Discover(roots)` 保持原行为（不应用开关）。
 - 旧 `skills: string[]` 目录数组保留（warning）。
 

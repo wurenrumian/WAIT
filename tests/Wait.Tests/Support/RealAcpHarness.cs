@@ -84,8 +84,8 @@ public sealed class RealAcpHarness : IAsyncDisposable
             FileStore = fileStore,
             Permissions = result.Permissions,
             Shell = shell,
-            Skills = SkillLoader.Discover(result.Config.Skills ?? []),
-            Commands = CommandLoader.Discover(result.Config.Commands ?? []),
+            Skills = SkillLoader.DiscoverFromConfig(result.Config),
+            Commands = CommandLoader.DiscoverFromConfig(result.Config),
             SessionRootOverride = sessionRoot,
         };
         _sessions = new SessionManager(services);
@@ -158,11 +158,12 @@ public sealed class RealAcpHarness : IAsyncDisposable
         return JsonDocument.Parse(line!);
     }
 
-    public async Task<JsonDocument> ReadUntilIdAsync(int expectedId)
+    public async Task<JsonDocument> ReadUntilIdAsync(int expectedId, Action<JsonElement>? onFrame = null)
     {
         while (true)
         {
             var doc = await ReadFrameAsync();
+            onFrame?.Invoke(doc.RootElement);
             if (doc.RootElement.TryGetProperty("id", out var idProp) &&
                 idProp.ValueKind == JsonValueKind.Number &&
                 idProp.GetInt32() == expectedId)

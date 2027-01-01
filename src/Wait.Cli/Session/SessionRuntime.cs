@@ -452,6 +452,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         {
             yield return new AcpCommandInfo(command.Name, command.Description);
         }
+
+        foreach (var skill in _svc.Skills)
+        {
+            var description = string.IsNullOrWhiteSpace(skill.Description) ? "Skill" : skill.Description;
+            yield return new AcpCommandInfo($"skill:{skill.Name}", description);
+        }
     }
 
     public async Task<string> ExecuteTurnAsync(
@@ -469,15 +475,27 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             promptImages = PrepareImagesForStorage(promptImages);
         }
 
-        _store.AppendUserMessage(promptText, promptImages);
+        var isSlash = promptText.StartsWith('/');
+        var invocation = isSlash && !SlashCommandRouter.IsBuiltin(promptText)
+            ? PromptInvocations.TryExpand(promptText, _svc.Skills, _svc.Commands)
+            : null;
+        var promptForModel = invocation?.Text ?? promptText;
+        _store.AppendUserMessage(promptForModel, promptImages);
         MarkActivity();
         await SendUsageUpdateAsync(ct, useEstimate: true).ConfigureAwait(false);
 
-        // Slash commands are handled locally and never reach the model.
-        if (promptText.StartsWith('/'))
+        // Slash commands are handled locally and never reach the model; /skill:<name> and custom
+        // /<command> invocations are expanded into the prompt instead.
+        if (isSlash)
         {
             if (await SlashCommandRouter.TryHandleAsync(promptText, CreateSlashContext(), ct).ConfigureAwait(false))
             {
+                return "end_turn";
+            }
+
+            if (invocation is { Error: not null })
+            {
+                await SendTextAsync(invocation.Error, ct).ConfigureAwait(false);
                 return "end_turn";
             }
         }
@@ -485,7 +503,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         // A new real turn cancels any in-flight background summary (its result would race this turn)
         // but keeps an already completed, valid cache for the pre-prompt auto-compact check.
         _compaction.CancelPreSummary(clearCache: false);
-        var stopReason = await RunToolLoopAsync(promptText, ct).ConfigureAwait(false);
+        var stopReason = await RunToolLoopAsync(promptForModel, ct).ConfigureAwait(false);
         _compaction.SchedulePreSummaryIfEligible(_context);
         return stopReason;
     }

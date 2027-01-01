@@ -105,7 +105,7 @@ public static partial class ConfigLoader
         var config = DeserializeConfig(merged, warnings);
 
         // 8. defaults.
-        ApplyDefaults(config);
+        ApplyDefaults(config, cwd, userHome);
 
         // 9. permissions (low -> high): base policy -> user -> project far->near ->
         // overlay -> agent -> managed. Evaluated last-match-wins.
@@ -569,7 +569,7 @@ public static partial class ConfigLoader
 
     // ------------------------------------------------------------------ deserialize / defaults
 
-    private static void ApplyDefaults(WaitConfig cfg)
+    private static void ApplyDefaults(WaitConfig cfg, string cwd, string? userHome)
     {
         cfg.Agents ??= new Dictionary<string, AgentConfig>(StringComparer.Ordinal);
         cfg.Permissions ??= [];
@@ -588,6 +588,33 @@ public static partial class ConfigLoader
             {
                 cfg.SkillsOptions.Paths ??= new List<string>(cfg.Skills);
                 cfg.Skills = [];
+            }
+        }
+        else if (cfg.Skills.Count == 0 && cfg.SkillsOptions?.Paths is not { Count: > 0 })
+        {
+            // Default skill roots (only existing directories): user-level ~/.agents/skills
+            // (omp/Orca convention) and project .wait/skills + .agents/skills.
+            var defaultSkillRoots = new List<string>(3);
+            if (!string.IsNullOrWhiteSpace(userHome))
+            {
+                defaultSkillRoots.Add(Path.Combine(userHome, ".agents", "skills"));
+            }
+
+            defaultSkillRoots.Add(Path.Combine(cwd, ".wait", "skills"));
+            defaultSkillRoots.Add(Path.Combine(cwd, ".agents", "skills"));
+            foreach (var root in defaultSkillRoots)
+            {
+                try
+                {
+                    if (Directory.Exists(root))
+                    {
+                        cfg.Skills.Add(root);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    // Ignore unusable default roots.
+                }
             }
         }
 
