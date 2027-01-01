@@ -53,7 +53,9 @@ WAIT loads its config once when `w8` starts (its ACP host reads `config.jsonc` b
 
 ## Icon
 
-Provisional. `icon.svg` is the user's draft "w8" mark (monochrome `currentColor`, `viewBox="0 0 32 32"`, from WAIT's `tmp/scratch/specs/wait.svg`). It is embedded as `data:image/svg+xml;base64,…` in both `agent.icon` (the Agents row) and `package.json`'s `magpie.icon` (the Installed list), so no HTTPS URL is needed yet. Magpie stores the SVG and shows it like a provider icon.
+`icon.svg` is the WAIT "M1" mark: a gradient 8 (lime → teal → violet) rotated 12° clockwise, with an over-under waist twist, a halved waist shadow and an S2 crescent gloss, on a dark rounded tile with a soft glow (`viewBox="0 0 64 64"`, no width/height so the container sets the size). It is embedded as `data:image/svg+xml;base64,…` in both `agent.icon` (the Agents row) and `package.json`'s `magpie.icon` (the Installed list), so no HTTPS URL is needed. Magpie stores the SVG and shows it like a provider icon.
+
+A transparent, tightly cropped cutout of the same mark (`viewBox="9.15 9.15 45.7 45.7"`) is used for Orca's custom ACP agent icon, where the 14–16px icon sits on the row background without a tile.
 
 To replace it: drop the new SVG in `icon.svg`, base64-encode it into both `ICON` in `wait.agent.js` and `magpie.icon` in `package.json` (the test keeps all three identical), or switch both to an `https://` URL once the final icon is hosted.
 

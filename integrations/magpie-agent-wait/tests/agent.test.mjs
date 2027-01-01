@@ -713,7 +713,7 @@ test("package.json declares the agent plugin and matches the module's icon", () 
   assert.equal(pkg.magpie.agent, "./wait.agent.js");
   assert.equal(pkg.magpie.icon, expectedIcon);
   assert.equal(agent.icon, expectedIcon);
-  assert.ok(iconSvg.includes("<svg") && iconSvg.includes("viewBox=\"0 0 32 32\""));
+  assert.ok(iconSvg.includes("<svg") && iconSvg.includes("viewBox=\"0 0 64 64\""));
 
   for (const lang of ["en", "zh"]) {
     const summary = pkg.magpie.summary[lang];
