@@ -143,3 +143,24 @@ internal static class ProviderFixtures
         return events;
     }
 }
+
+/// <summary>Completes provider retry timers immediately so retry tests do not sleep on Retry-After.</summary>
+internal sealed class ImmediateTimeProvider : TimeProvider
+{
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        callback(state);
+        return new StubTimer();
+    }
+
+    private sealed class StubTimer : ITimer
+    {
+        public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+
+        public void Dispose()
+        {
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}

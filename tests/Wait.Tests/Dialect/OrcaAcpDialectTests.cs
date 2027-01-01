@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Wait.Tests.Dialect;
 
+[Collection("TimingSensitive")]
 public sealed class OrcaAcpDialectTests
 {
     private readonly OrcaAcpDialect _dialect = new();

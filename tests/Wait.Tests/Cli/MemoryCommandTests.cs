@@ -50,6 +50,7 @@ public sealed class MemoryCommandTests
     }
 }
 
+[Collection("TimingSensitive")]
 public sealed class DoctorCommandTests
 {
     private sealed class TempEnv : IDisposable

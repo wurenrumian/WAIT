@@ -23,6 +23,7 @@ using Xunit;
 
 namespace Wait.Tests.Transport;
 
+[Collection("TimingSensitive")]
 public sealed class GracefulShutdownTests
 {
     private static string PromptJson(int id, string sessionId, string text) =>

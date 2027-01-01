@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace Wait.Cli.Providers;
 
 /// <summary>OpenAI Responses API streaming client (POST /responses).</summary>
-internal sealed class OpenAiResponsesClient(HttpClient http) : SseProviderClientBase(http)
+internal sealed class OpenAiResponsesClient(HttpClient http, TimeProvider timeProvider) : SseProviderClientBase(http, timeProvider)
 {
     protected override string Api => ProviderAuth.OpenAiResponsesApi;
 

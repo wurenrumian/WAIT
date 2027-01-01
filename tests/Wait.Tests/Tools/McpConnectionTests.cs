@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Wait.Tests.Tools;
 
+[Collection("TimingSensitive")]
 public sealed class McpConnectionTests
 {
     private sealed class DelegateTransport : IMcpTransport

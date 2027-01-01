@@ -223,7 +223,7 @@ public sealed class OpenAiCompletionsClientTests
             "{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}",
             (HttpStatusCode)429,
             response => response.Headers.TryAddWithoutValidation("retry-after-ms", "1500")));
-        using var router = new ModelRouter(handler);
+        using var router = new ModelRouter(handler, timeProvider: new ImmediateTimeProvider());
         var request = ProviderFixtures.Request(
             "openai-completions",
             [ProviderFixtures.User("hi")],
@@ -244,7 +244,7 @@ public sealed class OpenAiCompletionsClientTests
             "upstream unavailable",
             HttpStatusCode.ServiceUnavailable,
             response => response.Headers.TryAddWithoutValidation("Retry-After", "2")));
-        using var router = new ModelRouter(handler);
+        using var router = new ModelRouter(handler, timeProvider: new ImmediateTimeProvider());
         var request = ProviderFixtures.Request(
             "openai-completions",
             [ProviderFixtures.User("hi")],

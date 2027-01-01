@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Wait.Tests.Platform;
 
+[Collection("TimingSensitive")]
 public sealed class Win32JobProcessRunnerTests
 {
     private static ShellPlan AutoPlan() => ShellResolver.Resolve(new ShellConfig { Kind = "auto" });
@@ -100,7 +101,7 @@ public sealed class Win32JobProcessRunnerTests
         var grandPid = 0;
         try
         {
-            var result = await runner.RunShellAsync(plan, command, temp.Root, CancellationToken.None, timeoutMs: 5000);
+            var result = await runner.RunShellAsync(plan, command, temp.Root, CancellationToken.None, timeoutMs: 3000);
 
             Assert.True(result.TimedOut);
             Assert.True(File.Exists(parentPidFile), "Parent PID file was not written before timeout.");

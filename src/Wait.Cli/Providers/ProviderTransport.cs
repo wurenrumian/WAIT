@@ -79,6 +79,7 @@ internal static class ProviderTransport
         Uri uri,
         Action<Utf8JsonWriter> writeBody,
         Action<HttpRequestMessage, HttpContent>? applyAuth,
+        TimeProvider timeProvider,
         CancellationToken ct)
     {
         var timeoutMs = request.Provider.TimeoutMs;
@@ -109,7 +110,7 @@ internal static class ProviderTransport
                 var timeoutError = new ProviderRequestException("Provider request timed out", retryable: true, inner: ex);
                 if (attempt < MaxRetryAttempts)
                 {
-                    await DelayRetryAsync(null, attempt, ct).ConfigureAwait(false);
+                    await DelayRetryAsync(null, attempt, timeProvider, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -120,7 +121,7 @@ internal static class ProviderTransport
                 var transportError = new ProviderRequestException($"Provider request failed: {ex.Message}", retryable: true, inner: ex);
                 if (attempt < MaxRetryAttempts)
                 {
-                    await DelayRetryAsync(null, attempt, ct).ConfigureAwait(false);
+                    await DelayRetryAsync(null, attempt, timeProvider, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -137,7 +138,7 @@ internal static class ProviderTransport
             if (ProviderErrorParser.IsRetryableStatus(status) && attempt < MaxRetryAttempts)
             {
                 response.Dispose();
-                await DelayRetryAsync(retryAfterMs, attempt, ct).ConfigureAwait(false);
+                await DelayRetryAsync(retryAfterMs, attempt, timeProvider, ct).ConfigureAwait(false);
                 continue;
             }
 
@@ -170,7 +171,7 @@ internal static class ProviderTransport
         }
     }
 
-    private static async Task DelayRetryAsync(int? retryAfterMs, int attempt, CancellationToken ct)
+    private static async Task DelayRetryAsync(int? retryAfterMs, int attempt, TimeProvider timeProvider, CancellationToken ct)
     {
         long delayMs;
         if (retryAfterMs is >= 0)
@@ -184,7 +185,7 @@ internal static class ProviderTransport
 
         if (delayMs > 0)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), timeProvider, ct).ConfigureAwait(false);
         }
     }
 

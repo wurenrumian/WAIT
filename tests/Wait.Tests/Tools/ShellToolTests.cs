@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Wait.Tests.Tools;
 
+[Collection("TimingSensitive")]
 public sealed class ShellToolTests
 {
     private static string SlowCommand()

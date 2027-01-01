@@ -3,6 +3,7 @@ using Xunit;
 
 namespace Wait.Tests.Config;
 
+[Collection("TimingSensitive")]
 public sealed class PermissionEngineTests
 {
     [Fact]

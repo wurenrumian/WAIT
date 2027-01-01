@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Wait.Tests.Cli;
 
+[Collection("TimingSensitive")]
 public sealed class BenchCommandTests
 {
     private static readonly string[] RequiredFields =

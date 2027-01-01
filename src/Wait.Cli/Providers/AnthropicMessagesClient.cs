@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace Wait.Cli.Providers;
 
 /// <summary>Anthropic Messages API streaming client (POST /messages).</summary>
-internal sealed class AnthropicMessagesClient(HttpClient http) : SseProviderClientBase(http)
+internal sealed class AnthropicMessagesClient(HttpClient http, TimeProvider timeProvider) : SseProviderClientBase(http, timeProvider)
 {
     private const string AnthropicVersion = "2023-06-01";
 

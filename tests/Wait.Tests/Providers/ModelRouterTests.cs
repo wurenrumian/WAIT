@@ -7,6 +7,7 @@ using Xunit;
 
 namespace Wait.Tests.Providers;
 
+[Collection("TimingSensitive")]
 public sealed class ModelRouterTests
 {
     [Theory]

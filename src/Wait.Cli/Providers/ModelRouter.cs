@@ -12,7 +12,7 @@ public sealed class ModelRouter : IModelClient, IDisposable
     private readonly IReadOnlyDictionary<string, IModelClient> _clients;
     private bool _disposed;
 
-    public ModelRouter(HttpMessageHandler? handler = null, TimeSpan? timeout = null)
+    public ModelRouter(HttpMessageHandler? handler = null, TimeSpan? timeout = null, TimeProvider? timeProvider = null)
     {
         if (handler is null)
         {
@@ -34,12 +34,13 @@ public sealed class ModelRouter : IModelClient, IDisposable
         }
 
         _http.Timeout = timeout ?? Timeout.InfiniteTimeSpan;
+        var retryTime = timeProvider ?? TimeProvider.System;
         _clients = new Dictionary<string, IModelClient>(StringComparer.Ordinal)
         {
-            [ProviderAuth.OpenAiCompletionsApi] = new OpenAiCompletionsClient(_http),
-            [ProviderAuth.OpenAiResponsesApi] = new OpenAiResponsesClient(_http),
-            [ProviderAuth.AnthropicMessagesApi] = new AnthropicMessagesClient(_http),
-            [ProviderAuth.GoogleGenAiApi] = new GoogleGenAiClient(_http),
+            [ProviderAuth.OpenAiCompletionsApi] = new OpenAiCompletionsClient(_http, retryTime),
+            [ProviderAuth.OpenAiResponsesApi] = new OpenAiResponsesClient(_http, retryTime),
+            [ProviderAuth.AnthropicMessagesApi] = new AnthropicMessagesClient(_http, retryTime),
+            [ProviderAuth.GoogleGenAiApi] = new GoogleGenAiClient(_http, retryTime),
         };
     }
 

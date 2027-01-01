@@ -17,9 +17,10 @@ internal interface IProviderStreamSession
 /// IOException wrapping and secret scrubbing. Clients only supply their request body writer,
 /// endpoint/auth specifics and per-stream SSE event processing.
 /// </summary>
-internal abstract class SseProviderClientBase(HttpClient http) : IModelClient
+internal abstract class SseProviderClientBase(HttpClient http, TimeProvider timeProvider) : IModelClient
 {
     private readonly HttpClient _http = http ?? throw new ArgumentNullException(nameof(http));
+    private readonly TimeProvider _time = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
     protected abstract string Api { get; }
 
@@ -49,6 +50,7 @@ internal abstract class SseProviderClientBase(HttpClient http) : IModelClient
             uri,
             writer => WriteRequestBody(writer, request),
             (req, content) => ApplyAuth(req, content, apiKey),
+            _time,
             ct).ConfigureAwait(false);
         await using var stream = await ProviderTransport.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
 

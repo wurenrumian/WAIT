@@ -134,6 +134,7 @@ public sealed class McpResolveTests
     }
 }
 
+[Collection("TimingSensitive")]
 public sealed class McpStdioTests
 {
     private sealed class StdioTestContext : IAsyncDisposable

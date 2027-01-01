@@ -1,5 +1,10 @@
 using Xunit;
 
-// Timing-sensitive integration tests (process timeouts, gateway probes, MCP stdio) share CPU with
-// the rest of the suite; run collections sequentially so wall-clock assertions are deterministic.
-[assembly: CollectionBehavior(DisableTestParallelization = true)]
+// Tests that assert tight wall-clock bounds, spawn real processes, or mutate process-global state
+// (environment variables, current culture) run one at a time in this collection; every other
+// collection runs in parallel (GUID-isolated temp dirs, ephemeral ports).
+[CollectionDefinition(TimingSensitiveCollection.Name, DisableParallelization = true)]
+public sealed class TimingSensitiveCollection
+{
+    public const string Name = "TimingSensitive";
+}

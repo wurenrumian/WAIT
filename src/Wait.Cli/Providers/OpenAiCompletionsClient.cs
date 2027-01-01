@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace Wait.Cli.Providers;
 
 /// <summary>OpenAI Chat Completions streaming client (POST /chat/completions).</summary>
-internal sealed class OpenAiCompletionsClient(HttpClient http) : SseProviderClientBase(http)
+internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider timeProvider) : SseProviderClientBase(http, timeProvider)
 {
     private static readonly string[] ReasoningFields = ["reasoning_content", "reasoning"];
 

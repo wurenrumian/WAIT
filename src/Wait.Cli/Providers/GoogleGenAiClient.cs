@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Wait.Cli.Providers;
 
 /// <summary>Google Generative Language (Gemini) streaming client (POST /models/{model}:streamGenerateContent?alt=sse).</summary>
-internal sealed class GoogleGenAiClient(HttpClient http) : SseProviderClientBase(http)
+internal sealed class GoogleGenAiClient(HttpClient http, TimeProvider timeProvider) : SseProviderClientBase(http, timeProvider)
 {
     protected override string Api => ProviderAuth.GoogleGenAiApi;
 

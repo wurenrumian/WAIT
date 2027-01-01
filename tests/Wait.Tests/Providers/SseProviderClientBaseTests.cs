@@ -8,7 +8,7 @@ namespace Wait.Tests.Providers;
 
 public sealed class SseProviderClientBaseTests
 {
-    private sealed class TestStreamClient(HttpClient http) : SseProviderClientBase(http)
+    private sealed class TestStreamClient(HttpClient http, TimeProvider? timeProvider = null) : SseProviderClientBase(http, timeProvider ?? TimeProvider.System)
     {
         protected override string Api => "test-api";
 
