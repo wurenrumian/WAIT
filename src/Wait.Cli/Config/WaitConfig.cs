@@ -308,7 +308,6 @@ public sealed class ImagesConfig
     public int MaxBytes { get; set; } = 524288;
     public double EvictionStep { get; set; } = 0.25;
     public bool BlockImages { get; set; }
-    public bool DescribeForTextModels { get; set; }
 }
 
 public sealed class CodeModeConfig

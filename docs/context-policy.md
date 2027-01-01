@@ -23,7 +23,7 @@
 | 缩放阈值 | >1568 px 或 >500 KiB | 按 1568 长边等比缩放，编码后 ≤500 KiB（JPEG/WebP，按模型能力） |
 | `images.evictionStep` | 0.25 | 超 provider 图片数上限时按 25% 步进淘汰最旧图片（避免每来一张就破坏 prompt cache）；0 = 只丢超出数 |
 | `images.blockImages` | false | true 时从不发图给模型 |
-| `images.describeForTextModels` | — | 文本模型：用 vision 模型先描述再喂；v1 可选 |
+| 文本模型图片描述（原 `images.describeForTextModels`） | — | 未实现（无配置键）；v1 可选 |
 | `read image?q=` | — | 走 vision 角色（v1 可选） |
 
 实现：图片存盘为压缩 blob，发送时逐张解码（1568² RGBA ≈ 10 MB/张峰值，一次一张）。Windows 用 WIC。

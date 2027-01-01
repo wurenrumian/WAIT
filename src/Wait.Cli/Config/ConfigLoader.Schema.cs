@@ -146,8 +146,7 @@ public static partial class ConfigLoader
                 "maxDimension": { "type": "integer", "default": 1568 },
                 "maxBytes": { "type": "integer", "default": 524288 },
                 "evictionStep": { "type": "number", "default": 0.25 },
-                "blockImages": { "type": "boolean", "default": false },
-                "describeForTextModels": { "type": "boolean", "default": false }
+                "blockImages": { "type": "boolean", "default": false }
               }
             },
             "codeMode": {
@@ -400,6 +399,7 @@ public static partial class ConfigLoader
                 "thinking": { "$ref": "#/$defs/thinking" },
                 "variants": {
                   "type": "object",
+                  "description": "OpenCode model variants (parsed and exposed only; not applied to requests or ACP models)",
                   "additionalProperties": {
                     "type": "object",
                     "properties": {
@@ -412,7 +412,7 @@ public static partial class ConfigLoader
                     }
                   }
                 },
-                "options": { "type": "object", "description": "OpenCode model options (parsed and exposed only)" },
+                "options": { "type": "object", "description": "OpenCode model options (parsed and exposed only; not applied to requests)" },
                 "compatibility": {
                   "type": "object",
                   "description": "OpenCode provider compatibility hints (parsed and exposed only; protocol behavior unchanged)",

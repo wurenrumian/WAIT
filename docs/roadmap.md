@@ -38,7 +38,7 @@
 
 - soft compaction：触发阈值 `window − max(16384, 15%)`（封顶 `maxTokens=690000`）、`keepRecentTokens=20000`、后台预摘要、idle compaction、用户 `/compact [focus]`、agent 主动 `compact` 工具（`focus`/`keep`/`forNext`/`notes`，`method:"agent"`，低用量跳过）。
 - 会话恢复：`session/load` + reduction 回放 + append-only 崩溃修复；`compaction_update` / `compaction_summary_chunk` / 实时 `usage_update`。
-- 可选未做：`images.describeForTextModels`；Orca 实机压缩分隔条验收随 T-0001。
+- 可选未做：文本模型图片描述（原 `images.describeForTextModels`，未实现且不提供配置键）；Orca 实机压缩分隔条验收随 T-0001。
 
 ## 后续
 
