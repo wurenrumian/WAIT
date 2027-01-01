@@ -43,7 +43,7 @@
 ## 后续
 
 - **T-0001** Orca 实机联调与黄金帧固化（`command` 填 `w8.exe` 的绝对路径 + `args=["acp"]`，走通普通对话、`session/set_model`、`session/load`、权限弹窗、Cancel、`/context`；抓脱敏 fixture）。
-- **T-0019** 仓库基线：MIT `LICENSE` 已加（2027-01-01）；待办：git remote、CI、npm 发布。
+- **T-0019** 仓库基线：MIT `LICENSE`、公开 GitHub 仓库 `wurenrumian/WAIT`、CI（`.github/workflows/ci.yml`：`verify.ps1` + 插件 node 测试 + `w8.exe` artifact）已就绪；待办：npm 发布与 community registry PR。
 - **T-0020** `w8 serve`：本机 HTTP/SSE 入口（`POST /rpc` + `GET /events`，loopback + bearer；方案见 `tmp/docs/plans/network-entry-points.md`）。
 - **T-0016** v1：linux-x64 / osx-arm64 原语（setsid/killpg、flock、图片编解码）、`StandardAcpDialect`、ACP Registry 打包。
 - **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library`（指令/skills 根）与 `own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
