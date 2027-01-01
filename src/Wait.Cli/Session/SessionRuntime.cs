@@ -39,7 +39,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     private readonly SessionContextState _context;
     private readonly CompactionCoordinator _compaction;
     private readonly ToolExecutionPipeline _toolPipeline;
-    private readonly ISlashCommandRouter _slashRouter;
     private readonly string _systemPrompt;
     private readonly long _systemEstimateTokens;
     private readonly TimeProvider _time;
@@ -187,7 +186,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             Planner = _planner,
             Gate = new CacheAwareGate(),
         });
-        _slashRouter = new SlashCommandRouter();
         _lastActivityAt = _time.GetUtcNow();
         _idleTask = Task.Run(RunIdleLoopAsync);
         _lockHeartbeatTask = _sessionLock is null ? Task.CompletedTask : Task.Run(RunLockHeartbeatAsync);
@@ -267,8 +265,6 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             MarkActivity();
         }
     }
-
-    public void SetEffort(string? effort) => _effort = effort;
 
     public static Task<SessionRuntime> OpenAsync(
         SessionServices services,
@@ -468,7 +464,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         // Slash commands are handled locally and never reach the model.
         if (promptText.StartsWith('/'))
         {
-            if (await _slashRouter.TryHandleAsync(promptText, CreateSlashContext(), ct).ConfigureAwait(false))
+            if (await SlashCommandRouter.TryHandleAsync(promptText, CreateSlashContext(), ct).ConfigureAwait(false))
             {
                 return "end_turn";
             }

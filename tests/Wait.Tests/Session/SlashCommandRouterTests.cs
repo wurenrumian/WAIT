@@ -73,13 +73,12 @@ public sealed class SlashCommandRouterTests
     }
 
     private static readonly OrcaAcpDialect Dialect = new();
-    private static readonly SlashCommandRouter Router = new();
 
     [Fact]
     public async Task ModelCommand_NoArg_ReportsCurrentModel()
     {
         var fake = new FakeContext();
-        var handled = await Router.TryHandleAsync("/model", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/model", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(["Current model: fake/a"], fake.Texts);
@@ -90,7 +89,7 @@ public sealed class SlashCommandRouterTests
     public async Task ModelCommand_WithArg_AppliesAndFormatsReply()
     {
         var fake = new FakeContext();
-        var handled = await Router.TryHandleAsync("/model fake/b", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/model fake/b", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal("fake/b", fake.AppliedModel);
@@ -101,7 +100,7 @@ public sealed class SlashCommandRouterTests
     public async Task ModelCommand_UnknownArg_FormatsUnknownModelReply()
     {
         var fake = new FakeContext { AcceptModel = false };
-        var handled = await Router.TryHandleAsync("/model nope", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/model nope", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal([Dialect.FormatUnknownModelReply("nope")], fake.Texts);
@@ -111,7 +110,7 @@ public sealed class SlashCommandRouterTests
     public async Task ContextCommand_SendsReport()
     {
         var fake = new FakeContext { ContextReport = "used 10" };
-        var handled = await Router.TryHandleAsync("/context", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/context", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(["used 10"], fake.Texts);
@@ -121,7 +120,7 @@ public sealed class SlashCommandRouterTests
     public async Task ShakeCommand_InvalidMode_SendsUsageAndDoesNotPlan()
     {
         var fake = new FakeContext();
-        var handled = await Router.TryHandleAsync("/shake bogus", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/shake bogus", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Null(fake.PlannedMode);
@@ -132,7 +131,7 @@ public sealed class SlashCommandRouterTests
     public async Task ShakeCommand_4kMode_ProtectsRecentTokensAndReportsNothingToShake()
     {
         var fake = new FakeContext();
-        var handled = await Router.TryHandleAsync("/shake 4k", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/shake 4k", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(ShakeMode.All, fake.PlannedMode);
@@ -185,7 +184,7 @@ public sealed class SlashCommandRouterTests
             CompactAsync = (_, _) => Task.FromResult<string?>(null),
         };
 
-        var handled = await Router.TryHandleAsync("/shake elide", context, CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/shake elide", context, CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(ShakeMode.Elide, fake.PlannedMode);
@@ -198,7 +197,7 @@ public sealed class SlashCommandRouterTests
     public async Task CompactCommand_PassesFocusAndSendsReply()
     {
         var fake = new FakeContext { CompactReply = "Compacted." };
-        var handled = await Router.TryHandleAsync("/compact keep decisions", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/compact keep decisions", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(1, fake.CompactCalls);
@@ -210,7 +209,7 @@ public sealed class SlashCommandRouterTests
     public async Task CompactCommand_NoReply_SendsNothing()
     {
         var fake = new FakeContext { CompactReply = null };
-        var handled = await Router.TryHandleAsync("/compact", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("/compact", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.True(handled);
         Assert.Equal(1, fake.CompactCalls);
@@ -222,7 +221,7 @@ public sealed class SlashCommandRouterTests
     public async Task NonSlashText_ReturnsFalseWithoutCallbacks()
     {
         var fake = new FakeContext();
-        var handled = await Router.TryHandleAsync("hello\n/context", fake.ToContext(Dialect), CancellationToken.None);
+        var handled = await SlashCommandRouter.TryHandleAsync("hello\n/context", fake.ToContext(Dialect), CancellationToken.None);
 
         Assert.False(handled);
         Assert.Empty(fake.Texts);

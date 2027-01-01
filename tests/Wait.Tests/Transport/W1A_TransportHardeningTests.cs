@@ -191,7 +191,7 @@ public sealed class W1A_TransportHardeningTests
     }
 
     [Fact]
-    public void TraceLogger_LogAfterDispose_DoesNotThrow()
+    public async Task TraceLogger_LogAfterDispose_DoesNotThrow()
     {
         var path = Path.Combine(Path.GetTempPath(), "w8-trace-" + Guid.NewGuid().ToString("N") + ".jsonl");
         try
@@ -215,7 +215,7 @@ public sealed class W1A_TransportHardeningTests
             }
 
             tasks.Add(Task.Run(concurrent.Dispose));
-            Assert.True(Task.WaitAll([.. tasks], TimeSpan.FromSeconds(10)));
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
         {
@@ -304,7 +304,7 @@ public sealed class W1A_TransportHardeningTests
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         public override int Read(byte[] buffer, int offset, int count) =>
-            ReadAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
+            ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
 
         public override void Flush()
         {
@@ -351,7 +351,7 @@ public sealed class W1A_TransportHardeningTests
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
         public override int Read(byte[] buffer, int offset, int count) =>
-            ReadAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
+            ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
 
         public override void Flush()
         {

@@ -81,16 +81,16 @@ public sealed class ProbeSessionManager : IAcpSessionDispatcher
             return;
         }
 
-        if (method == "session/cancel" && parameters is not null)
+        if (method == "session/cancel")
         {
-            var cancelParams = parameters.Value.Deserialize(AcpJsonContext.Default.SessionCancelParams);
-            if (cancelParams is null)
+            var sessionId = SessionNotificationParams.TryReadCancelSessionId(parameters);
+            if (sessionId is null)
             {
                 return;
             }
 
-            _trace.Log("session", $"Cancelling active turn for {cancelParams.SessionId}");
-            if (_probes.TryGetValue(cancelParams.SessionId, out var probe))
+            _trace.Log("session", $"Cancelling active turn for {sessionId}");
+            if (_probes.TryGetValue(sessionId, out var probe))
             {
                 probe.CancelActiveTurn();
             }

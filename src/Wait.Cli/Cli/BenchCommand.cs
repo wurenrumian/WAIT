@@ -763,7 +763,7 @@ public static class BenchCommand
 
     private static double Round2(double value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
-    private static void WriteJson(TextWriter output, IReadOnlyList<BenchReportDto> results)
+    private static void WriteJson(TextWriter output, List<BenchReportDto> results)
     {
         if (results.Count == 1)
         {

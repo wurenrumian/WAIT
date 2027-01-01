@@ -380,28 +380,6 @@ public static partial class ConfigLoader
     private static bool HasNonNullKey(Dictionary<string, object?> dict, string name) =>
         TryGetKey(dict, name, out var key) && dict[key] is not null;
 
-    private static void ValidateLongField(
-        Dictionary<string, object?> dict,
-        string name,
-        string label,
-        string path,
-        List<string> warnings)
-    {
-        if (!TryGetKey(dict, name, out var key) || dict[key] is null)
-        {
-            return;
-        }
-
-        if (TryGetLong(dict[key], out var value))
-        {
-            dict[key] = value;
-            return;
-        }
-
-        AddWarning(warnings, $"invalid {label} in {path}: expected integer");
-        dict.Remove(key);
-    }
-
     private static void ValidatePositiveLongField(
         Dictionary<string, object?> dict,
         string name,

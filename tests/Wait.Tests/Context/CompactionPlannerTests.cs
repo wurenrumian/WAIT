@@ -21,7 +21,7 @@ public sealed class CompactionPlannerTests
 
     private static long FixedEstimator(ChatMessage _) => 10;
 
-    private static void AssertCutSafe(IReadOnlyList<ChatMessage> messages, CompactionCut cut)
+    private static void AssertCutSafe(List<ChatMessage> messages, CompactionCut cut)
     {
         var preview = new List<ChatMessage>
         {

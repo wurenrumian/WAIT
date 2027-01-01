@@ -122,12 +122,7 @@ public sealed class GrepTool : ITool
                 limit));
         }
 
-        string root;
-        if (string.IsNullOrWhiteSpace(rawPath))
-        {
-            root = invocation.Cwd;
-        }
-        else if (!ToolArguments.TryResolvePath(invocation.Cwd, rawPath, out root, out error))
+        if (!ToolArguments.TryResolveSearchRoot(invocation.Cwd, rawPath, out var root, out error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }

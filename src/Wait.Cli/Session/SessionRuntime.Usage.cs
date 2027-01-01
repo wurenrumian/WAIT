@@ -16,20 +16,6 @@ namespace Wait.Cli.Session;
 
 public sealed partial class SessionRuntime
 {
-    private static SessionUsage ToSessionUsage(UsageEvent usage)
-    {
-        var cacheRead = usage.CacheReadTokens ?? 0;
-        var cacheWrite = usage.CacheWriteTokens ?? 0;
-        return new SessionUsage
-        {
-            Input = usage.InputTokens,
-            Output = usage.OutputTokens,
-            CacheRead = cacheRead,
-            CacheWrite = cacheWrite,
-            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
-        };
-    }
-
     private static bool IsIncompleteEmptyResponse(
         string stopReason,
         string text,

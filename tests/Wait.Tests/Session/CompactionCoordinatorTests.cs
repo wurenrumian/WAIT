@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Cli.Dialect;
@@ -70,7 +71,7 @@ public sealed class CompactionCoordinatorTests : IDisposable
 
     private sealed class EmptyModelClient : IModelClient
     {
-        public async IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, CancellationToken ct)
+        public async IAsyncEnumerable<ModelStreamEvent> StreamAsync(ModelRequest request, [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.CompletedTask;
             yield break;

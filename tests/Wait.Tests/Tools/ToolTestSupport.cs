@@ -63,7 +63,12 @@ internal sealed class ToolHarness : IDisposable
         return tool.ExecuteAsync(invocation, ct);
     }
 
-    public Dictionary<string, object?> Args(params (string Key, object? Value)[] pairs)
+    public void Dispose() => _temp.Dispose();
+}
+
+internal static class ToolHarnessArgs
+{
+    public static Dictionary<string, object?> Args(this ToolHarness _, params (string Key, object? Value)[] pairs)
     {
         var dict = new Dictionary<string, object?>();
         foreach (var (key, value) in pairs)
@@ -73,6 +78,4 @@ internal sealed class ToolHarness : IDisposable
 
         return dict;
     }
-
-    public void Dispose() => _temp.Dispose();
 }

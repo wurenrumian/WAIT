@@ -264,6 +264,19 @@ internal static class ToolArguments
         return false;
     }
 
+    /// <summary>Resolves an optional <c>path</c> argument against the tool cwd (blank means cwd).</summary>
+    public static bool TryResolveSearchRoot(string cwd, string? rawPath, out string root, out string error)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            root = cwd;
+            error = string.Empty;
+            return true;
+        }
+
+        return TryResolvePath(cwd, rawPath, out root, out error);
+    }
+
     public static string TryReadString(JsonElement args, string name)
     {
         if (args.ValueKind == JsonValueKind.Object &&
@@ -276,15 +289,4 @@ internal static class ToolArguments
         return string.Empty;
     }
 
-    public static string TryReadStringOrFallback(JsonElement args, string name, string fallback)
-    {
-        if (args.ValueKind == JsonValueKind.Object &&
-            args.TryGetProperty(name, out var prop) &&
-            prop.ValueKind == JsonValueKind.String)
-        {
-            return prop.GetString() ?? fallback;
-        }
-
-        return fallback;
-    }
 }

@@ -197,7 +197,7 @@ public sealed class OpenCodeShapeSkillsCommandsTests : IDisposable
             Assert.True(result.Config.SkillsOptions!.Disable);
             Assert.Equal([skillsRoot], result.Config.SkillsOptions.Paths);
             // Effective roots are empty so existing callers (Program -> Discover(roots)) discover nothing.
-            Assert.Empty(result.Config.Skills);
+            Assert.Empty(result.Config.Skills ?? []);
             Assert.Empty(SkillLoader.Discover(result.Config.Skills ?? [], result.Config.SkillsOptions));
             Assert.Empty(SkillLoader.DiscoverFromConfig(result.Config));
         }

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Wait.Cli.Config;
 using Wait.Cli.Platform.Windows;
 using Xunit;
@@ -106,8 +107,8 @@ public sealed class Win32JobProcessRunnerTests
             Assert.True(result.TimedOut);
             Assert.True(File.Exists(parentPidFile), "Parent PID file was not written before timeout.");
             Assert.True(File.Exists(grandPidFile), "Grandchild PID file was not written before timeout.");
-            parentPid = int.Parse(File.ReadAllText(parentPidFile).Trim());
-            grandPid = int.Parse(File.ReadAllText(grandPidFile).Trim());
+            parentPid = int.Parse(File.ReadAllText(parentPidFile).Trim(), CultureInfo.InvariantCulture);
+            grandPid = int.Parse(File.ReadAllText(grandPidFile).Trim(), CultureInfo.InvariantCulture);
 
             Assert.True(
                 await ProcessTestUtil.WaitUntilProcessGoneAsync(parentPid, TimeSpan.FromSeconds(2)),

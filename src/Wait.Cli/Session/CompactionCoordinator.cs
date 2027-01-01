@@ -775,26 +775,12 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
                     break;
                 case UsageEvent eventUsage:
-                    usage = ToSessionUsage(eventUsage);
+                    usage = SessionUsage.From(eventUsage);
                     break;
             }
         }
 
         return (summary.ToString().Trim(), usage);
-    }
-
-    private static SessionUsage ToSessionUsage(UsageEvent usage)
-    {
-        var cacheRead = usage.CacheReadTokens ?? 0;
-        var cacheWrite = usage.CacheWriteTokens ?? 0;
-        return new SessionUsage
-        {
-            Input = usage.InputTokens,
-            Output = usage.OutputTokens,
-            CacheRead = cacheRead,
-            CacheWrite = cacheWrite,
-            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
-        };
     }
 
     private static void AddUsage(SessionUsage target, SessionUsage add)

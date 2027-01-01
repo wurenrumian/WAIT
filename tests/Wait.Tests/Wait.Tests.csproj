@@ -3,7 +3,8 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <RootNamespace>Wait.Tests</RootNamespace>
-    <NoWarn>$(NoWarn);CA1707</NoWarn>
+    <!-- CA1861: test assertions intentionally pass literal expectation arrays once per call. -->
+    <NoWarn>$(NoWarn);CA1707;CA1861</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

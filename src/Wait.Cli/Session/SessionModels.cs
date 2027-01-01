@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
 
 namespace Wait.Cli.Session;
@@ -50,6 +51,34 @@ public sealed class SessionUsage
     public long CacheRead { get; set; }
     public long CacheWrite { get; set; }
     public long TotalTokens { get; set; }
+
+    public static SessionUsage From(UsageEvent usage)
+    {
+        var cacheRead = usage.CacheReadTokens ?? 0;
+        var cacheWrite = usage.CacheWriteTokens ?? 0;
+        return new SessionUsage
+        {
+            Input = usage.InputTokens,
+            Output = usage.OutputTokens,
+            CacheRead = cacheRead,
+            CacheWrite = cacheWrite,
+            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
+        };
+    }
+}
+
+internal static class SessionNotificationParams
+{
+    /// <summary>Reads the session id of a <c>session/cancel</c> notification, or null when absent/invalid.</summary>
+    public static string? TryReadCancelSessionId(JsonElement? parameters)
+    {
+        if (parameters is null)
+        {
+            return null;
+        }
+
+        return parameters.Value.Deserialize(AcpJsonContext.Default.SessionCancelParams)?.SessionId;
+    }
 }
 
 /// <summary>One content part inside a v2 message entry (text / thinking / toolCall / image).</summary>

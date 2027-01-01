@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Wait.Cli.Context;
 using Wait.Cli.Providers;
@@ -363,7 +364,7 @@ public sealed class ContextGuardsTests
     [Fact]
     public async Task IdleFlush_TriggersOnceAfter30Minutes_AndRecomputesFallback()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         await using var h = await RealAcpHarness.StartAsync(timeProvider: time);
         var sid = await h.InitializeAndNewSessionAsync();
         var runtime = h.Sessions.GetRuntime(sid)!;
@@ -404,7 +405,7 @@ public sealed class ContextGuardsTests
     [Fact]
     public async Task IdleCompaction_TriggersAfter300sAbove200kThreshold_Once()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "reservePercent": 15, "reserveMinTokens": 16384, "maxTokens": 690000, "preSummary": false }""");
         await using var h = await RealAcpHarness.StartAsync(config, time);
         var sid = await h.InitializeAndNewSessionAsync();
@@ -415,11 +416,11 @@ public sealed class ContextGuardsTests
         var turn = await h.ReadPromptResultAsync(3);
         Assert.Equal("ok", turn.Text);
         Assert.True(runtime.EstimateCurrentContextTokens() >= 200_000, $"estimate={runtime.EstimateCurrentContextTokens()}");
-        Assert.Equal(1, h.ModelServer.Requests.Count);
+        Assert.Single(h.ModelServer.Requests);
 
         time.Advance(TimeSpan.FromSeconds(299));
         Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(1, h.ModelServer.Requests.Count);
+        Assert.Single(h.ModelServer.Requests);
 
         time.Advance(TimeSpan.FromSeconds(1));
         h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("IDLE-SUMMARY"));
@@ -439,7 +440,7 @@ public sealed class ContextGuardsTests
     [Fact]
     public async Task IdleCompaction_BelowThreshold_DoesNotTrigger()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
         await using var h = await RealAcpHarness.StartAsync(config, time);
         var sid = await h.InitializeAndNewSessionAsync();
@@ -451,13 +452,13 @@ public sealed class ContextGuardsTests
 
         time.Advance(TimeSpan.FromSeconds(301));
         Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(1, h.ModelServer.Requests.Count);
+        Assert.Single(h.ModelServer.Requests);
     }
 
     [Fact]
     public async Task IdleCompaction_DoesNotRunWhileTurnActive()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
         await using var h = await RealAcpHarness.StartAsync(config, time);
         var sid = await h.InitializeAndNewSessionAsync();
@@ -486,7 +487,7 @@ public sealed class ContextGuardsTests
     [Fact]
     public async Task IdleCompaction_RespectsAutoCompactCooldown()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z"));
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(40_000, """{ "keepRecentTokens": 10000, "reservePercent": 10, "reserveMinTokens": 1000, "maxTokens": 100000, "preSummary": false }""");
         await using var h = await RealAcpHarness.StartAsync(config, time);
         var sid = await h.InitializeAndNewSessionAsync();

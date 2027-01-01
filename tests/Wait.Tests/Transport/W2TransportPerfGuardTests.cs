@@ -30,13 +30,13 @@ public sealed class W2TransportPerfGuardTests
         var first = Send(0);
         await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(5));
 
-        var rest = new List<ValueTask>(15);
+        var rest = new List<Task>(15);
         for (var i = 1; i < 16; i++)
         {
-            rest.Add(Send(i));
+            rest.Add(Send(i).AsTask());
         }
 
-        await Task.WhenAll(rest.Select(static v => v.AsTask()));
+        await Task.WhenAll(rest);
         output.ReleaseFirstWrite();
 
         await output.FirstFlushObserved.WaitAsync(TimeSpan.FromSeconds(5));

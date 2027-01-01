@@ -5,11 +5,14 @@ using Xunit;
 // continuations (10s harness timeouts start firing).
 [assembly: CollectionBehavior(MaxParallelThreads = 8)]
 
-// Tests that assert tight wall-clock bounds, spawn real processes, or mutate process-global state
-// (environment variables, current culture) run one at a time in this collection; every other
-// collection runs in parallel (GUID-isolated temp dirs, ephemeral ports).
-[CollectionDefinition(TimingSensitiveCollection.Name, DisableParallelization = true)]
-public sealed class TimingSensitiveCollection
+namespace Wait.Tests.Support
 {
-    public const string Name = "TimingSensitive";
+    // Tests that assert tight wall-clock bounds, spawn real processes, or mutate process-global state
+    // (environment variables, current culture) run one at a time in this collection; every other
+    // collection runs in parallel (GUID-isolated temp dirs, ephemeral ports).
+    [CollectionDefinition(TimingSensitiveDefinition.Name, DisableParallelization = true)]
+    public sealed class TimingSensitiveDefinition
+    {
+        public const string Name = "TimingSensitive";
+    }
 }

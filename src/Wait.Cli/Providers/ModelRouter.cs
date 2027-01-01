@@ -9,7 +9,7 @@ namespace Wait.Cli.Providers;
 public sealed class ModelRouter : IModelClient, IDisposable
 {
     private readonly HttpClient _http;
-    private readonly IReadOnlyDictionary<string, IModelClient> _clients;
+    private readonly Dictionary<string, IModelClient> _clients;
     private bool _disposed;
 
     public ModelRouter(HttpMessageHandler? handler = null, TimeSpan? timeout = null, TimeProvider? timeProvider = null)

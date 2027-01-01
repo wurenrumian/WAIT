@@ -52,12 +52,12 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         _trace = trace;
     }
 
-    public async Task<ToolExecutionOutcome> ExecuteAsync(SessionToolCall call, CancellationToken ct)
+    public async Task<ToolExecutionOutcome> ExecuteAsync(SessionToolCall toolCall, CancellationToken ct)
     {
         JsonElement args;
         try
         {
-            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(call.ArgumentsJson) ? "{}" : call.ArgumentsJson);
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(toolCall.ArgumentsJson) ? "{}" : toolCall.ArgumentsJson);
             args = doc.RootElement.Clone();
         }
         catch (JsonException)
@@ -68,15 +68,15 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         }
 
         var rawInput = args;
-        var hasTool = _registry.TryGetVisible(call.Name, out var tool);
-        var displayName = call.Name;
+        var hasTool = _registry.TryGetVisible(toolCall.Name, out var tool);
+        var displayName = toolCall.Name;
         var title = tool?.Name switch
         {
-            "shell" => $"shell: {TruncateText(GetString(args, "command") ?? call.Name, 60)}",
-            "webfetch" => $"webfetch: {TruncateText(GetString(args, "url") ?? call.Name, 80)}",
-            "websearch" => $"websearch: {TruncateText(GetString(args, "query") ?? call.Name, 80)}",
+            "shell" => $"shell: {TruncateText(GetString(args, "command") ?? toolCall.Name, 60)}",
+            "webfetch" => $"webfetch: {TruncateText(GetString(args, "url") ?? toolCall.Name, 80)}",
+            "websearch" => $"websearch: {TruncateText(GetString(args, "query") ?? toolCall.Name, 80)}",
             "compact" => "compact: summarize earlier turns",
-            _ => $"{displayName}: {TruncateText(GetString(args, "path") ?? call.Name, 60)}",
+            _ => $"{displayName}: {TruncateText(GetString(args, "path") ?? toolCall.Name, 60)}",
         };
         var kind = tool?.PermissionAction switch
         {
@@ -93,7 +93,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
 
         await _host.SendToolUpdateAsync(_session.SessionId, new AcpToolCallUpdate(
             SessionUpdate: "tool_call",
-            ToolCallId: call.CallId,
+            ToolCallId: toolCall.CallId,
             Title: title,
             Kind: kind,
             Status: "pending",
@@ -103,8 +103,8 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         if (tool is null)
         {
             const string unknown = "Unknown tool: ";
-            var output = unknown + call.Name;
-            await CompleteToolCallAsync(call, output, isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
+            var output = unknown + toolCall.Name;
+            await CompleteToolCallAsync(toolCall, output, isError: true, images: null, rawOutput: null, ct).ConfigureAwait(false);
             return new ToolExecutionOutcome(output, IsError: true);
         }
 
@@ -112,7 +112,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         var resource = tool.PermissionResource(args, _session.Cwd);
         var previewDiffs = PreviewToolDiffs(tool, args);
         var permissionCall = new AcpPermissionToolCall(
-            call.CallId,
+            toolCall.CallId,
             title,
             kind,
             "pending",
@@ -150,7 +150,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                 outcome = await _permissions.AuthorizeAsync(
                     permAction,
                     permResource,
-                    call.Name,
+                    toolCall.Name,
                     permissionCall,
                     AskHostAsync,
                     ct,
@@ -162,7 +162,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                     outcome = await _permissions.AuthorizeAsync(
                         action,
                         resource,
-                        call.Name,
+                        toolCall.Name,
                         permissionCall,
                         AskHostAsync,
                         ct,
@@ -174,7 +174,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                 outcome = await _permissions.AuthorizeAsync(
                     action,
                     resource,
-                    call.Name,
+                    toolCall.Name,
                     permissionCall,
                     AskHostAsync,
                     ct,
@@ -183,35 +183,35 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await CompleteToolCallAsync(call, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
+            await CompleteToolCallAsync(toolCall, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
             throw;
         }
 
         if (outcome == PermissionOutcomeKind.Cancelled)
         {
-            await CompleteToolCallAsync(call, "[Permission request cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
+            await CompleteToolCallAsync(toolCall, "[Permission request cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
             throw new PermissionCancelledException();
         }
 
         if (outcome == PermissionOutcomeKind.Deny)
         {
             var denied = $"Permission denied: {permAction} {permResource}";
-            await CompleteToolCallAsync(call, denied, isError: true, images: null, rawOutput: null, ct, inputLocations).ConfigureAwait(false);
+            await CompleteToolCallAsync(toolCall, denied, isError: true, images: null, rawOutput: null, ct, inputLocations).ConfigureAwait(false);
             return new ToolExecutionOutcome(denied, IsError: true);
         }
 
         await _host.SendToolUpdateAsync(_session.SessionId, new AcpToolCallUpdate(
             SessionUpdate: "tool_call_update",
-            ToolCallId: call.CallId,
+            ToolCallId: toolCall.CallId,
             Status: "in_progress",
             Locations: ToAcpLocations(inputLocations)), ct).ConfigureAwait(false);
 
         // Persist the tool start before executing so a crash leaves a recoverable marker.
         var startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        _session.AddPendingToolCall(call.CallId, call.Name);
+        _session.AddPendingToolCall(toolCall.CallId, toolCall.Name);
         _session.AppendToolExecutionStart(
-            call.CallId,
-            call.Name,
+            toolCall.CallId,
+            toolCall.Name,
             startedAt,
             command: GetString(args, "command"),
             path: GetString(args, "path"));
@@ -221,7 +221,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         {
             var invocation = new ToolInvocation
             {
-                CallId = call.CallId,
+                CallId = toolCall.CallId,
                 Arguments = args,
                 SessionId = _session.SessionId,
                 Cwd = _session.Cwd,
@@ -233,18 +233,18 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await CompleteToolCallAsync(call, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
+            await CompleteToolCallAsync(toolCall, "[Tool execution cancelled]", isError: true, images: null, rawOutput: null, CancellationToken.None, inputLocations).ConfigureAwait(false);
             throw;
         }
         catch (Exception ex)
         {
-            result = new ToolResult($"Tool '{call.Name}' failed: {ex.Message}", IsError: true);
+            result = new ToolResult($"Tool '{toolCall.Name}' failed: {ex.Message}", IsError: true);
         }
 
         var truncated = _truncator.Truncate(result.Output ?? string.Empty);
         var images = result.Images is { Count: > 0 } ? PrepareImagesForStorage(result.Images) : null;
         await CompleteToolCallAsync(
-            call,
+            toolCall,
             truncated.Text,
             result.IsError,
             images,
@@ -450,7 +450,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
     }
 
     private async Task CompleteToolCallAsync(
-        SessionToolCall call,
+        SessionToolCall toolCall,
         string output,
         bool isError,
         IReadOnlyList<ImagePart>? images,
@@ -459,14 +459,14 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         IReadOnlyList<ToolLocation>? locations = null,
         IReadOnlyList<ToolDiff>? diffs = null)
     {
-        _session.AppendToolResult(call.CallId, call.Name, output, isError, images);
-        _session.RemovePendingToolCall(call.CallId);
+        _session.AppendToolResult(toolCall.CallId, toolCall.Name, output, isError, images);
+        _session.RemovePendingToolCall(toolCall.CallId);
         _session.MarkActivity();
         await _session.SendUsageUpdateAsync(useEstimate: true, ct).ConfigureAwait(false);
 
         await _host.SendToolUpdateAsync(_session.SessionId, new AcpToolCallUpdate(
             SessionUpdate: "tool_call_update",
-            ToolCallId: call.CallId,
+            ToolCallId: toolCall.CallId,
             Status: isError ? "failed" : "completed",
             Content: BuildToolContent(output, diffs),
             RawOutput: rawOutput,

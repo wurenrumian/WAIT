@@ -274,7 +274,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         var result = Assert.Single(cancelledSession.Results);
         Assert.True(result.IsError);
         Assert.Equal("[Permission request cancelled]", result.Output);
-        Assert.Equal(1, hostCancelled.PermissionRequests.Count);
+        Assert.Single(hostCancelled.PermissionRequests);
         Assert.Equal("test-session", hostCancelled.PermissionRequests[0].SessionId);
     }
 

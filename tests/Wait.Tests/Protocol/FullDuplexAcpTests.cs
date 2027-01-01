@@ -12,6 +12,15 @@ namespace Wait.Tests.Protocol;
 
 public sealed class FullDuplexAcpTests
 {
+    private static string NewSessionJson(int id) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id,
+            method = "session/new",
+            @params = new { cwd = Path.GetTempPath(), mcpServers = Array.Empty<object>() },
+        });
+
     [Fact]
     public async Task Handshake_Prompt_ModelSwitch_AndContextReport_EndToEnd()
     {
@@ -24,7 +33,7 @@ public sealed class FullDuplexAcpTests
         Assert.True(initResp.RootElement.GetProperty("result").GetProperty("agentCapabilities").GetProperty("mcpCapabilities").GetProperty("http").GetBoolean());
 
         // 2. session/new
-        await harness.SendAsync("""{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"D:\\Project\\WAIT","mcpServers":[]}}""");
+        await harness.SendAsync(NewSessionJson(2));
         using var newResp = await harness.ReadFrameAsync();
         var sessionId = newResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
         Assert.False(string.IsNullOrEmpty(sessionId));
@@ -54,7 +63,7 @@ public sealed class FullDuplexAcpTests
         await harness.SendAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}""");
         using var _ = await harness.ReadFrameAsync();
 
-        await harness.SendAsync("""{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"D:\\Project\\WAIT"}}""");
+        await harness.SendAsync(NewSessionJson(2));
         using var newResp = await harness.ReadFrameAsync();
         var sessionId = newResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
 
@@ -85,7 +94,7 @@ public sealed class FullDuplexAcpTests
         await harness.SendAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}""");
         using var _ = await harness.ReadFrameAsync();
 
-        await harness.SendAsync("""{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"D:\\Project\\WAIT"}}""");
+        await harness.SendAsync(NewSessionJson(2));
         using var newResp = await harness.ReadFrameAsync();
         var sessionId = newResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
 
@@ -111,7 +120,7 @@ public sealed class FullDuplexAcpTests
         await harness.SendAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}""");
         using var _ = await harness.ReadFrameAsync();
 
-        await harness.SendAsync("""{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"D:\\Project\\WAIT"}}""");
+        await harness.SendAsync(NewSessionJson(2));
         using var newResp = await harness.ReadFrameAsync();
         var sessionId = newResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
 

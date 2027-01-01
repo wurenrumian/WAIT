@@ -71,7 +71,7 @@ public sealed partial class SessionRuntime
     {
         // Opportunistic maintenance: only run when the turn gate is free right now; never queue
         // behind a prompt (the prompt itself runs maintenance under its own gate acquisition).
-        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0))
+        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0, CancellationToken.None))
         {
             return false;
         }
@@ -257,7 +257,7 @@ public sealed partial class SessionRuntime
     /// decide when to call <c>compact</c> proactively. Not persisted and not part of the usage
     /// anchor/fingerprint view, keeping prompt-cache prefixes stable.
     /// </summary>
-    private IReadOnlyList<ChatMessage> AppendContextUsageHint(IReadOnlyList<ChatMessage> view, ResolvedModel model)
+    private List<ChatMessage> AppendContextUsageHint(List<ChatMessage> view, ResolvedModel model)
     {
         if (model.ContextWindow <= 0)
         {

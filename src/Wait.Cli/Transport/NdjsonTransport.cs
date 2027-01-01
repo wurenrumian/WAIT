@@ -84,37 +84,6 @@ public sealed partial class NdjsonTransport : IAsyncDisposable
 
     public bool IsFaulted => Fault is not null;
 
-    public async ValueTask SendLineAsync(string jsonLine, CancellationToken ct = default)
-    {
-        if (jsonLine.Contains('\n') || jsonLine.Contains('\r'))
-        {
-            throw new InvalidOperationException("NDJSON frame must not contain raw newline characters.");
-        }
-
-        var byteCount = Utf8NoBom.GetByteCount(jsonLine);
-        if (byteCount > MaxLineBytes)
-        {
-            throw new InvalidOperationException(
-                $"Outbound NDJSON line exceeds max {MaxLineBytes} bytes ({byteCount} bytes encoded).");
-        }
-
-        var frame = new PooledByteBufferWriter(byteCount + 1);
-        try
-        {
-            var span = frame.GetSpan(byteCount + 1);
-            var written = Utf8NoBom.GetBytes(jsonLine, span);
-            frame.Advance(written);
-            frame.WriteByte((byte)'\n');
-        }
-        catch
-        {
-            frame.Dispose();
-            throw;
-        }
-
-        await SendUtf8FrameAsync(frame, ct).ConfigureAwait(false);
-    }
-
     /// <summary>
     /// Enqueues an already-serialized UTF-8 NDJSON frame (UTF-8 JSON followed by a single <c>\n</c>).
     /// Takes ownership of <paramref name="frame"/>: the pooled buffer is returned by the writer loop

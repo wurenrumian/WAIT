@@ -1132,33 +1132,6 @@ internal static partial class WebTools
         return sb.ToString().Trim();
     }
 
-    public static string StripTags(string html)
-    {
-        if (string.IsNullOrEmpty(html))
-        {
-            return string.Empty;
-        }
-
-        var sb = new StringBuilder(html.Length);
-        var i = 0;
-        while (i < html.Length)
-        {
-            if (html[i] == '<')
-            {
-                var gt = html.IndexOf('>', i + 1);
-                if (gt > i + 1)
-                {
-                    i = gt + 1;
-                    continue;
-                }
-            }
-
-            sb.Append(html[i++]);
-        }
-
-        return sb.ToString();
-    }
-
     public static bool LooksLikeHtml(string contentType, string body)
     {
         if (contentType.Contains("html", StringComparison.OrdinalIgnoreCase) ||
