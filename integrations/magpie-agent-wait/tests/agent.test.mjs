@@ -25,7 +25,9 @@ const PLUGIN_DIR = resolve(HERE, "..");
 const PKG_PATH = resolve(PLUGIN_DIR, "package.json");
 const pkg = JSON.parse(readFileSync(PKG_PATH, "utf8"));
 const agentSource = readFileSync(resolve(PLUGIN_DIR, "wait.agent.js"), "utf8");
-const iconSvg = readFileSync(resolve(PLUGIN_DIR, "icon.svg"), "utf8");
+// Normalize checkout line endings: the embedded base64 encodes the LF version
+// of icon.svg, and Windows checkouts turn it into CRLF.
+const iconSvg = readFileSync(resolve(PLUGIN_DIR, "icon.svg"), "utf8").replace(/\r\n/g, "\n");
 const expectedIcon = `data:image/svg+xml;base64,${Buffer.from(iconSvg).toString("base64")}`;
 
 const GATEWAY = { url: "http://127.0.0.1:3425", v1: "http://127.0.0.1:3425/v1", key: "magpie-wait" };
