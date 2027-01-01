@@ -641,10 +641,123 @@ public sealed class ConfigLoaderTests
                  {
                      "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
                      "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
-                     "provider", "providers", "models", "websearch",
+                     "provider", "providers", "models", "websearch", "sessions", "context", "runtime", "retry",
                  })
         {
             Assert.True(props.TryGetProperty(key, out _), $"schema missing {key}");
         }
+
+        var compactionProps = props.GetProperty("compaction").GetProperty("properties");
+        foreach (var key in new[] { "agentCompactMinRatio", "cooldownSteps", "summaryMaxTokens", "idle" })
+        {
+            Assert.True(compactionProps.TryGetProperty(key, out _), $"schema missing compaction.{key}");
+        }
+
+        Assert.True(props.GetProperty("mcp").GetProperty("properties").TryGetProperty("idleTimeoutMs", out _));
+    }
+
+    [Fact]
+    public void WaitExtensionKnobs_ParsedWithConfiguredValues()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "compaction": {
+                "agentCompactMinRatio": 0.75,
+                "cooldownSteps": 5,
+                "idle": { "thresholdTokens": 150000, "afterSeconds": 120 },
+                "summaryMaxTokens": 4096
+              },
+              "context": { "reduction": { "minSavingTokens": 12000, "protectRecentTokens": 30000, "cacheTtlSeconds": 90 } },
+              "runtime": { "maxToolSteps": 12, "maxRequestImages": 3, "incompleteRecoveries": 2, "shutdownTimeoutMs": 5000 },
+              "retry": { "attempts": 2, "maxDelayMs": 5000 },
+              "mcp": { "idleTimeoutMs": 0 }
+            }
+            """);
+
+        var result = t.Load();
+
+        Assert.Empty(result.Warnings);
+        Assert.Equal(0.75, result.Config.Compaction!.AgentCompactMinRatio);
+        Assert.Equal(5, result.Config.Compaction.CooldownSteps);
+        Assert.Equal(150000, result.Config.Compaction.IdleThresholdTokens);
+        Assert.Equal(120, result.Config.Compaction.IdleAfterSeconds);
+        Assert.Equal(4096, result.Config.Compaction.SummaryMaxTokens);
+        Assert.Equal(12000, result.Config.Context!.Reduction!.MinSavingTokens);
+        Assert.Equal(30000, result.Config.Context.Reduction.ProtectRecentTokens);
+        Assert.Equal(90, result.Config.Context.Reduction.CacheTtlSeconds);
+        Assert.Equal(12, result.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(3, result.Config.Runtime.MaxRequestImages);
+        Assert.Equal(2, result.Config.Runtime.IncompleteRecoveries);
+        Assert.Equal(5000, result.Config.Runtime.ShutdownTimeoutMs);
+        Assert.Equal(2, result.Config.Retry!.Attempts);
+        Assert.Equal(5000, result.Config.Retry.MaxDelayMs);
+        Assert.Equal(0, result.Config.Mcp!.IdleTimeoutMs);
+    }
+
+    [Fact]
+    public void WaitExtensionKnobs_AreClamped_AndInvalidTypesWarn()
+    {
+        using var t = new TempEnv();
+        t.WriteProject("", """
+            {
+              "compaction": { "agentCompactMinRatio": 5, "cooldownSteps": -4, "idle": { "thresholdTokens": -1, "afterSeconds": -2 }, "summaryMaxTokens": 0 },
+              "context": { "reduction": { "minSavingTokens": -9 } },
+              "runtime": { "maxToolSteps": 0, "maxRequestImages": -1, "incompleteRecoveries": -1, "shutdownTimeoutMs": 50 },
+              "retry": { "attempts": 99, "maxDelayMs": -5 }
+            }
+            """);
+
+        var result = t.Load();
+
+        Assert.Equal(1, result.Config.Compaction!.AgentCompactMinRatio);
+        Assert.Equal(0, result.Config.Compaction.CooldownSteps);
+        Assert.Equal(0, result.Config.Compaction.IdleThresholdTokens);
+        Assert.Equal(0, result.Config.Compaction.IdleAfterSeconds);
+        Assert.Equal(1, result.Config.Compaction.SummaryMaxTokens);
+        Assert.Equal(0, result.Config.Context!.Reduction!.MinSavingTokens);
+        Assert.Equal(1, result.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(0, result.Config.Runtime.MaxRequestImages);
+        Assert.Equal(0, result.Config.Runtime.IncompleteRecoveries);
+        Assert.Equal(100, result.Config.Runtime.ShutdownTimeoutMs);
+        Assert.Equal(10, result.Config.Retry!.Attempts);
+        Assert.Equal(0, result.Config.Retry.MaxDelayMs);
+
+        using var t2 = new TempEnv();
+        t2.WriteProject("", """
+            {
+              "compaction": { "cooldownSteps": "fast", "idle": "nope" },
+              "runtime": { "maxToolSteps": "many" },
+              "retry": [],
+              "context": { "reduction": { "cacheTtlSeconds": "long" } }
+            }
+            """);
+
+        var invalid = t2.Load();
+
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid compaction.cooldownSteps", StringComparison.Ordinal));
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid compaction.idle", StringComparison.Ordinal));
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid runtime.maxToolSteps", StringComparison.Ordinal));
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid retry", StringComparison.Ordinal));
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid context.reduction.cacheTtlSeconds", StringComparison.Ordinal));
+        Assert.Equal(3, invalid.Config.Compaction!.CooldownSteps);
+        Assert.Equal(200_000, invalid.Config.Compaction.IdleThresholdTokens);
+        Assert.Equal(50, invalid.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(3, invalid.Config.Retry!.Attempts);
+        Assert.Equal(300, invalid.Config.Context!.Reduction!.CacheTtlSeconds);
+    }
+
+    [Fact]
+    public void WaitExtensionKnobs_LowerLayerFillsGapsAfterInvalidHigherLayerValue()
+    {
+        using var t = new TempEnv();
+        t.WriteUser("""{ "runtime": { "maxToolSteps": 20 }, "retry": { "attempts": 4 } }""");
+        t.WriteProject("", """{ "runtime": { "maxToolSteps": "many" } }""");
+
+        var result = t.Load();
+
+        Assert.Contains(result.Warnings, w => w.Contains("invalid runtime.maxToolSteps", StringComparison.Ordinal));
+        Assert.Equal(20, result.Config.Runtime!.MaxToolSteps);
+        Assert.Equal(4, result.Config.Retry!.Attempts);
     }
 }

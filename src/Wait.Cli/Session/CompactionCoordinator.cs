@@ -14,10 +14,6 @@ namespace Wait.Cli.Session;
 /// </summary>
 public sealed class CompactionCoordinator : ICompactionCoordinator
 {
-    private const int AutoCompactCooldownSteps = 3;
-    private static readonly TimeSpan IdleCompactTimeout = TimeSpan.FromSeconds(300);
-    private const long IdleCompactThresholdTokens = 200_000;
-
     private readonly CompactionDependencies _deps;
     private int _autoCompactCooldown;
     private DateTimeOffset? _lastIdleCompactRequestAt;
@@ -61,6 +57,9 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
     private CompactionConfig Config => _deps.Config;
 
+    /// <summary>Steps to skip automatic compaction after an attempt; 0 = no cooldown.</summary>
+    private int CooldownSteps => Math.Max(0, Config.CooldownSteps);
+
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0 || _deps.IsDisposed();
 
     /// <summary>
@@ -79,7 +78,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
         var cfg = Config;
         var window = model.ContextWindow;
-        var trigger = ComputeAutoCompactTrigger(cfg, window);
+        var trigger = cfg.TriggerTokens(window);
         var view = _deps.BuildViewMessages();
 
         // Prompt-cache suffix guard: pure appends keep the cached prefix hot; only a changed
@@ -98,7 +97,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             _deps.ToolsEstimateTokens(),
             state.UsageAnchor,
             state.ContextEpoch);
-        var nearLimit = currentTokens >= trigger * 0.9;
+        var nearLimit = currentTokens >= window * CacheAwareGate.NearLimitRatio;
         // Pure in-memory planning first: overflow logs are only materialized once the cache gate
         // allows the rewrite, so a hot cache never leaks orphan local://N.log files.
         var plan = _deps.Planner.ComputeAutoPlan(view, _deps.Store.Reductions, window, nearLimit);
@@ -158,7 +157,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             return false;
         }
 
-        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var trigger = cfg.TriggerTokens(model.ContextWindow);
         var tokens = _deps.EstimateContextTokens();
         if (tokens < trigger)
         {
@@ -187,6 +186,13 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             return false;
         }
 
+        var idleAfterSeconds = cfg.IdleAfterSeconds;
+        var idleThresholdTokens = cfg.IdleThresholdTokens;
+        if (idleAfterSeconds <= 0 || idleThresholdTokens <= 0)
+        {
+            return false;
+        }
+
         var model = _deps.CurrentModel();
         if (model is null || model.ContextWindow <= 0)
         {
@@ -204,12 +210,12 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         }
 
         var now = _deps.Time.GetUtcNow();
-        if (now - last < IdleCompactTimeout || _lastIdleCompactRequestAt == last)
+        if (now - last < TimeSpan.FromSeconds(idleAfterSeconds) || _lastIdleCompactRequestAt == last)
         {
             return false;
         }
 
-        var threshold = Math.Min(model.ContextWindow, IdleCompactThresholdTokens);
+        var threshold = Math.Min(model.ContextWindow, idleThresholdTokens);
         if (_deps.EstimateContextTokens() < threshold)
         {
             return false;
@@ -234,7 +240,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         catch (Exception ex)
         {
             _deps.Trace.Log("context", $"idle compaction failed: {ex.Message}");
-            _autoCompactCooldown = AutoCompactCooldownSteps;
+            _autoCompactCooldown = CooldownSteps;
             return false;
         }
     }
@@ -281,7 +287,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             return;
         }
 
-        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var trigger = cfg.TriggerTokens(model.ContextWindow);
         var warm = (long)Math.Ceiling(trigger * EffectivePreSummaryPercent(cfg));
         var tokens = _deps.EstimateContextTokens();
         if (tokens < warm)
@@ -422,9 +428,6 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             }
         }
     }
-
-    private static long ComputeAutoCompactTrigger(CompactionConfig cfg, long window) =>
-        Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
 
     private static double EffectivePreSummaryPercent(CompactionConfig cfg) =>
         cfg.PreSummaryAtPercent > 0 ? Math.Min(cfg.PreSummaryAtPercent, 1.0) : 0.8;
@@ -872,12 +875,12 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             return;
         }
 
-        var trigger = ComputeAutoCompactTrigger(cfg, model.ContextWindow);
+        var trigger = cfg.TriggerTokens(model.ContextWindow);
         var band = (long)Math.Floor(0.8 * trigger);
         if (tokensAfter > band || tokensAfter >= tokensBefore)
         {
-            _deps.Trace.Log("warn", $"{method} compaction made insufficient progress: tokens {tokensBefore} -> {tokensAfter} (band {band}); auto-compact cooldown {AutoCompactCooldownSteps} steps");
-            _autoCompactCooldown = AutoCompactCooldownSteps;
+            _deps.Trace.Log("warn", $"{method} compaction made insufficient progress: tokens {tokensBefore} -> {tokensAfter} (band {band}); auto-compact cooldown {CooldownSteps} steps");
+            _autoCompactCooldown = CooldownSteps;
         }
     }
 
@@ -990,7 +993,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
                 }
 
                 _deps.Trace.Log("context", $"auto compaction skipped: {planError}");
-                _autoCompactCooldown = AutoCompactCooldownSteps;
+                _autoCompactCooldown = CooldownSteps;
                 return new CompactionOutcome(false, null, planError);
             }
 
@@ -1037,7 +1040,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             }
 
             _deps.Trace.Log("context", $"{method} compaction failed: {ex.Message}");
-            _autoCompactCooldown = AutoCompactCooldownSteps;
+            _autoCompactCooldown = CooldownSteps;
             return new CompactionOutcome(false, null, ex.Message);
         }
 
@@ -1059,7 +1062,7 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
             }
 
             _deps.Trace.Log("context", $"auto compaction rejected: {reason}");
-            _autoCompactCooldown = AutoCompactCooldownSteps;
+            _autoCompactCooldown = CooldownSteps;
             return new CompactionOutcome(false, null, reason);
         }
 

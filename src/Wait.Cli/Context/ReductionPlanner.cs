@@ -66,12 +66,17 @@ public sealed partial class ReductionPlanner
 
     private readonly OverflowStore _overflow;
     private readonly double _evictionStep;
+    private readonly long _autoProtectRecentTokens;
+    private readonly long _autoMinSavingsTokens;
 
     public ReductionPlanner(WaitConfig config, OverflowStore overflow)
     {
         ArgumentNullException.ThrowIfNull(overflow);
         _overflow = overflow;
         _evictionStep = config?.Images?.EvictionStep ?? 0.25;
+        var reduction = config?.Context?.Reduction;
+        _autoProtectRecentTokens = Math.Max(0, reduction?.ProtectRecentTokens ?? AutoProtectRecentTokens);
+        _autoMinSavingsTokens = Math.Max(0, reduction?.MinSavingTokens ?? AutoMinSavingsTokens);
     }
 
     /// <summary>Manual <c>/shake</c> plan: bypasses the cache gate; respects recent-token protection.</summary>
@@ -113,7 +118,7 @@ public sealed partial class ReductionPlanner
             messages,
             existingReductions,
             ShakeMode.All,
-            AutoProtectRecentTokens,
+            _autoProtectRecentTokens,
             auto: true,
             materializeOverflow: true).Entries;
     }
@@ -139,7 +144,7 @@ public sealed partial class ReductionPlanner
             messages,
             existingReductions,
             ShakeMode.All,
-            AutoProtectRecentTokens,
+            _autoProtectRecentTokens,
             auto: true,
             materializeOverflow: false);
         return new AutoReductionPlan(entries, overflows);
@@ -511,7 +516,7 @@ public sealed partial class ReductionPlanner
                 totalSavings += candidate.TokensBefore - candidate.TokensAfter;
             }
 
-            if (totalSavings < AutoMinSavingsTokens)
+            if (totalSavings < _autoMinSavingsTokens)
             {
                 return ([], []);
             }

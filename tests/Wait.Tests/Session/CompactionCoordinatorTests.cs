@@ -193,6 +193,17 @@ public sealed class CompactionCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task MaybeRunIdleCompactionAsync_WhenIdleDisabledByConfig_ReturnsFalse()
+    {
+        await using var coordinator = Build(
+            new CompactionConfig { PreSummary = false, Idle = new CompactionIdleConfig { AfterSeconds = 0 } },
+            estimateContext: () => 500_000);
+
+        Assert.False(await coordinator.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, CancellationToken.None));
+        Assert.Empty(_usageUpdates);
+    }
+
+    [Fact]
     public async Task MaybeRunIdleCompactionAsync_BeforeModelRequest_ReturnsFalse()
     {
         await using var coordinator = Build(estimateContext: () => 500_000);

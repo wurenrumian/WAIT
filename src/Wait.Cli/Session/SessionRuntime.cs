@@ -20,12 +20,13 @@ namespace Wait.Cli.Session;
 /// </summary>
 public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSession
 {
-    private const int MaxToolSteps = 50;
-    private const int MaxRequestImages = 8;
-    private const int MaxIncompleteRecoveries = 3;
     private static readonly TimeSpan IdleFlushTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan IdleTickInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LockHeartbeatInterval = TimeSpan.FromSeconds(15);
+
+    private int MaxToolSteps => Math.Max(1, _svc.Config.Runtime?.MaxToolSteps ?? RuntimeConfig.DefaultMaxToolSteps);
+    private int MaxRequestImages => Math.Max(0, _svc.Config.Runtime?.MaxRequestImages ?? RuntimeConfig.DefaultMaxRequestImages);
+    private int MaxIncompleteRecoveries => Math.Max(0, _svc.Config.Runtime?.IncompleteRecoveries ?? RuntimeConfig.DefaultIncompleteRecoveries);
 
     private readonly SessionServices _svc;
     private readonly ISessionHostSink _host;
@@ -291,7 +292,9 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             IsTurnActive = () => IsTurnActive,
             IsDisposed = () => Volatile.Read(ref _disposed) != 0,
             Planner = _planner,
-            Gate = new CacheAwareGate(),
+            Gate = new CacheAwareGate(
+                TimeSpan.FromSeconds(Math.Max(0, services.Config.Context?.Reduction?.CacheTtlSeconds ?? ReductionConfig.DefaultCacheTtlSeconds)),
+                Math.Max(0, services.Config.Context?.Reduction?.MinSavingTokens ?? ReductionConfig.DefaultMinSavingTokens)),
         });
         _lastActivityAt = _time.GetUtcNow();
         _idleTask = Task.Run(RunIdleLoopAsync);
@@ -915,7 +918,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                 {
                     var cfg = _svc.Config.Compaction!;
                     var window = model.ContextWindow;
-                    var trigger = ComputeAutoCompactTrigger(cfg, window);
+                    var trigger = cfg.TriggerTokens(window);
                     var estimated = EstimateCurrentContextTokens();
                     if (cfg.Auto && (window <= 0 || estimated >= trigger))
                     {

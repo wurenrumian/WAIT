@@ -86,15 +86,17 @@ public sealed partial class SessionRuntime
         var model = _model;
         if (model.ContextWindow > 0)
         {
-            var trigger = ComputeAutoCompactTrigger(compactionConfig, model.ContextWindow);
-            var minimum = Math.Max(1, trigger / 2);
+            var trigger = compactionConfig.TriggerTokens(model.ContextWindow);
+            var ratio = Math.Clamp(compactionConfig.AgentCompactMinRatio, 0, 1);
+            var minimum = (long)Math.Floor(trigger * ratio);
             var used = EstimateCurrentContextTokens();
             if (used < minimum)
             {
                 var percent = (int)Math.Round(used * 100.0 / model.ContextWindow);
+                var ratioPercent = (int)Math.Round(ratio * 100);
                 return new CompactRequestResult(
                     true,
-                    $"Compaction skipped: context usage is {used}/{model.ContextWindow} tokens ({percent}%), below the ~50% threshold. "
+                    $"Compaction skipped: context usage is {used}/{model.ContextWindow} tokens ({percent}%), below the {ratioPercent}% threshold of the auto-compact trigger ({trigger} tokens). "
                     + "Continue working with the current context; call compact again in a later turn if usage grows.");
             }
         }

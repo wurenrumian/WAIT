@@ -17,16 +17,21 @@ public sealed record CacheGateInput(
 /// </summary>
 public sealed class CacheAwareGate
 {
-    /// <summary>Minimum token saving for an automatic reduction to be worth breaking the prompt cache.</summary>
+    /// <summary>Default minimum token saving for an automatic reduction to be worth breaking the prompt cache.</summary>
     public const long MinReductionSavingTokens = 8000;
+
+    /// <summary>Fraction of the context window at which automatic maintenance is allowed to ignore the cache cooldown.</summary>
+    public const double NearLimitRatio = 0.85;
 
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
 
     private readonly TimeSpan _ttl;
+    private readonly long _minSavingTokens;
 
-    public CacheAwareGate(TimeSpan? ttl = null)
+    public CacheAwareGate(TimeSpan? ttl = null, long? minSavingTokens = null)
     {
         _ttl = ttl ?? DefaultTtl;
+        _minSavingTokens = Math.Max(0, minSavingTokens ?? MinReductionSavingTokens);
     }
 
     public bool ShouldRunAuto(CacheGateInput input)
@@ -34,12 +39,12 @@ public sealed class CacheAwareGate
         ArgumentNullException.ThrowIfNull(input);
 
         // A tiny rewrite breaks the cached prefix without meaningfully shrinking the window.
-        if (input.PlannedSavingsTokens is { } planned && planned < MinReductionSavingTokens)
+        if (input.PlannedSavingsTokens is { } planned && planned < _minSavingTokens)
         {
             return false;
         }
 
-        var nearLimit = 0.85 * input.ContextWindow;
+        var nearLimit = NearLimitRatio * input.ContextWindow;
 
         // A model/system switch or approaching the context limit forces a cold (allowed) run. This
         // must outrank the low-yield cooldown: one small earlier reduction must never lock out a
@@ -54,7 +59,7 @@ public sealed class CacheAwareGate
         // of permanently disabling automatic reduction.
         if (input.LastReductionAt is { } reduced && input.Now - reduced < _ttl)
         {
-            if (input.LastReductionSavedTokens is { } saved && saved < MinReductionSavingTokens)
+            if (input.LastReductionSavedTokens is { } saved && saved < _minSavingTokens)
             {
                 return false;
             }

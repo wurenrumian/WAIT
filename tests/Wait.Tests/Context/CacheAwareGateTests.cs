@@ -138,6 +138,32 @@ public sealed class CacheAwareGateTests
     }
 
     [Fact]
+    public void ConstructorOptions_TtlAndMinSaving_OverrideDefaults()
+    {
+        var gate = new CacheAwareGate(TimeSpan.FromSeconds(30), minSavingTokens: 500);
+        var input = new CacheGateInput(
+            Now,
+            LastModelRequestAt: null,
+            ModelOrSystemChanged: true,
+            CurrentTokens: 180_000,
+            ContextWindow: 200_000,
+            LastReductionAt: null,
+            PlannedSavingsTokens: 600);
+        Assert.True(gate.ShouldRunAuto(input));
+        Assert.False(gate.ShouldRunAuto(input with { PlannedSavingsTokens = 499 }));
+
+        var hot = new CacheGateInput(
+            Now,
+            LastModelRequestAt: Now.AddSeconds(-20),
+            ModelOrSystemChanged: false,
+            CurrentTokens: 100,
+            ContextWindow: 200_000,
+            LastReductionAt: null);
+        Assert.False(gate.ShouldRunAuto(hot));
+        Assert.True(gate.ShouldRunAuto(hot with { LastModelRequestAt = Now.AddSeconds(-40) }));
+    }
+
+    [Fact]
     public void ShouldRunAuto_PlannedSavingsBelowMinimum_SkipsEvenWhenCold()
     {
         var gate = new CacheAwareGate();

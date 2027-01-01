@@ -145,9 +145,6 @@ public sealed partial class SessionRuntime
 
     private void MarkActivity() => _lastActivityAt = _time.GetUtcNow();
 
-    private static long ComputeAutoCompactTrigger(CompactionConfig cfg, long window) =>
-        Math.Min(cfg.MaxTokens, window - Math.Max(cfg.ReserveMinTokens, (long)(window * cfg.ReservePercent / 100.0)));
-
     private void InvalidateContextAnchor() => _context.InvalidateAnchor();
 
     private long ToolsEstimateTokens()

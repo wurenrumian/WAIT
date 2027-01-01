@@ -45,6 +45,7 @@ public static class AcpHost
         var sessionsShutdown = false;
         SessionPruneOptions? pruneOptions = null;
         Task? pruneTask = null;
+        var shutdownTimeout = TimeSpan.FromMilliseconds(RuntimeConfig.DefaultShutdownTimeoutMs);
         try
         {
             try
@@ -73,6 +74,7 @@ public static class AcpHost
                     }
 
                     var config = configResult.Config;
+                    shutdownTimeout = TimeSpan.FromMilliseconds(config.Runtime?.ShutdownTimeoutMs ?? RuntimeConfig.DefaultShutdownTimeoutMs);
 
                     if (config.Sessions is { PruneOnStart: true } sessionsConfig && SessionAdmin.HasPruneLimits(sessionsConfig))
                     {
@@ -264,7 +266,7 @@ public static class AcpHost
                 var shutdownWatch = Stopwatch.StartNew();
                 try
                 {
-                    await activeSessions.ShutdownAsync(TimeSpan.FromSeconds(3), exitReason, exitKind).ConfigureAwait(false);
+                    await activeSessions.ShutdownAsync(shutdownTimeout, exitReason, exitKind).ConfigureAwait(false);
                     sessionsShutdown = true;
                 }
                 catch (Exception ex)
@@ -287,7 +289,7 @@ public static class AcpHost
             {
                 try
                 {
-                    await sessions.ShutdownAsync(TimeSpan.FromSeconds(3), "startup_error", "fatal").ConfigureAwait(false);
+                    await sessions.ShutdownAsync(shutdownTimeout, "startup_error", "fatal").ConfigureAwait(false);
                 }
                 catch
                 {

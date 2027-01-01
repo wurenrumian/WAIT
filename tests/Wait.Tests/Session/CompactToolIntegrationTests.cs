@@ -234,4 +234,35 @@ public sealed class CompactToolIntegrationTests
         Assert.Contains("Compaction skipped", toolResult.GetRawText());
         Assert.Contains("threshold", toolResult.GetRawText(), StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task CompactTool_BelowDefaultThreshold_IsAllowedWhenAgentCompactMinRatioIsZero()
+    {
+        var config = RealAcpHarness.DefaultConfig
+            .Replace("\"contextWindow\": 200000", "\"contextWindow\": 30000", StringComparison.Ordinal)
+            .Replace(
+                "\"mcp\": { \"servers\": {} }",
+                "\"mcp\": { \"servers\": {} }, \"compaction\": { \"keepRecentTokens\": 1, \"preSummary\": false, \"reservePercent\": 10, \"reserveMinTokens\": 100, \"maxTokens\": 100000, \"agentCompactMinRatio\": 0 }",
+                StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("FIRST-ANSWER"));
+        await h.SendAsync(PromptJson(3, sid, LongPrompt("OLD-QUESTION-MARKER")));
+        await h.ReadPromptResultAsync(3);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse("call_compact", "compact", """{"focus":"early"}"""));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("AGENT-MAIN-SUMMARY"));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("AGENT-PREFIX-SUMMARY"));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("DONE"));
+
+        await h.SendAsync(PromptJson(4, sid, "compact early"));
+        var second = await h.ReadPromptResultAsync(4);
+
+        Assert.Equal("DONE", second.Text);
+        var entries = ReadLogEntries(SessionFile(h, sid));
+        var compaction = Assert.Single(entries, e =>
+            e.TryGetProperty("type", out var t) && t.GetString() == "compaction");
+        Assert.Equal("agent", compaction.GetProperty("method").GetString());
+    }
 }

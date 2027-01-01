@@ -99,7 +99,7 @@ public sealed class ProbeSessionManager : IAcpSessionDispatcher
 
     public async ValueTask DisposeAsync()
     {
-        await ShutdownAsync(TimeSpan.FromSeconds(3), "normal", "normal").ConfigureAwait(false);
+        await ShutdownAsync(TimeSpan.FromMilliseconds(RuntimeConfig.DefaultShutdownTimeoutMs), "normal", "normal").ConfigureAwait(false);
     }
 
     public async Task ShutdownAsync(TimeSpan timeout, string reason = "eof", string kind = "normal")

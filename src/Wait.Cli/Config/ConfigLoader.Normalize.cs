@@ -38,6 +38,45 @@ public static partial class ConfigLoader
             }
         }
 
+        if (TryGetKey(tree, "context", out var contextKey) && tree[contextKey] is not null)
+        {
+            if (tree[contextKey] is Dictionary<string, object?> context)
+            {
+                NormalizeContext(context, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid context in {path}: expected object");
+                tree.Remove(contextKey);
+            }
+        }
+
+        if (TryGetKey(tree, "runtime", out var runtimeKey) && tree[runtimeKey] is not null)
+        {
+            if (tree[runtimeKey] is Dictionary<string, object?> runtime)
+            {
+                NormalizeRuntime(runtime, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid runtime in {path}: expected object");
+                tree.Remove(runtimeKey);
+            }
+        }
+
+        if (TryGetKey(tree, "retry", out var retryKey) && tree[retryKey] is not null)
+        {
+            if (tree[retryKey] is Dictionary<string, object?> retry)
+            {
+                NormalizeRetry(retry, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid retry in {path}: expected object");
+                tree.Remove(retryKey);
+            }
+        }
+
         NormalizeProviders(tree, path, warnings);
         NormalizeAgents(tree, path, warnings);
         NormalizeSkills(tree, path, warnings);
@@ -204,12 +243,30 @@ public static partial class ConfigLoader
         {
             AddWarning(warnings, $"compaction.prune is deprecated and was ignored (in {path})");
         }
+
+        NormalizeRangedDouble(compaction, "agentCompactMinRatio", "compaction.agentCompactMinRatio", path, warnings, 0, 1);
+        NormalizeRangedLong(compaction, "cooldownSteps", "compaction.cooldownSteps", path, warnings, 0, 100);
+        NormalizeRangedLong(compaction, "summaryMaxTokens", "compaction.summaryMaxTokens", path, warnings, 1, int.MaxValue);
+
+        if (TryGetKey(compaction, "idle", out var idleKey) && compaction[idleKey] is not null)
+        {
+            if (compaction[idleKey] is Dictionary<string, object?> idle)
+            {
+                NormalizeRangedLong(idle, "thresholdTokens", "compaction.idle.thresholdTokens", path, warnings, 0, int.MaxValue);
+                NormalizeRangedLong(idle, "afterSeconds", "compaction.idle.afterSeconds", path, warnings, 0, int.MaxValue);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid compaction.idle in {path}: expected object {{thresholdTokens,afterSeconds}}");
+                compaction.Remove(idleKey);
+            }
+        }
     }
 
     private static void NormalizeMcp(Dictionary<string, object?> mcp, string path, List<string> warnings)
     {
         // Direct mcp.<name> entries are aliases for mcp.servers.<name> (OpenCode compatible).
-        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "servers", "timeout" };
+        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "servers", "timeout", "idleTimeoutMs" };
         var aliasEntries = new List<KeyValuePair<string, object?>>();
         foreach (var (key, value) in mcp.ToArray())
         {
@@ -223,6 +280,8 @@ public static partial class ConfigLoader
         {
             NormalizeTimeoutValue(mcp, timeoutKey, "mcp.timeout", path, warnings);
         }
+
+        NormalizeRangedLong(mcp, "idleTimeoutMs", "mcp.idleTimeoutMs", path, warnings, 0, int.MaxValue);
 
         var hasServers = false;
         Dictionary<string, object?> servers;
@@ -464,6 +523,90 @@ public static partial class ConfigLoader
 
         AddWarning(warnings, $"invalid {label} in {path}: expected number");
         dict.Remove(key);
+    }
+
+    // ------------------------------------------------------------------ wait extension knobs (context / runtime / retry)
+
+    private static void NormalizeContext(Dictionary<string, object?> context, string path, List<string> warnings)
+    {
+        if (!TryGetKey(context, "reduction", out var reductionKey) || context[reductionKey] is null)
+        {
+            return;
+        }
+
+        if (context[reductionKey] is not Dictionary<string, object?> reduction)
+        {
+            AddWarning(warnings, $"invalid context.reduction in {path}: expected object");
+            context.Remove(reductionKey);
+            return;
+        }
+
+        NormalizeRangedLong(reduction, "minSavingTokens", "context.reduction.minSavingTokens", path, warnings, 0, long.MaxValue);
+        NormalizeRangedLong(reduction, "protectRecentTokens", "context.reduction.protectRecentTokens", path, warnings, 0, long.MaxValue);
+        NormalizeRangedLong(reduction, "cacheTtlSeconds", "context.reduction.cacheTtlSeconds", path, warnings, 0, int.MaxValue);
+    }
+
+    private static void NormalizeRuntime(Dictionary<string, object?> runtime, string path, List<string> warnings)
+    {
+        NormalizeRangedLong(runtime, "maxToolSteps", "runtime.maxToolSteps", path, warnings, 1, 10000);
+        NormalizeRangedLong(runtime, "maxRequestImages", "runtime.maxRequestImages", path, warnings, 0, 1000);
+        NormalizeRangedLong(runtime, "incompleteRecoveries", "runtime.incompleteRecoveries", path, warnings, 0, 100);
+        NormalizeRangedLong(runtime, "shutdownTimeoutMs", "runtime.shutdownTimeoutMs", path, warnings, 100, 60000);
+    }
+
+    private static void NormalizeRetry(Dictionary<string, object?> retry, string path, List<string> warnings)
+    {
+        NormalizeRangedLong(retry, "attempts", "retry.attempts", path, warnings, 1, 10);
+        NormalizeRangedLong(retry, "maxDelayMs", "retry.maxDelayMs", path, warnings, 0, 600000);
+    }
+
+    private static void NormalizeRangedLong(
+        Dictionary<string, object?> dict,
+        string key,
+        string label,
+        string path,
+        List<string> warnings,
+        long min,
+        long max)
+    {
+        if (!TryGetKey(dict, key, out var actualKey) || dict[actualKey] is null)
+        {
+            return;
+        }
+
+        if (!TryGetLong(dict[actualKey], out var value))
+        {
+            AddWarning(warnings, $"invalid {label} in {path}: expected integer");
+            dict.Remove(actualKey);
+            return;
+        }
+
+        dict[actualKey] = Math.Clamp(value, min, max);
+    }
+
+    private static void NormalizeRangedDouble(
+        Dictionary<string, object?> dict,
+        string key,
+        string label,
+        string path,
+        List<string> warnings,
+        double min,
+        double max)
+    {
+        if (!TryGetKey(dict, key, out var actualKey) || dict[actualKey] is null)
+        {
+            return;
+        }
+
+        if (dict[actualKey] is not (double or long))
+        {
+            AddWarning(warnings, $"invalid {label} in {path}: expected number");
+            dict.Remove(actualKey);
+            return;
+        }
+
+        var value = Convert.ToDouble(dict[actualKey], CultureInfo.InvariantCulture);
+        dict[actualKey] = double.IsNaN(value) ? min : Math.Clamp(value, min, max);
     }
 
 }

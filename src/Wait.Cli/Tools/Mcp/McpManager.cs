@@ -102,9 +102,13 @@ public sealed class McpManager : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(registry);
 
-        var opts = options ?? new McpManagerOptions();
+        var effectiveConfig = config ?? new WaitConfig();
+        var opts = options ?? new McpManagerOptions
+        {
+            IdleTimeoutMs = effectiveConfig.Mcp?.IdleTimeoutMs ?? McpManagerOptions.DefaultIdleTimeoutMs,
+        };
         var manager = new McpManager(opts, trace);
-        var specs = ResolveServers(config ?? new WaitConfig(), compat, sessionServers);
+        var specs = ResolveServers(effectiveConfig, compat, sessionServers);
 
         var outcomes = new ConnectOutcome?[specs.Count];
         using var gate = new SemaphoreSlim(4, 4);

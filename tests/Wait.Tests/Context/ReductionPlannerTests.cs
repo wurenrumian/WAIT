@@ -382,6 +382,35 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
+    public void PlanAuto_RespectsConfiguredProtectRecentAndMinSavings()
+    {
+        using var temp = new TempOverflow();
+        var big = new string('x', 120_000); // ~30000 tokens tool output
+        var filler = new string('f', 160_000); // ~40000 tokens
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "go"),
+            AssistantToolUse("a1", "c1", "shell"),
+            ToolMessage("t1", "c1", big),
+            UserMessage("recent", filler),
+        };
+
+        Assert.Single(CreatePlanner(temp).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+
+        var protectAll = new WaitConfig
+        {
+            Context = new ContextConfig { Reduction = new ReductionConfig { ProtectRecentTokens = 1_000_000 } },
+        };
+        Assert.Empty(CreatePlanner(temp, protectAll).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+
+        var highSavings = new WaitConfig
+        {
+            Context = new ContextConfig { Reduction = new ReductionConfig { ProtectRecentTokens = 0, MinSavingTokens = 1_000_000 } },
+        };
+        Assert.Empty(CreatePlanner(temp, highSavings).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+    }
+
+    [Fact]
     public void PlanAuto_SkipsProtectedToolsSmallResultsAndUnrelatedToolsWork()
     {
         using var temp = new TempOverflow();

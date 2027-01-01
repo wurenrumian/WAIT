@@ -22,6 +22,7 @@ public static partial class ConfigLoader
         "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
         "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
         "provider", "providers", "models", "websearch", "sessions", "skillsOptions",
+        "context", "runtime", "retry",
     };
 
     private static readonly JsonDocumentOptions DocumentOptions = new()
@@ -631,8 +632,57 @@ public static partial class ConfigLoader
             cfg.Mcp.Timeout.Execution = 30000;
         }
 
-        cfg.Compaction ??= new CompactionConfig();
+        if (cfg.Mcp.IdleTimeoutMs < 0)
+        {
+            cfg.Mcp.IdleTimeoutMs = 0;
+        }
 
+        cfg.Compaction ??= new CompactionConfig();
+        NormalizeCompactionConfig(cfg.Compaction);
+
+        cfg.Context ??= new ContextConfig();
+        cfg.Context.Reduction ??= new ReductionConfig();
+        if (cfg.Context.Reduction.MinSavingTokens < 0)
+        {
+            cfg.Context.Reduction.MinSavingTokens = 0;
+        }
+
+        if (cfg.Context.Reduction.ProtectRecentTokens < 0)
+        {
+            cfg.Context.Reduction.ProtectRecentTokens = 0;
+        }
+
+        if (cfg.Context.Reduction.CacheTtlSeconds < 0)
+        {
+            cfg.Context.Reduction.CacheTtlSeconds = 0;
+        }
+
+        cfg.Runtime ??= new RuntimeConfig();
+        if (cfg.Runtime.MaxToolSteps < 1)
+        {
+            cfg.Runtime.MaxToolSteps = RuntimeConfig.DefaultMaxToolSteps;
+        }
+
+        if (cfg.Runtime.MaxRequestImages < 0)
+        {
+            cfg.Runtime.MaxRequestImages = 0;
+        }
+
+        if (cfg.Runtime.IncompleteRecoveries < 0)
+        {
+            cfg.Runtime.IncompleteRecoveries = 0;
+        }
+
+        cfg.Runtime.ShutdownTimeoutMs = cfg.Runtime.ShutdownTimeoutMs <= 0
+            ? RuntimeConfig.DefaultShutdownTimeoutMs
+            : Math.Clamp(cfg.Runtime.ShutdownTimeoutMs, 100, 60000);
+
+        cfg.Retry ??= new RetryConfig();
+        cfg.Retry.Attempts = Math.Clamp(cfg.Retry.Attempts < 1 ? RetryConfig.DefaultAttempts : cfg.Retry.Attempts, 1, 10);
+        if (cfg.Retry.MaxDelayMs < 0)
+        {
+            cfg.Retry.MaxDelayMs = 0;
+        }
         cfg.Shell ??= new ShellConfig();
         if (string.IsNullOrWhiteSpace(cfg.Shell.Kind))
         {
@@ -677,6 +727,31 @@ public static partial class ConfigLoader
         if (cfg.Sessions.TrashRetentionDays < 1)
         {
             cfg.Sessions.TrashRetentionDays = 1;
+        }
+    }
+
+    private static void NormalizeCompactionConfig(CompactionConfig compaction)
+    {
+        compaction.Idle ??= new CompactionIdleConfig();
+        compaction.AgentCompactMinRatio = Math.Clamp(compaction.AgentCompactMinRatio, 0, 1);
+        if (compaction.CooldownSteps < 0)
+        {
+            compaction.CooldownSteps = 0;
+        }
+
+        if (compaction.SummaryMaxTokens <= 0)
+        {
+            compaction.SummaryMaxTokens = 16384;
+        }
+
+        if (compaction.Idle.ThresholdTokens < 0)
+        {
+            compaction.Idle.ThresholdTokens = 0;
+        }
+
+        if (compaction.Idle.AfterSeconds < 0)
+        {
+            compaction.Idle.AfterSeconds = 0;
         }
     }
 

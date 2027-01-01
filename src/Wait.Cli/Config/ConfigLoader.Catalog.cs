@@ -372,6 +372,9 @@ public static partial class ConfigLoader
         target.Models ??= section.Models;
         target.Websearch ??= section.Websearch;
         target.Sessions ??= section.Sessions;
+        target.Context ??= section.Context;
+        target.Runtime ??= section.Runtime;
+        target.Retry ??= section.Retry;
     }
 
     private static void WriteValue(Utf8JsonWriter writer, object? value)
@@ -529,7 +532,9 @@ public static partial class ConfigLoader
                 Headers: acc.Headers,
                 Npm: acc.Npm,
                 DisplayName: acc.DisplayName,
-                TimeoutMs: acc.TimeoutMs);
+                TimeoutMs: acc.TimeoutMs,
+                RetryAttempts: cfg.Retry?.Attempts,
+                RetryMaxDelayMs: cfg.Retry?.MaxDelayMs);
         }
 
         var models = new List<ResolvedModel>();

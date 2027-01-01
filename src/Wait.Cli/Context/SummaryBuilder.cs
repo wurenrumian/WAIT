@@ -80,7 +80,8 @@ public static class SummaryBuilder
 
         var reserveMin = Math.Max(0, config?.ReserveMinTokens ?? 16384);
         var reserve = Math.Max(reserveMin, (long)Math.Floor(window * reservePercent / 100.0));
-        var summaryMax = Math.Min((long)Math.Floor(0.8 * reserve), MaxSummaryTokens);
+        var summaryCap = config?.SummaryMaxTokens is > 0 ? config.SummaryMaxTokens : MaxSummaryTokens;
+        var summaryMax = Math.Min((long)Math.Floor(0.8 * reserve), summaryCap);
         if (summaryMax < 1)
         {
             summaryMax = 1;

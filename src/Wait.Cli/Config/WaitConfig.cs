@@ -33,6 +33,12 @@ public sealed class WaitConfig
     public Dictionary<string, ModelConfig>? Models { get; set; }
     public WebSearchConfig? Websearch { get; set; }
     public SessionsConfig? Sessions { get; set; }
+    /// <summary>wait extension: context-maintenance tuning (<c>context.reduction.*</c>).</summary>
+    public ContextConfig? Context { get; set; }
+    /// <summary>wait extension: runtime bounds (<c>runtime.*</c>).</summary>
+    public RuntimeConfig? Runtime { get; set; }
+    /// <summary>wait extension: provider retry policy (<c>retry.*</c>).</summary>
+    public RetryConfig? Retry { get; set; }
 
     /// <summary>Agents that are not hidden or disabled (available for selection / listing).</summary>
     public IReadOnlyDictionary<string, AgentConfig> AvailableAgents()
@@ -200,6 +206,9 @@ public sealed class McpConfig
     [JsonConverter(typeof(McpTimeoutJsonConverter))]
     public McpTimeoutConfig Timeout { get; set; } = new() { Startup = 30000, Execution = 30000 };
 
+    /// <summary>wait extension: idle threshold (ms) before an idle stdio MCP server process is reaped (0 = disabled; HTTP servers are never reaped).</summary>
+    public int IdleTimeoutMs { get; set; } = 300_000;
+
     public Dictionary<string, McpServerConfig>? Servers { get; set; }
 }
 
@@ -276,6 +285,96 @@ public sealed class CompactionConfig
 
     /// <summary>Warning level as a fraction of the auto-compact trigger (0..1, default 0.8).</summary>
     public double PreSummaryAtPercent { get; set; } = 0.8;
+
+    /// <summary>wait extension: floor for agent-initiated <c>compact</c> as a fraction of the auto-compact trigger (0..1, default 0.5; 0 = never skip).</summary>
+    public double AgentCompactMinRatio { get; set; } = 0.5;
+
+    /// <summary>wait extension: steps to skip automatic compaction after one was attempted (default 3; 0 = no cooldown).</summary>
+    public int CooldownSteps { get; set; } = 3;
+
+    /// <summary>wait extension: idle compaction gating (default 200k tokens after 300s without a model request).</summary>
+    public CompactionIdleConfig? Idle { get; set; } = new();
+
+    /// <summary>wait extension: cap on summary output tokens (default 16384).</summary>
+    public int SummaryMaxTokens { get; set; } = 16384;
+
+    [JsonIgnore]
+    public long IdleThresholdTokens => Idle?.ThresholdTokens ?? CompactionIdleConfig.DefaultThresholdTokens;
+
+    [JsonIgnore]
+    public int IdleAfterSeconds => Idle?.AfterSeconds ?? CompactionIdleConfig.DefaultAfterSeconds;
+
+    /// <summary>Auto-compact trigger: <c>min(maxTokens, window - max(reserveMinTokens, window * reservePercent / 100))</c>.</summary>
+    public long TriggerTokens(long contextWindow) =>
+        Math.Min(MaxTokens, contextWindow - Math.Max(ReserveMinTokens, (long)(contextWindow * ReservePercent / 100.0)));
+}
+
+public sealed class CompactionIdleConfig
+{
+    public const long DefaultThresholdTokens = 200_000;
+    public const int DefaultAfterSeconds = 300;
+
+    /// <summary>Idle compaction trigger in tokens (capped by the model window; 0 = disabled).</summary>
+    public long ThresholdTokens { get; set; } = DefaultThresholdTokens;
+
+    /// <summary>Seconds without a model request before idle compaction may run (0 = disabled).</summary>
+    public int AfterSeconds { get; set; } = DefaultAfterSeconds;
+}
+
+/// <summary>wait extension: context-maintenance tuning (<c>context.reduction.*</c>).</summary>
+public sealed class ContextConfig
+{
+    public ReductionConfig? Reduction { get; set; } = new();
+}
+
+public sealed class ReductionConfig
+{
+    public const long DefaultMinSavingTokens = 8000;
+    public const long DefaultProtectRecentTokens = 40000;
+    public const int DefaultCacheTtlSeconds = 300;
+
+    /// <summary>Minimum tokens an automatic reduction must save to be worth breaking the prompt cache (0 = any saving).</summary>
+    public long MinSavingTokens { get; set; } = DefaultMinSavingTokens;
+
+    /// <summary>Most recent tokens automatic reductions must never touch.</summary>
+    public long ProtectRecentTokens { get; set; } = DefaultProtectRecentTokens;
+
+    /// <summary>Seconds after which a prior model request counts as a cold prompt cache (0 = always cold).</summary>
+    public int CacheTtlSeconds { get; set; } = DefaultCacheTtlSeconds;
+}
+
+/// <summary>wait extension: runtime bounds (<c>runtime.*</c>).</summary>
+public sealed class RuntimeConfig
+{
+    public const int DefaultMaxToolSteps = 50;
+    public const int DefaultMaxRequestImages = 8;
+    public const int DefaultIncompleteRecoveries = 3;
+    public const int DefaultShutdownTimeoutMs = 3000;
+
+    /// <summary>Maximum model↔tool loop steps in one turn.</summary>
+    public int MaxToolSteps { get; set; } = DefaultMaxToolSteps;
+
+    /// <summary>Maximum images attached to one model request; images beyond it are evicted.</summary>
+    public int MaxRequestImages { get; set; } = DefaultMaxRequestImages;
+
+    /// <summary>Compaction retries after an empty/incomplete model response.</summary>
+    public int IncompleteRecoveries { get; set; } = DefaultIncompleteRecoveries;
+
+    /// <summary>Graceful shutdown budget in milliseconds (100..60000).</summary>
+    public int ShutdownTimeoutMs { get; set; } = DefaultShutdownTimeoutMs;
+}
+
+/// <summary>wait extension: provider retry policy (<c>retry.*</c>).</summary>
+public sealed class RetryConfig
+{
+    public const int DefaultAttempts = 3;
+    public const int DefaultMaxDelayMs = 30_000;
+
+    /// <summary>Maximum provider attempts per request (1..10).</summary>
+    public int Attempts { get; set; } = DefaultAttempts;
+
+    /// <summary>Cap on retry delay in milliseconds, including Retry-After.</summary>
+    public int MaxDelayMs { get; set; } = DefaultMaxDelayMs;
 }
 
 public sealed class ShellConfig
@@ -652,7 +751,9 @@ public sealed record ResolvedProvider(
     IReadOnlyDictionary<string, string>? Headers,
     string? Npm = null,
     string? DisplayName = null,
-    long? TimeoutMs = null);
+    long? TimeoutMs = null,
+    int? RetryAttempts = null,
+    int? RetryMaxDelayMs = null);
 
 /// <summary>Effective model entry.</summary>
 public sealed record ResolvedModel(

@@ -44,6 +44,12 @@ public static partial class ConfigLoader
                     { "$ref": "#/$defs/mcpTimeout" }
                   ]
                 },
+                "idleTimeoutMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 300000,
+                  "description": "wait extension: idle threshold (ms) before an idle stdio MCP server process is reaped; 0 = disabled; HTTP servers are never reaped"
+                },
                 "servers": {
                   "type": "object",
                   "additionalProperties": { "$ref": "#/$defs/mcpServer" }
@@ -79,7 +85,35 @@ public static partial class ConfigLoader
                 "maxTokens": { "type": "integer", "default": 690000, "deprecated": true },
                 "compactionInstructions": { "type": "string", "deprecated": true },
                 "preSummary": { "type": "boolean", "default": true, "deprecated": true },
-                "preSummaryAtPercent": { "type": "number", "default": 0.8, "minimum": 0, "maximum": 1, "deprecated": true }
+                "preSummaryAtPercent": { "type": "number", "default": 0.8, "minimum": 0, "maximum": 1, "deprecated": true },
+                "agentCompactMinRatio": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "default": 0.5,
+                  "description": "wait extension: floor for agent-initiated compact as a fraction of the auto-compact trigger (0 = never skip)"
+                },
+                "cooldownSteps": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100,
+                  "default": 3,
+                  "description": "wait extension: steps to skip automatic compaction after an attempt (0 = no cooldown)"
+                },
+                "idle": {
+                  "type": "object",
+                  "description": "wait extension: idle compaction gating (default 200k tokens after 300s without a model request)",
+                  "properties": {
+                    "thresholdTokens": { "type": "integer", "minimum": 0, "default": 200000, "description": "Context tokens (capped by the model window) that enable idle compaction; 0 = disabled" },
+                    "afterSeconds": { "type": "integer", "minimum": 0, "default": 300, "description": "Seconds without a model request before idle compaction may run; 0 = disabled" }
+                  }
+                },
+                "summaryMaxTokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "default": 16384,
+                  "description": "wait extension: cap on summary output tokens"
+                }
               }
             },
             "instructions": {
@@ -211,6 +245,38 @@ public static partial class ConfigLoader
                 "maxTotalMB": { "type": "integer", "minimum": 0, "default": 0, "description": "Soft-delete oldest sessions until total size fits N MB (0 = disabled)" },
                 "trashRetentionDays": { "type": "integer", "minimum": 1, "default": 7, "description": "Permanently delete .trash entries older than N days" },
                 "pruneOnStart": { "type": "boolean", "default": false, "description": "Run prune once before entering ACP when any limit is enabled" }
+              }
+            },
+            "context": {
+              "type": "object",
+              "description": "wait extension: context-maintenance tuning (prompt-cache-aware automatic reduction)",
+              "properties": {
+                "reduction": {
+                  "type": "object",
+                  "properties": {
+                    "minSavingTokens": { "type": "integer", "minimum": 0, "default": 8000, "description": "Minimum tokens an automatic reduction must save to break the prompt cache (0 = any saving)" },
+                    "protectRecentTokens": { "type": "integer", "minimum": 0, "default": 40000, "description": "Most recent tokens automatic reductions must never touch" },
+                    "cacheTtlSeconds": { "type": "integer", "minimum": 0, "default": 300, "description": "Seconds after which a prior model request counts as a cold prompt cache (0 = always cold)" }
+                  }
+                }
+              }
+            },
+            "runtime": {
+              "type": "object",
+              "description": "wait extension: runtime bounds",
+              "properties": {
+                "maxToolSteps": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 50, "description": "Maximum model-tool loop steps in one turn" },
+                "maxRequestImages": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 8, "description": "Maximum images attached to one model request; images beyond it are evicted" },
+                "incompleteRecoveries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "Compaction retries after an empty/incomplete model response" },
+                "shutdownTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 3000, "description": "Graceful shutdown budget in milliseconds" }
+              }
+            },
+            "retry": {
+              "type": "object",
+              "description": "wait extension: provider retry policy",
+              "properties": {
+                "attempts": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Maximum provider attempts per request" },
+                "maxDelayMs": { "type": "integer", "minimum": 0, "maximum": 600000, "default": 30000, "description": "Cap on retry delay in milliseconds, including Retry-After" }
               }
             }
           },

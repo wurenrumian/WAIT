@@ -275,6 +275,26 @@ public sealed class ModelRouterTests
     }
 
     [Fact]
+    public async Task RetryAttemptsOne_DoesNotRetryRetryableStatus()
+    {
+        var handler = new FakeHttpHandler(_ => TestHttp.Json(
+            "{\"error\":{\"message\":\"slow down\"}}",
+            (HttpStatusCode)429,
+            response => response.Headers.TryAddWithoutValidation("retry-after-ms", "1")));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "openai-completions",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("openai-completions", auth: null, apiKey: "sk-retry") with { RetryAttempts = 1 });
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(
+            async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
+
+        Assert.True(ex.Retryable);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public async Task MidStreamIOException_WrappedAsRetryableProviderRequestException()
     {
         var sse = TestHttp.SseData("{\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}");

@@ -438,6 +438,35 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
+    public async Task IdleCompaction_UsesConfiguredIdleAfterAndThreshold()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        var config = LargeConfig(400_000, """{ "auto": true, "preSummary": false, "idle": { "thresholdTokens": 1000, "afterSeconds": 30 } }""");
+        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var runtime = h.Sessions.GetRuntime(sid)!;
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, LargeText("HELLO ", 20_000, 'h')));
+        var turn = await h.ReadPromptResultAsync(3);
+        Assert.Equal("ok", turn.Text);
+        Assert.True(runtime.EstimateCurrentContextTokens() >= 1000, $"estimate={runtime.EstimateCurrentContextTokens()}");
+        Assert.Single(h.ModelServer.Requests);
+
+        time.Advance(TimeSpan.FromSeconds(29));
+        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Single(h.ModelServer.Requests);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("IDLE-SUMMARY"));
+        Assert.True(await runtime.MaybeRunIdleCompactionAsync());
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+
+        var compactions = ReadLogEntries(SessionLogPath(h, sid)).Where(e => e.Type == "compaction").ToList();
+        Assert.Equal("idle", Assert.Single(compactions).Root.GetProperty("method").GetString());
+    }
+
+    [Fact]
     public async Task IdleCompaction_BelowThreshold_DoesNotTrigger()
     {
         var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));

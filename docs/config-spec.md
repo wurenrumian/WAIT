@@ -42,6 +42,9 @@
 | `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
 | `websearch` | object | 网络搜索配置：`{ enabled?, provider?, apiKey?, endpoint?, maxResults?, timeoutMs? }`；`enabled:false` 时不注册 `websearch` 工具（`webfetch` 仍在） |
 | `sessions` | object | 会话保留/清理策略（`w8 session prune` 与 `pruneOnStart`），见下 |
+| `context` | object | wait 扩展：上下文维护（`reduction.{minSavingTokens,protectRecentTokens,cacheTtlSeconds}`），见下 |
+| `runtime` | object | wait 扩展：运行时边界（`maxToolSteps`/`maxRequestImages`/`incompleteRecoveries`/`shutdownTimeoutMs`），见下 |
+| `retry` | object | wait 扩展：provider 重试策略（`attempts`/`maxDelayMs`），见下 |
 
 ### agents
 
@@ -370,6 +373,55 @@ OpenCode v2 新键（推荐）：
 - 活跃锁（非 stale）会话始终跳过；stale 锁（pid 不存在或心跳超过 60s）可被接管。
 - 命令用法见 [session-cli](./session-cli.md)。
 
+## wait 扩展：内部阈值（T-0056）
+
+OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越界钳制，非法类型 warning 并丢弃该层值让低层/默认值生效）。
+
+```jsonc
+{
+  "compaction": {
+    "agentCompactMinRatio": 0.5,      // agent 调 compact 的门槛 = trigger × ratio（0..1；0 = 永不跳过）
+    "cooldownSteps": 3,               // 自动压缩尝试后的冷却步数（0..100；0 = 无冷却）
+    "idle": { "thresholdTokens": 200000, "afterSeconds": 300 }, // 空闲压缩：二者任一为 0 即关闭
+    "summaryMaxTokens": 16384         // 摘要输出上限（>=1）
+  },
+  "context": {
+    "reduction": {
+      "minSavingTokens": 8000,        // 自动缩减值得打断 prompt cache 的最小节省
+      "protectRecentTokens": 40000,   // 最近 N token 不被自动缩减触碰
+      "cacheTtlSeconds": 300          // 超过该秒数的上次请求视为冷缓存（0 = 永远冷）
+    }
+  },
+  "runtime": {
+    "maxToolSteps": 50,               // 单 turn 工具循环步数上限（1..10000）
+    "maxRequestImages": 8,            // 单请求图片上限（超出逐出）
+    "incompleteRecoveries": 3,        // 模型空/未完成响应后的压缩重试次数
+    "shutdownTimeoutMs": 3000         // 有界优雅关闭预算（100..60000）
+  },
+  "retry": {
+    "attempts": 3,                    // provider 请求总尝试次数（1..10）
+    "maxDelayMs": 30000               // 重试延迟与 Retry-After 上限（0..600000）
+  },
+  "mcp": { "idleTimeoutMs": 300000 }  // stdio MCP 空闲回收阈值（0 = 关闭；HTTP 不回收）
+}
+```
+
+| 键 | 默认 | 行为 |
+|---|---|---|
+| `compaction.agentCompactMinRatio` | `0.5` | `compact` 工具的最低上下文门槛 = `trigger × ratio`（`trigger = min(maxTokens, window − max(reserveMinTokens, window × reservePercent/100))`）；低于门槛时返回 tool 文本「Compaction skipped … below {N}% threshold of the auto-compact trigger ({trigger} tokens)」并让模型继续，实际不压缩 |
+| `compaction.cooldownSteps` | `3` | 自动压缩（含失败/进度不足/被拒）后跳过后续自动压缩的步数；idle 压缩同样受冷却限制 |
+| `compaction.idle.thresholdTokens` / `afterSeconds` | `200000` / `300` | 无模型请求超过 `afterSeconds` 且当前估算 ≥ `min(window, thresholdTokens)` 时触发一次 idle 压缩（method `idle`）；任一为 0 关闭 |
+| `compaction.summaryMaxTokens` | `16384` | 摘要输出上限；实际值 = `min(floor(0.8 × reserve), summaryMaxTokens)`，并联动 `inputBudget` |
+| `context.reduction.minSavingTokens` | `8000` | 同时用于 `CacheAwareGate`（计划节省/最近一次节省低于它则不为自动缩减打断缓存）与 `ReductionPlanner` 的自动计划总节省门槛 |
+| `context.reduction.protectRecentTokens` | `40000` | `PlanAuto`/`ComputeAutoPlan` 保护最近 N token；`/shake` 仍用命令参数（默认 20000，`16k`/`4k`） |
+| `context.reduction.cacheTtlSeconds` | `300` | `CacheAwareGate` 的冷缓存 TTL；0 表示上次请求立即视为冷 |
+| `runtime.maxToolSteps` | `50` | 单 turn 模型↔工具循环上限，超过后结束本 turn |
+| `runtime.maxRequestImages` | `8` | 单请求图片计数（含 tool_result 图片）超过时逐出最旧图片并写 reduction |
+| `runtime.incompleteRecoveries` | `3` | 空/未完成响应触发的压缩重试上限，超过报错 |
+| `runtime.shutdownTimeoutMs` | `3000` | ACP 有界关闭、`SessionManager.DisposeAsync` 的等待预算（≤ 该值收敛） |
+| `retry.attempts` / `maxDelayMs` | `3` / `30000` | provider HTTP 请求尝试次数（含首次）与重试延迟上限（`Retry-After` 也受 `maxDelayMs` 截断） |
+| `mcp.idleTimeoutMs` | `300000` | 空闲 stdio MCP server 进程回收阈值；reaper cadence 取其一半（0 = 停用回收） |
+
 ## 新旧键别名表（汇总）
 
 | 旧 / wait 键 | 新 / OpenCode 键 | 行为 |
@@ -405,6 +457,7 @@ OpenCode v2 新键（推荐）：
 - `codeMode.enabled`: null（auto）；`maxDirectToolsPerServer`: 12；`maxDirectSchemaTokens`: 8000
 - `sessions`: `retentionDays` 0；`maxPerDirectory` 0；`maxTotalMB` 0；`trashRetentionDays` 7；`pruneOnStart` false
 - `permissions`: base policy 见上
+- wait 扩展阈值：`compaction.agentCompactMinRatio` 0.5；`compaction.cooldownSteps` 3；`compaction.idle` 200000/300；`compaction.summaryMaxTokens` 16384；`context.reduction` 8000/40000/300；`runtime` 50/8/3/3000；`retry` 3/30000；`mcp.idleTimeoutMs` 300000
 
 ## 会话存储
 
@@ -414,5 +467,5 @@ OpenCode v2 新键（推荐）：
 
 - 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
 - OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
-- wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
+- wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions` 与 `compaction.{agentCompactMinRatio,cooldownSteps,idle,summaryMaxTokens}`、`context.reduction.*`、`runtime.*`、`retry.*`、`mcp.idleTimeoutMs`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
 - 已知差异：managed 层以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令（整串匹配）；`allow_always` 持久化到项目 `.wait/always-allow.json` 而不是写回 `config.jsonc` 规则；`models.variants` 仅 `effort`/`reasoningEffort` 生效（`verbosity`/`textVerbosity`/`thinkingBudget` 与 `compatibility`/`options` 仍仅解析保存/暴露）；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

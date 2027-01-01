@@ -10,9 +10,9 @@ namespace Wait.Cli.Providers;
 /// <summary>Retrying HTTP send and SSE stream open for provider clients.</summary>
 internal static class ProviderTransport
 {
-    private const int MaxRetryAttempts = 3;
+    private const int DefaultMaxRetryAttempts = 3;
     private const int BaseRetryDelayMs = 100;
-    private const int MaxRetryDelayMs = 30_000;
+    private const int DefaultMaxRetryDelayMs = 30_000;
 
     public static Uri ParseUri(string value)
     {
@@ -83,6 +83,8 @@ internal static class ProviderTransport
         CancellationToken ct)
     {
         var timeoutMs = request.Provider.TimeoutMs;
+        var maxAttempts = request.Provider.RetryAttempts is > 0 ? request.Provider.RetryAttempts.Value : DefaultMaxRetryAttempts;
+        var maxDelayMs = request.Provider.RetryMaxDelayMs is >= 0 ? request.Provider.RetryMaxDelayMs.Value : DefaultMaxRetryDelayMs;
         for (var attempt = 1; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -108,9 +110,9 @@ internal static class ProviderTransport
             catch (OperationCanceledException ex)
             {
                 var timeoutError = new ProviderRequestException("Provider request timed out", retryable: true, inner: ex);
-                if (attempt < MaxRetryAttempts)
+                if (attempt < maxAttempts)
                 {
-                    await DelayRetryAsync(null, attempt, timeProvider, ct).ConfigureAwait(false);
+                    await DelayRetryAsync(null, attempt, maxDelayMs, timeProvider, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -119,9 +121,9 @@ internal static class ProviderTransport
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
                 var transportError = new ProviderRequestException($"Provider request failed: {ex.Message}", retryable: true, inner: ex);
-                if (attempt < MaxRetryAttempts)
+                if (attempt < maxAttempts)
                 {
-                    await DelayRetryAsync(null, attempt, timeProvider, ct).ConfigureAwait(false);
+                    await DelayRetryAsync(null, attempt, maxDelayMs, timeProvider, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -135,10 +137,10 @@ internal static class ProviderTransport
 
             var status = (int)response.StatusCode;
             var retryAfterMs = ProviderErrorParser.ParseRetryAfter(response.Headers);
-            if (ProviderErrorParser.IsRetryableStatus(status) && attempt < MaxRetryAttempts)
+            if (ProviderErrorParser.IsRetryableStatus(status) && attempt < maxAttempts)
             {
                 response.Dispose();
-                await DelayRetryAsync(retryAfterMs, attempt, timeProvider, ct).ConfigureAwait(false);
+                await DelayRetryAsync(retryAfterMs, attempt, maxDelayMs, timeProvider, ct).ConfigureAwait(false);
                 continue;
             }
 
@@ -171,16 +173,16 @@ internal static class ProviderTransport
         }
     }
 
-    private static async Task DelayRetryAsync(int? retryAfterMs, int attempt, TimeProvider timeProvider, CancellationToken ct)
+    private static async Task DelayRetryAsync(int? retryAfterMs, int attempt, int maxDelayMs, TimeProvider timeProvider, CancellationToken ct)
     {
         long delayMs;
         if (retryAfterMs is >= 0)
         {
-            delayMs = Math.Min(retryAfterMs.Value, MaxRetryDelayMs);
+            delayMs = Math.Min(retryAfterMs.Value, maxDelayMs);
         }
         else
         {
-            delayMs = Math.Min(MaxRetryDelayMs, (long)BaseRetryDelayMs << Math.Min(attempt - 1, 10));
+            delayMs = Math.Min(maxDelayMs, (long)BaseRetryDelayMs << Math.Min(attempt - 1, 10));
         }
 
         if (delayMs > 0)

@@ -42,6 +42,16 @@ public sealed class SummaryBuilderTests
     }
 
     [Fact]
+    public void ComputeBudget_SummaryMaxTokensOverride_IsHonored()
+    {
+        var cfg = new CompactionConfig { SummaryMaxTokens = 4_000 };
+        var budget = SummaryBuilder.ComputeBudget(cfg, 200_000);
+
+        Assert.Equal(4_000, budget.SummaryMaxTokens); // min(0.8 * 30000, 4000)
+        Assert.Equal(156_000, budget.InputBudgetTokens); // floor(0.8 * 200000) - 4000
+    }
+
+    [Fact]
     public void SerializeForSummary_RolePrefixes_Thinking_AndTruncation()
     {
         var toolResult = new string('r', 5000);

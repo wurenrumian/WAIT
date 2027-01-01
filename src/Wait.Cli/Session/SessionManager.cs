@@ -531,8 +531,11 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 
     public async ValueTask DisposeAsync()
     {
-        await ShutdownAsync(TimeSpan.FromSeconds(3), "normal", "normal").ConfigureAwait(false);
+        await ShutdownAsync(ShutdownTimeout, "normal", "normal").ConfigureAwait(false);
     }
+
+    private TimeSpan ShutdownTimeout => TimeSpan.FromMilliseconds(
+        _svc?.Config.Runtime?.ShutdownTimeoutMs is > 0 ? _svc.Config.Runtime.ShutdownTimeoutMs : RuntimeConfig.DefaultShutdownTimeoutMs);
 
     /// <summary>
     /// Bounded shutdown of every live session: rejects new frames, cancels active turns (real and
