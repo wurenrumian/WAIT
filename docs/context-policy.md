@@ -1,6 +1,6 @@
 # 上下文节省策略（照搬 omp 的分层）
 
-来源：omp 文档 `docs/compaction.md`、`docs/settings.md` 与本机 config（727 键）核对；默认值均为 omp 默认。
+来源：omp 文档 `docs/compaction.md`、`docs/settings.md` 与本机 config（727 键）核对；分层机制来自 omp，工具侧默认值按 OpenCode v2 口径（见 [配置规格](./config-spec.md) 的 `tool_output` / `images`）。以下默认值以代码与 `w8 config schema` 为准。
 
 核心原则：**原始内容永不改写**。所有修剪都记成会话里的 reduction 条目，回放时生效；历史回退/分支切换不在支持范围（未实现会话树），缩减只作用于当前对话。溢出物可再被 `read` 读回（`local://N.log`）。
 
@@ -8,11 +8,12 @@
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `read` 默认行数 | 300 行 | 超过只给前 300 行 + 提示；完整文件可再读指定范围 |
-| `read.summarize`（代码结构摘要） | omp 开 | **v0 不做**（依赖 tree-sitter）；用行数上限代替 |
-| shell 输出每行 | ≤768 字符 | 超长行截断 |
-| shell 输出体积 | >50 KB 落盘 | 内联只留头 20 KB + 尾 20 KB / 500 行，中间给 `local://N.log` |
-| grep 默认上限 | 300 条（omp 默认） | 超出提示扩大范围/改模式 |
+| `read` 分页 | 2000 行 / 50 KiB / 单行 2000 字符（`tool_output.readDefaultLimit` / `readMaxPageBytes` / `readMaxLineChars`） | 超页给截断提示与继续读的 offset；完整文件可再读指定范围 |
+| `read.summarize`（代码结构摘要） | — | **不做**（依赖 tree-sitter，`docs/feature-matrix.md` ❌）；用行数上限代替 |
+| shell / 工具输出每行 | ≤768 字符（`tool_output.maxLineChars`） | 超长行截断 |
+| 工具输出体积 | >50 KiB 落盘（`tool_output.max_lines=2000` / `max_bytes=51200`） | 内联只留头 20 KiB + 尾 20 KiB / 500 行，中间给 `local://N.log` |
+| `grep` / `glob` 默认上限 | 100 条（`tool_output.grepLimit` / `globLimit`） | 超出提示扩大范围/改模式 |
+| MCP 工具按需暴露（T-0046） | `codeMode.enabled: null`（auto）；`maxDirectToolsPerServer=12` / `maxDirectSchemaTokens=8000` | 超阈值的 MCP server 不注册顶层工具 schema，只经 `mcp_search` + `code_execute` 暴露；实测 Magpie hub（67 工具）固定开销 44,591 → 6,164 tokens（详见 [配置规格](./config-spec.md) `mcp` 节） |
 
 ## 第 2 层：图片
 

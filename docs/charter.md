@@ -19,9 +19,9 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - **配置模型**：OpenCode 形状的 `config.jsonc`（JSONC + `$schema` + permissions + `mcp.servers`），分层合并。
 - **扩展能力**：只有 MCP（stdio / HTTP 服务器）。没有插件系统，没有进程内 JS/TS 扩展 API。
 - **上下文节省**：照搬 omp 的分层策略（截断/落盘、图片缩放与淘汰、每轮修剪、shake、soft compaction）。
-- **语言**：C# 10 NativeAOT 主程序 + 直接 Win32 `LibraryImport`（Job Object / WIC）；热点留 C ABI 接口，实测过不了门禁再按需下沉 C++ 核心库。
+- **语言**：C#（.NET 10）NativeAOT 主程序 + 直接 Win32 `LibraryImport`（Job Object / WIC）；热点留 C ABI 接口，实测过不了门禁再按需下沉 C++ 核心库。
 - **平台**：Windows-first（win-x64），之后按 RID 补 linux-x64 / osx-arm64；不做交叉编译。
-- **集成**：Orca（模型列表、会话、`/model`、`/context` 等）与 Magpie（OpenAI 兼容 gateway；Library 写入 instructions/MCP/skills）。
+- **集成**：Orca（模型列表、会话、`/model`、`/context` 等）与 Magpie（OpenAI 兼容 gateway；社区 agent 插件 `integrations/magpie-agent-wait` 写 `provider.magpie` + `model`，不写 Magpie 核心）。
 
 ## 非目标（明确不做）
 
@@ -40,10 +40,11 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 
 ## 成功标准（v0）
 
-- 在 Orca chat UI 里作为 agent 正常完成多轮对话：流式文本/思考、工具卡片、权限请求、plan、usage、模型切换（`/model`）、上下文使用报告（`/context`）、压缩事件。
-- 内存（单 w8 进程，不含 MCP/shell 子进程）[预算，待实测校准]：空载 ≤ 40 MB；常规文本回合 ≤ 70 MB；含 5 张图回合 ≤ 120 MB；长会话峰值 ≤ 200 MB。
-- 上下文策略：工具输出截断/落盘、图片 1568px/500KiB 缩放 + 25% 淘汰、supersedeReads/dropUseless/pruneToolOutputs、shake（手动/自动）、soft compaction（v1）。
+- 在 Orca chat UI 里作为 agent 正常完成多轮对话：流式文本/思考、工具卡片、权限请求、usage、模式切换（`full`/`ask`）、模型切换（`/model`）、上下文使用报告（`/context`）、压缩事件（`compaction_update` / `compaction_summary_chunk`）。
+- 内存（单 w8 进程，不含 MCP/shell 子进程）已按实测校准（`R-10`、[EXP-0001](../tmp/experiments/EXP-0001-memory-bench/README.md)）：空载 ≤ 40 MB、常规文本 ≤ 200 MB、含 5 图 ≤ 120 MB、code-mode 相对空载增量 ≤ 30 MB；当前实测 idle 17.57 / text 28.38 / images 61.93 / codemode 增量 23.86 MB。
+- 上下文策略：工具输出截断/落盘、图片 1568px/500KiB 缩放 + 25% 淘汰、supersedeReads/dropUseless/pruneToolOutputs、shake（手动/自动）、soft compaction（自动阈值 + 预摘要 + idle + 用户 `/compact` + agent 主动 `compact` 工具）。
 - 配置：一份 `config.jsonc` 可定义模型、agents、permissions、mcp.servers、shell、images、codeMode；`w8 config dump` 可见合并结果。
+- MCP 工具按需暴露：超阈值的 server 只经 `mcp_search` + `code_execute` 暴露（固定上下文开销对齐 omp / OpenCode Code Mode）。
 
 ## 相关文档
 
@@ -51,5 +52,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - [Orca 兼容](./orca-compat.md)
 - [配置规格](./config-spec.md)
 - [上下文策略](./context-policy.md)
+- [特性实现对照表](./feature-matrix.md)
+- [Session CLI](./session-cli.md)
 - [路线图](./roadmap.md)
 - 过程记忆：`./tmp/STATE.md`、`./tmp/docs/memory/design-decisions.md`

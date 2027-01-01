@@ -2,82 +2,61 @@
 
 阶段以“能被 Orca 真正使用”为轴；每阶段结束要有可运行证据（日志/测量/命令输出），不堆桩。
 
-## M0 — 冒烟 spike（最小 ACP stub）
+**现状（截至 2027-01-01）**：M0–M4 均已实现并有测试/基准覆盖；逐项对照见 [feature-matrix](./feature-matrix.md)，待办见文末「后续」。仓库尚未把 `T-0001`（Orca 实机验收）走完。
 
-目标：证明 w8 能被 Orca 拉起（最初通过 omp 壳，2026-12-31 起直接走 Orca 自定义 ACP agent）并完成一轮流式回复与双向取消。
+## M0 — 冒烟与 ACP 骨架（已完成）
 
-- 实现最小 `w8 acp`：全双工异步 NDJSON JSON-RPC 2.0 帧环；`initialize`（返回 `protocolVersion: 1`、`mcpCapabilities: { http: true }`）、`session/new`（返回 `models` 字段）、`session/prompt`、`session/cancel`；`session/update` 发 `agent_message_chunk`；`session/request_permission` 反向请求。
-- 现状：优先在 Orca 注册自定义 ACP agent（`customAcpAgents`: command=w8.exe, args=["acp"]）实测；omp 壳不再作为支持路径。
-- `--version` 输出 `19.x`；验证 Orca 模型选择器从 `session/new` 读取 `models` 的渲染效果。
-- 测量 NativeAOT 空载内存（`w8 memory` + 任务管理器）。
+- `w8 acp`：全双工异步 NDJSON JSON-RPC 2.0；`initialize`（`protocolVersion: 1`、`mcpCapabilities: { http: true }`）、`session/new`（`models`/`modes`）、`session/prompt`、`session/cancel`、`session/set_model`、`session/set_mode`、`session/load`、反向 `session/request_permission`；`--version` 输出 `1.0.0`。
+- 接入只走 Orca「自定义 ACP agent」（`customAcpAgents`: `command=w8.exe`, `args=["acp"]`，通用 ACP 方言）；omp 借壳已退役（T-0028 清理）。
+- 已验证：NativeAOT 发布、`w8 acp` 与本机 Magpie 网关的真实流式对话、取消、权限/压缩/usage 事件。Orca UI 实机验收待 T-0001。
 
-验收：Orca chat 里发一句话能收到流式文本；权限挂起时点 Cancel 不死锁；日志证明协议闭环；空载内存 ≤ 40 MB。
+## M1 — 配置、多协议模型客户端、会话骨架（已完成）
 
-## M1 — 配置、多协议模型客户端、会话骨架
+- `config.jsonc` 解析（JSONC、分层合并、`permissions` last-match-wins、`$schema`、`--config` overlay、未知键忽略与 warning）；`w8 config dump/schema`。
+- 只读导入 `~/.omp/agent/models.yml`、`config.yml`、`mcp.json` 作为兼容输入层（绝不覆写 Magpie 文件）。
+- 多协议 SSE 流式客户端：`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`；`ModelRouter`、`auth: "none"`、`x-session-affinity`、`thinking.effort`；`max_tokens` 输出预算与 provider 错误分类；失败重试/退避（408/429/5xx 与网络异常最多 3 次，遵守 `Retry-After`）。
+- 会话 JSONL v2 + reduction 框架 + `session/load` 恢复；只读入口 `w8 session list/show/export/search` 与 `wait://session/*` 选择器。
+- `w8 doctor`、`w8 memory`、`w8 bench`（四场景内存基准，见 EXP-0001）。
 
-- `config.jsonc` 解析（JSONC、分层合并、`permissions` 高优先级置顶 + first-match-wins、未知键忽略、`$schema`、`--config` overlay）；`w8 config dump/schema`。
-- 只读导入 `~/.omp/agent/models.yml` 与 `config.yml`（`modelRoles.default`）作为兼容输入层（绝不覆写 Magpie 文件）。
-- 多协议 SSE 流式客户端：按模型 `api` 路由 `openai-completions`、`openai-responses`（Magpie 主力模型必需）、`anthropic-messages`（预留 `google-generative-ai`），支持 `auth: "none"`、`x-session-affinity` header 与 `thinking.effort`。
-- 会话 JSONL 落盘 + reduction 事件框架（先空实现），`session/load` 读回。
-- Orca 方言层（M0 基础上）：严格对齐 `QBm` 正则的 `/model`、`/context`、`-32003`、compaction 回执、`session_info_update`、`usage_update`。
-- `w8 doctor`（shell 探测：Git Bash vs cmd，排除 WSL）与 `w8 memory`。
+## M2 — 工具、MCP、权限、上下文策略（已完成）
 
-验收：Orca 里能列出并切换 Magpie 模型（含 `openai-completions` 与 `openai-responses`）、看到 usage；`w8 config dump` 正确；空载内存仍在预算内。
+- 工具 v0/v2：`read`/`write`/`edit`/`glob`/`grep`/`shell`（OpenCode v2 参数与默认值）；Win32 原语（Job Object 进程树、原子写、WIC 缩放、ManagedSearchEngine）。
+- MCP 客户端：stdio + Streamable HTTP；三源合并（`config.jsonc` > `session/new.mcpServers` > `~/.omp/agent/mcp.json`）；lazy 启动 + 空闲回收 + Job Object；权限 action `<server>_<tool>`。
+- 权限：OpenCode v2 last-match-wins、基础 allow 策略、`external_directory`、`full`/`ask` 模式（`session/set_mode` + 强制审批）。
+- 上下文策略：第 1 层截断/溢出落盘、第 2 层图片 1568px/500KiB/25% 淘汰、第 3/4 层 cache-aware prune/shake、跨 provider 合法消息不变量。
+- 系统提示与发现：`AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md`、`instructions`、`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；技能/自定义命令（T-0043）。
+- 验收：多轮编辑、MCP stdio/HTTP、带图会话、>50KB 溢出 `local://N.log` 回读；内存四场景达标（EXP-0001：idle 17.57 / text 28.38 / images 61.93 / codemode 增量 23.86 MB）。
 
-## M2 — 工具、MCP（stdio + HTTP）、权限、上下文策略
+## M3 — code-mode 与体验完善（已完成）
 
-- 工具 v0：`read`（含 `local://N.log` 沙箱解析）/ `write` / `edit` / `glob` / `grep` / `shell`（工具名 `shell`，按 shell 声明的语法执行；超时；输出截断/落盘；输出规范化对齐 Orca `UwC`）。
-- 系统原语 v0（纯 C# NativeAOT + 直接 Win32 `LibraryImport`）：Job Object 进程树杀掉、文件锁/原子替换、WIC 图片解码缩放、`SearchValues` + `[GeneratedRegex]` grep；全部挂在 `IProcessRunner` / `ISearchEngine` / `IImageCodec` 接口下，跑完四场景基准后仅将不达标热点按需下沉 C++（MSVC/`clang-cl`）。
-- MCP 客户端：**stdio + Streamable HTTP**（覆盖 Magpie HTTP hub；lazy 启动 + 空闲回收；合并 `config.jsonc` > `session/new.mcpServers` > `~/.omp/agent/mcp.json`）。
-- permissions 规则引擎（高优先级置顶 + first-match-wins → ACP `session/request_permission`；`local://N.log` 默认免弹窗）。
-- 上下文策略：第 1 层（工具输出截断/溢出）、第 2 层（图片 1568px/500KiB/25% 淘汰）、第 3 层与第 4 层（统一受 **cache-aware gate** 控制 + 跨 provider 合法消息不变量；自动与 `/shake` 手动）。
-- 技能加载（`SKILL.md` 渐进披露，skills 目录/`--plugin-dir` 技能目录）。
+- Jint code-mode：`mcp_search` + `code_execute`（同步 JS；纯 `JsValue` 构造 `mcp.<server>.<tool>(args)`；超时/语句/内存限额；每次子调用发 `tool_call` 并过权限）。
+- MCP 工具按需暴露（T-0046）：server 工具数 > `codeMode.maxDirectToolsPerServer`（默认 12）或累计 schema token 预算 > `maxDirectSchemaTokens`（默认 8000）时只经 code-mode 暴露；`codeMode.enabled` 三态（`null`=auto、`true`、`false`）。实测 Magpie hub（67 工具）固定开销 44,591 → 6,164 tokens。
+- 斜杠命令 `available_commands_update`（`/model`、`/context`、`/shake`、`/compact` + 自定义命令）；provider 错误分类与重试。
+- 不实现：`plan` 事件与 `_session/steering`（omp 壳已退役；`_session/steering` 返回 `-32601`，转向用 `session/cancel` + 新 prompt）。
 
-验收：多轮编辑任务可用；Magpie HTTP MCP hub 与 stdio MCP 均可用；带图会话正常；工具输出 >50KB 自动溢出且 `local://N.log` 可回读；热态轮次不击穿 prompt cache；内存测量四场景达标（空载 ≤40 / 5 图 ≤120 / 峰值 ≤200 MB [校准后写死]）。
+## M4 — soft compaction 与会话恢复（已完成）
 
-## M3 — code-mode 与体验完善
+- soft compaction：触发阈值 `window − max(16384, 15%)`（封顶 `maxTokens=690000`）、`keepRecentTokens=20000`、后台预摘要、idle compaction、用户 `/compact [focus]`、agent 主动 `compact` 工具（`focus`/`keep`/`forNext`/`notes`，`method:"agent"`，低用量跳过）。
+- 会话恢复：`session/load` + reduction 回放 + append-only 崩溃修复；`compaction_update` / `compaction_summary_chunk` / 实时 `usage_update`。
+- 可选未做：`images.describeForTextModels`；Orca 实机压缩分隔条验收随 T-0001。
 
-- Jint 嵌入：`mcp_search` + `code_execute`；纯 `JsValue`（`ObjectInstance` / `ClrFunction`）手工构造 `mcp.<server>.<tool>(args)` 异步绑定（绕开 CLR 反射保 NativeAOT）；`CancellationToken` 穿透 I/O；`MemoryLimit` / 超时 / 输出截断；每次 MCP 调用发子 `tool_call`。
-- MCP 工具 schema 压缩（search 按需取）+ 默认 tool 列表瘦身。
-- 错误与重试分类对齐 Orca 方言（`Provider request failed:`、`_omp/retry/end`）。
-- `available_commands_update`（斜杠命令）、`plan` 事件（注意 `planEndsReply: true` 边界）、可选 `_session/steering`。
+## 后续
 
-验收：工具多（≥30 个 MCP 工具）时上下文占用明显小于逐个暴露；code-mode 内存增量 ≤30 MB（Jint）。
-
-## M4 — soft compaction 与会话恢复
-
-- soft compaction：触发阈值 `window − max(16384, 15%)`、`keepRecentTokens=20000`、后台预摘要、`compaction_update` / `compaction_summary_chunk`、回执文本。
-- `session/load` 恢复（含 reduction 回放）；可选：写 omp 兼容会话 JSONL 供 Orca 搜索/历史导入。
-- 图片 `describeForTextModels`（可选）、`blockImages`。
-
-验收：长会话触顶自动压缩，Orca 显示分隔条与摘要；恢复后上下文一致。
-
-## 交互入口扩展（M4 后半，2026-12-30 新增需求）
-
-- Orca「自定义 ACP agent」注册已成为唯一接入路径（Orca 1.4.327 更新包已内置；通用 ACP 方言）；omp 壳退役（T-0028 清理残留：omp 专用 argv/方言特判/steering/omp JSONL 导出）。
-- 后续实现（后置，当前不做；不做 TUI/GUI）：`w8 serve` = loopback HTTP/SSE 暴露 ACP JSON-RPC（`POST /rpc`、`GET /events`），可选 bearer token；可选 REST 外观（`/v1/sessions`、`/v1/sessions/{id}/prompt` 流式 SSE）。
-- 明确不做：把 WAIT 包装成 MCP server（T-0021 已否决；agent 宿主已有 MCP 功能，无需反向套壳）。
-- 验证：curl 起会话→prompt→SSE 收 update；无 TUI/GUI；文本交互面仍只有协议，不含渲染。
-
-## v1 — 平台与宿主演进
-
-- 平台：linux-x64、osx-arm64（C++ 核心按平台编：setsid/killpg、flock、ImageIO/libjpeg-turbo）。
-- ACP Registry 上架（每平台 archive + sha256 + 入口路径）。
-- Magpie 集成：gateway 鉴权/模型目录、Library 的 instructions/MCP/skills 落位；如需要再写 Magpie 插件。
-- 可选：ConPTY/交互式终端、`websearch`、`/tree` 分支回放。
-
-## 不做（长期）
-
-见 [初始意图](./charter.md) 的非目标；不在路线图里复活 TUI、LSP、插件系统。
+- **T-0001** Orca 实机联调与黄金帧固化（注册 `w8.exe acp`，走通普通对话、`session/set_model`、`session/load`、权限弹窗、Cancel、`/context`；抓脱敏 fixture）。
+- **T-0019** 仓库基线：`LICENSE`（许可证类型待用户决定）、git remote、CI。
+- **T-0020** `w8 serve`：本机 HTTP/SSE 入口（`POST /rpc` + `GET /events`，loopback + bearer；方案见 `tmp/docs/plans/network-entry-points.md`）。
+- **T-0016** v1：linux-x64 / osx-arm64 原语（setsid/killpg、flock、图片编解码）、`StandardAcpDialect`、ACP Registry 打包。
+- **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library`（指令/skills 根）与 `own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
+- 小项（按需）：`allow_always` 跨会话持久化、MCP hub 经 Magpie 实机 `tools/call`、`agents.variants` 映射 ACP 模型列表、`mcp.timeout.catalog` 接线。
+- 明确不做：`w8 mcp`（MCP server 套壳）、TUI/GUI、插件系统/TS 扩展、LSP、hashline/hash 编辑、会话树与 `/tree` 分支回放、跨会话长期记忆。
 
 ## 风险与待决
 
 | 项 | 现状 | 处理 |
 |---|---|---|
-| 借壳契约是 Orca 内部实现，无稳定性承诺 | 已在 1.4.327 核对 `QBm` 精确正则与状态机；2026-12-30 起 Orca 已支持自定义 ACP（`customAcpAgents`，通用方言 `WIt`），默认改走自定义 ACP | 方言层隔离；钉 Orca 版本测试；升级后回归 |
-| Orca 权限模式对 omp 的作用方式 | 源码确认 `omp` 无 `permissionModeConfig` | M0 实测记录，靠 `session/request_permission` 兜底 |
-| `--plugin-dir` 依赖 | 源码确认主要为 `skillRoots`（风险低） | M0 日志最终坐实，不实现 TS 扩展 |
-| Magpie gateway 协议多样性 | 已核实本机 `http://127.0.0.1:3425/v1`，含 4 种 `api` + `x-session-affinity` + HTTP MCP hub | M1 覆盖 Completions/Responses/Anthropic，M2 覆盖 HTTP MCP |
-| Windows C++ 工具链混用风险 | PATH 中 `clang++` 为 MSYS2 `clang64`（MinGW），NativeAOT 走 MSVC | v0 先纯 C# + Win32 `LibraryImport`；若需下沉 C++ 强制使用 MSVC / `clang-cl` |
-| 许可证未定 | 待定 | 用户决定 |
-| .NET / SDK 版本 | 本机 SDK 10.0.405、VS 2022 Community | 以 .NET 10 NativeAOT 为基线 |
+| Orca 自定义 ACP 实机验收 | 协议与方言已按 Orca 1.4.327 打包代码核对，服务端自测全绿；UI 实机未走通 | T-0001 实机 + 黄金帧 |
+| 自定义 ACP 的子代理/automations | Orca 源码提示非内置 `agentId` 仅在 bot automations 可用 | 暂只作 chat 使用，观察上游 |
+| 闭源 Orca 版本漂移 | 基线锁定 1.4.327 | 升级后回归；核心保持标准 ACP |
+| Jint NativeAOT trim 告警 | Jint 4.19.0 产生 5 条白名单 IL 告警 | 待上游发布 `ReflectionEnabled` 版本后移除放宽 |
+| 仅 win-x64 | Unix 原语（setsid/killpg/rename、flock、图片编解码）未实现 | T-0016 v1 |
+| 并行测试偶发定时 flaky | STATE 记录 7 个单跑均过的定时测试 | 已限制并行集合数；后续在 CI 中观察 |

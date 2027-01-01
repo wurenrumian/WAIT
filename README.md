@@ -13,6 +13,7 @@ only extension surface, and a small memory budget.
 - Orca integration: register as a custom ACP agent (`command=w8.exe`, `args=["acp"]`);
   the legacy omp shell path is retired
 - Other entry points: local HTTP/SSE mode (`w8 serve`) is planned for later; no TUI, no GUI, no MCP server wrapper
+- Integrations: Magpie community agent plugin in [`integrations/magpie-agent-wait`](./integrations/magpie-agent-wait/README.md)
 
 ## Docs
 

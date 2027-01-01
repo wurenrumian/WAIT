@@ -5,7 +5,7 @@
 单进程 `w8.exe`（.NET 10 NativeAOT，win-x64 起）：
 
 - `w8 acp`：作为 ACP server 在 stdio 上跑 JSON-RPC 2.0（NDJSON：一行一条 UTF-8）。由 Orca 通过「自定义 ACP agent」注册拉起（通用 ACP 方言）。
-- 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`--version`（打印方言版本）。
+- 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump|schema`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`w8 bench`（四场景内存基准）、`w8 session <list|show|export|search|rename|rm|prune|check>`、`--version`（打印版本号）。
 - 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。协议层采用**全双工异步消息环**（独立 reader loop + pending request map + cancellation），避免 `session/request_permission` 等待审批期间阻塞 `session/cancel` 导致死锁。
 - 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。
 - 优雅退出：stdin EOF、stdout 断管（EPIPE 写失败）或 Ctrl+C/SIGTERM 均走同一有界关闭路径 —— `JsonRpcPeer` 先标记 closed 并取消在飞请求/处理回调，`SessionManager.ShutdownAsync(3s)` 拒绝新帧、取消活动 turn（含 probe）、限时等待 prompt 处理收敛，再并发 dispose 各 `SessionRuntime`（取消 pre-summary/idle、写一次 `session_exit` 并 flush、释放会话锁、释放 MCP），`w8 acp` 以退出码 0 结束；stdout 写失败不抛未处理异常。
@@ -80,6 +80,7 @@
 - 传输：v0 同时支持 **stdio 子进程** 与 **Streamable HTTP**（覆盖 Magpie 本地 hub `http://127.0.0.1:3425/mcp/magpie/hub/omp`）。
 - 能力声明：`initialize` 返回 `agentCapabilities.mcpCapabilities: { http: true }`，避免 Orca 过滤掉 HTTP MCP。
 - 生命周期：stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。
+- 工具暴露：小 server 直接注册 `<server>/<tool>`；工具数 > 12 或累计 schema token 预算 > 8000 的 server 经 `ToolRegistry.RegisterDeferred` 延迟，只通过 `mcp_search` + `code_execute` 使用（T-0046，见下节 code-mode）。
 
 ## 对标基线（每个维度只认一个权威源）
 
@@ -104,7 +105,7 @@
   - 不把自身包装成 MCP server（不做的原因：agent 宿主本身已具备 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，无需再反向套一层）。
   - 方案见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
 - 具体 Orca 契约见 [Orca 兼容](./orca-compat.md)。
-- **会话数据访问**：会话 JSONL 落盘在 `~/.config/wait/sessions/`（`WAIT_SESSION_DIR` 可覆盖），可按需用 `read` 直接读绝对路径；计划补只读入口（`w8 session list/show/export` CLI，以及既有 `read`/`grep` 内的 `wait://session/current` 只读选择器，见 T-0029），不新增工具。
+- **会话数据访问**：会话 JSONL 落盘在 `~/.config/wait/sessions/`（`WAIT_SESSION_DIR` 可覆盖），可按需用 `read` 直接读绝对路径；只读入口已提供：`w8 session list/show/export/search` CLI 与 `read`/`grep` 内的 `wait://session/current` / `wait://session/<id>` 选择器（见 [Session CLI](./session-cli.md)），不新增工具。
 
 ## 启动 / 宿主接口（Orca 侧，供参考）
 
@@ -116,8 +117,8 @@
 
 - 口径：`w8 memory` / 任务管理器专用工作集；不含 shell/MCP 子进程（单独列）。
 - 对照基线：omp 本机 4 进程 879 MB WS / 1.25 GB 私有；`omp.exe` 388 MB，`pi_natives` 174 MB。
-- 预算（[推断]，spike 后实测校准）：C#+C++ 空载 20–35 MB；常规文本回合 45–70 MB；含 5 图 70–110 MB；code-mode +10–30 MB（Jint）；MCP 每实例 +~30 MB。
-- 发布门禁（建议，校准后写死）：空载 ≤ 40 MB；带 5 图回合 ≤ 120 MB；单进程峰值 ≤ 200 MB；`w8 memory` 四场景回归。
+- 预算（已实测校准，`R-10`）：空载 ≤ 40 MB；常规文本回合 ≤ 200 MB；含 5 图回合 ≤ 120 MB；code-mode 相对空载增量 ≤ 30 MB（Jint）；MCP 每实例 +~30 MB（子进程，不计入）。最新实测（`scripts/bench-memory.ps1` 四场景，见 [EXP-0001](../tmp/experiments/EXP-0001-memory-bench/README.md)）：idle 17.57 / text 28.38 / images 61.93 / codemode 增量 23.86 MB（峰值）。
+- 门禁：`w8 bench <idle|text|images|codemode> [--json] [--quick]` 与 `scripts/verify.ps1` 回归。
 
 ## 依赖清单（候选）
 

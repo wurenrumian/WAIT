@@ -84,7 +84,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 ```
 
 - config 命令模板优先于目录同名命令（`CommandLoader.ReadTemplate` 读取 `CommandInfo.Template`）；同名目录命令的 `FilePath` 保留，config-only 命令 `FilePath` 为空。
-- `description` 缺省取模板首行；`agent`/`model`/`subtask` 保存到 `CommandInfo` 供 `SystemPromptBuilder`/`BuildAvailableCommands` 使用（调用点 `Program.cs` 目前只传 `commands` 目录数组，需后续改为 `CommandLoader.DiscoverFromConfig(config)` 才会进入运行时）。
+- `description` 缺省取模板首行；`agent`/`model`/`subtask` 保存到 `CommandInfo` 供 `SystemPromptBuilder`/`BuildAvailableCommands` 使用；`AcpHost` 通过 `CommandLoader.DiscoverFromConfig(config)` 加载（`command` map 优先于目录同名命令）。
 - 旧 `commands: string[]` 目录数组保留（warning）；`commands` 写为 map 时作为 `command` 别名并 warning。
 
 ### skills
@@ -148,7 +148,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - 旧 wait 扁平字段：`providers.<id>.{ api, baseUrl/baseURL, auth, apiKeyEnv, apiKey, promptCacheSessionHeader, headers }` 与 `models.<id>.{ provider, contextWindow, maxOutput, vision, thinking }` 继续工作（静默，避免旧配置 warning 噪音）。
 - `options.apiKey` 支持 `{env:VAR}`（缺失时 warning 并替换为空串，同其它字段）。
 - `ResolvedProvider` 新增 `Npm`、`DisplayName`、`TimeoutMs`；`ResolvedModel` 新增 `ToolCall`、`Variants`（`IReadOnlyDictionary<string, ModelVariantConfig>`）、`Compatibility`、`Options`。
-- `compatibility` / `variants` / model `options` 目前仅解析并暴露，不改变协议请求行为，也未接入 ACP 模型列表。
+- `compatibility` / `variants` / model `options` 目前仅解析并暴露，不改变协议请求行为，也未接入 ACP 模型列表（`agents.variants` 映射见后续任务）。
 - `ModelCatalog` 的列出/解析与 `DefaultModelId`（`model` → active agent `model` → omp compat 默认模型）逻辑不变。
 
 ### instructions
@@ -299,7 +299,7 @@ OpenCode v2 新键（推荐）：
 
 ```jsonc
 "tool_output": {
-  "max_lines": 2000,        // OpenCode v2：超过行数触发截断/落盘（新字段 MaxLines，默认 2000；当前仅解析，截断器接线见未决）
+  "max_lines": 2000,        // OpenCode v2：超过行数触发截断/落盘（新字段 MaxLines，默认 2000；ToolOutputTruncator 已接线）
   "max_bytes": 51200,       // OpenCode v2：→ inlineMaxBytes（超过后落盘 local://N.log）
   "maxLineChars": 768,      // wait 扩展
   "inlineMaxBytes": 51200,  // wait 扩展（max_bytes 的新键优先于此键）
@@ -408,5 +408,5 @@ OpenCode v2 新键（推荐）：
 
 - 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
 - OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
-- wait 扩展（OpenCode 没有）：`codeMode`、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
-- 已知差异：managed 层 v0 以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令；`allow_always` 不持久化；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`mcp.timeout.catalog` 忽略；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。
+- wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
+- 已知差异：managed 层以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令（整串匹配）；`allow_always` 不持久化；`agent.variant`、`models.variants`、`compatibility`、`options` 仅解析保存/暴露；`mcp.timeout.catalog` 忽略；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

@@ -49,11 +49,11 @@ tags: [feature-matrix, roadmap]
 | `grep`（`pattern`/`path`/`include`/`context`/`literal`/`caseSensitive`/`limit`，独立权限 action） | ✅ | | T-0031 |
 | `shell`（一次性命令、`timeout`、`workdir`、Job Object 杀进程树） | ✅ | 不提供持久 shell 会话 | T-0031/T-0007 |
 | hashline / hash 编辑（omp read/edit 行哈希锚点） | ❌ | 用户明确不做；`edit` 只做精确替换 | — |
-| MCP 客户端（stdio + Streamable HTTP、三源去重、lazy 启动、空闲回收、`<server>/<tool>`） | ✅ | 离线 mock 测试；Magpie hub 实机调用待补 | T-0009 |
+| MCP 客户端（stdio + Streamable HTTP、三源去重、lazy 启动、空闲回收、`<server>/<tool>`） | ✅ | 离线 mock 测试；Magpie hub 实机连接已测（67 工具加载并按需延迟），`tools/call` 经 hub 实机调用待补 | T-0009 |
 | MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
-| `skill://` / `command://` 资源、技能渐进披露、自定义命令 | ✅ | 技能/命令加载器 + 系统提示 | T-0018 |
+| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；命令来自 `CommandLoader.DiscoverFromConfig` | T-0018 |
 | 系统提示（模板化渲染 + cwd/shell/工具说明/技能/命令/MCP/内部 URL；指令文件用户全局 → 项目祖先 `AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md` → `instructions`，`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；尾部 `<project-context>` 块） | ✅ | 对齐 omp 机制（T-0043）；内容按 w8 工具集/能力改写；无 CLAUDE.md/`.agents`/rules/plan 等 omp 扩展 | T-0043 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
@@ -103,7 +103,8 @@ tags: [feature-matrix, roadmap]
 | MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | catalog timeout 接受但暂忽略；stdio cwd 已传 | T-0030 |
 | compaction 键映射（`auto`/`background`/`buffer`/`keep.tokens`/`reserved`）、tool_output（`max_lines`/`max_bytes`） | ✅ | | T-0030 |
 | 文件搜索顺序（直接文件远→近、`.wait` 目录远→近、用户级、managed） | ✅ | | T-0030 |
-| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定 | T-0030/T-0038 |
+| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/`compact`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定；`ask` 模式 `compact`/`mcp_search` 自动放行 | T-0030/T-0038/T-0045 |
+| `codeMode` 配置（`enabled` 三态 null=auto/true/false、`targets`、`timeoutMs`、`memoryLimitMb`、`maxOutputTokens`、`maxDirectToolsPerServer=12`、`maxDirectSchemaTokens=8000`） | ✅ | 负阈值归一化为 0（不限）；`w8 config schema` 暴露全部键 | T-0046 |
 | 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | 持久化规则未做 | T-0010 |
 | 审批规则跨会话持久化（OpenCode `permission` 保存） | ⬜ | | 后续 |
 | commands/skills/agents/providers/instructions 配置形状对齐 OpenCode v2 | ✅ | command map/template、skills paths+disable、instructions glob/`~`/`{env}`；旧数组形状保留 warning | T-0032 |
@@ -125,8 +126,8 @@ tags: [feature-matrix, roadmap]
 
 ## 8. 来源与任务索引
 
-- 对标基线：[benchmark-targets](./memory/benchmark-targets.md)（OpenCode v2 / omp / 会话格式）
-- omp 上下文对照：[omp-context-comparison](./research/omp-context-comparison.md)、[port-omp-context](./plans/port-omp-context.md)
-- 会话管理：[session-management](./plans/session-management.md)
-- 韧性与矩阵：[resilience-and-feature-matrix](./plans/resilience-and-feature-matrix.md)
-- 任务清单：`./tmp/TASKS.md`
+- 对标基线：[benchmark-targets](./tmp/docs/memory/benchmark-targets.md)（OpenCode v2 / omp / 会话格式）
+- omp 上下文对照：[omp-context-comparison](./tmp/docs/research/omp-context-comparison.md)、[port-omp-context](./tmp/docs/plans/port-omp-context.md)
+- 会话管理：[session-management](./tmp/docs/plans/session-management.md)
+- 韧性与矩阵：[resilience-and-feature-matrix](./tmp/docs/plans/resilience-and-feature-matrix.md)
+- 任务清单：`./tmp/TASKS.md`、过程状态 `./tmp/STATE.md`
