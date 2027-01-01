@@ -57,6 +57,8 @@ WAIT loads its config once when `w8` starts (its ACP host reads `config.jsonc` b
 
 A transparent, tightly cropped cutout of the same mark (`viewBox="9.15 9.15 45.7 45.7"`) is used for Orca's custom ACP agent icon, where the 14–16px icon sits on the row background without a tile.
 
+The same full-tile mark is embedded into the built `w8.exe` via `ApplicationIcon` (`src/Wait.Cli/Assets/w8.ico`, 16–256px PNG frames), so Explorer/taskbar show it too.
+
 To replace it: drop the new SVG in `icon.svg`, base64-encode it into both `ICON` in `wait.agent.js` and `magpie.icon` in `package.json` (the test keeps all three identical), or switch both to an `https://` URL once the final icon is hosted.
 
 ## Not wired
