@@ -758,6 +758,6 @@ public sealed class SessionManagementTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(
             path,
-            $$"""{"pid":{{pid}},"startedAt":"{{Iso(startedAt)}}","host":"test","sessionId":"{{sessionId}}"}""");
+            $$"""{"pid":{{pid}},"startedAt":"{{Iso(startedAt)}}","host":"{{Environment.MachineName}}","sessionId":"{{sessionId}}"}""");
     }
 }

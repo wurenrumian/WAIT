@@ -107,6 +107,19 @@ public sealed class ToolInvocation
     public IToolPlan? Plan { get; init; }
 
     /// <summary>
+    /// When true, <see cref="IPlannedTool"/> implementations must execute only the pre-approved
+    /// <see cref="Plan"/> and must never rebuild a fresh plan against post-approval disk state.
+    /// </summary>
+    internal bool RequirePreparedPlan { get; init; }
+
+    /// <summary>
+    /// Optional per-entry predicate <c>(fullPath, isDirectory) -&gt; allow</c> used by sandboxed
+    /// search tools (subagent <c>grep</c>/<c>glob</c>) to prune sensitive directories and drop
+    /// entries whose <c>read</c> permission is not Allow.
+    /// </summary>
+    internal Func<string, bool, bool>? SearchPathFilter { get; init; }
+
+    /// <summary>
     /// Optional non-blocking foreground progress receiver. Null when the host does not consume
     /// progress, so tools skip timers and tail buffers entirely.
     /// </summary>
@@ -129,6 +142,14 @@ public interface IPlannedTool : ITool
 {
     /// <summary>Returns the plan whose diffs are previewed, or null when the arguments are invalid.</summary>
     IToolPlan? PreparePlan(JsonElement arguments, string cwd);
+
+    /// <summary>Prepares an immutable plan or returns an actionable error message before approval.</summary>
+    bool TryPreparePlan(JsonElement arguments, string cwd, out IToolPlan? plan, out string errorMessage)
+    {
+        plan = PreparePlan(arguments, cwd);
+        errorMessage = plan is null ? $"Failed to prepare plan for '{Name}'." : string.Empty;
+        return plan is not null;
+    }
 }
 
 public interface ITool

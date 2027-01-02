@@ -113,7 +113,7 @@ public sealed class WebFetchTool : ITool
         var output = format == "html"
             ? response.Body
             : isHtml
-                ? WebTools.HtmlToText(response.Body, markdown: format == "markdown")
+                ? WebTools.ConvertHtmlToText(response.Body, markdown: format == "markdown", ct)
                 : response.Body;
 
         var capped = WebTools.CapOutput(output);

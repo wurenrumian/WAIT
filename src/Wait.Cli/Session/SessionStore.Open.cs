@@ -129,13 +129,8 @@ public sealed partial class SessionStore : IDisposable
             return null;
         }
 
-        var stem = sessionId.Trim();
-        if (stem.EndsWith(JsonlExtension, StringComparison.OrdinalIgnoreCase))
-        {
-            stem = stem[..^JsonlExtension.Length];
-        }
-
-        if (stem.Length == 0 || stem.Contains('/') || stem.Contains('\\') || stem.Contains("..", StringComparison.Ordinal))
+        var stem = CanonicalizeSessionId(sessionId);
+        if (stem is null)
         {
             return null;
         }
@@ -170,20 +165,15 @@ public sealed partial class SessionStore : IDisposable
             return null;
         }
 
-        var stem = sessionId.Trim();
-        if (stem.EndsWith(JsonlExtension, StringComparison.OrdinalIgnoreCase))
-        {
-            stem = stem[..^JsonlExtension.Length];
-        }
-
-        if (stem.Length == 0 || stem.Contains('/') || stem.Contains('\\') || stem.Contains("..", StringComparison.Ordinal))
+        var stem = CanonicalizeSessionId(sessionId);
+        if (stem is null)
         {
             return null;
         }
 
         var fileName = stem + JsonlExtension;
         var direct = Path.Combine(root, fileName);
-        if (File.Exists(direct))
+        if (IsPathUnderRoot(direct, root) && File.Exists(direct))
         {
             return direct;
         }
@@ -199,7 +189,7 @@ public sealed partial class SessionStore : IDisposable
                 }
 
                 var candidate = Path.Combine(dir, fileName);
-                if (File.Exists(candidate))
+                if (IsPathUnderRoot(candidate, root) && File.Exists(candidate))
                 {
                     return candidate;
                 }
@@ -315,12 +305,34 @@ public sealed partial class SessionStore : IDisposable
         return ids;
     }
 
-    /// <summary>True when the id is a safe single path segment (no separators, traversal, or invalid chars).</summary>
+    /// <summary>
+    /// Strips an optional trailing <c>.jsonl</c> suffix and validates the resulting bare session id.
+    /// Returns null when the input is not a safe session id.
+    /// </summary>
+    public static string? CanonicalizeSessionId(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        var stem = sessionId.Trim();
+        if (stem.EndsWith(JsonlExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            stem = stem[..^JsonlExtension.Length];
+        }
+
+        return IsValidSessionId(stem) ? stem : null;
+    }
+
+    /// <summary>True when the id is a safe single path segment (no separators, drive qualifiers, traversal, or invalid chars).</summary>
     public static bool IsValidSessionId(string? sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId)
+            || sessionId is "." or ".."
             || sessionId.Contains('/')
             || sessionId.Contains('\\')
+            || sessionId.Contains(':')
             || sessionId.Contains("..", StringComparison.Ordinal)
             || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -336,6 +348,29 @@ public sealed partial class SessionStore : IDisposable
         }
 
         return true;
+    }
+
+    private static bool IsPathUnderRoot(string candidatePath, string rootDir)
+    {
+        try
+        {
+            var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDir));
+            var fullCandidate = Path.GetFullPath(candidatePath);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (fullRoot.Length == 0)
+            {
+                return false;
+            }
+
+            var prefix = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
+            return fullCandidate.StartsWith(prefix, comparison);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>Opens the newest session (largest file name) under the cwd's encoded directory.</summary>

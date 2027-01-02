@@ -158,15 +158,45 @@ public sealed class GrepTool : ITool
                     return Task.FromResult(ToolArguments.Error($"Directory not found: {rawPath ?? root}"));
                 }
 
-                matches = _searchEngine.Grep(
-                    root,
-                    pattern,
-                    include,
-                    isRegex: !literal,
-                    caseSensitive: caseSensitiveOpt ?? true,
-                    context,
-                    maxResults,
-                    ct);
+                if (_searchEngine is ManagedSearchEngine && invocation.SearchPathFilter is not null)
+                {
+                    matches = ManagedSearchEngine.GrepFiltered(
+                        root,
+                        pattern,
+                        include,
+                        isRegex: !literal,
+                        caseSensitive: caseSensitiveOpt ?? true,
+                        context,
+                        maxResults,
+                        invocation.SearchPathFilter,
+                        ct);
+                }
+                else
+                {
+                    matches = _searchEngine.Grep(
+                        root,
+                        pattern,
+                        include,
+                        isRegex: !literal,
+                        caseSensitive: caseSensitiveOpt ?? true,
+                        context,
+                        maxResults,
+                        ct);
+                    if (invocation.SearchPathFilter is not null && matches.Count > 0)
+                    {
+                        var filtered = new List<GrepMatch>(matches.Count);
+                        foreach (var match in matches)
+                        {
+                            var full = Path.GetFullPath(Path.Combine(root, match.Path.Replace('/', Path.DirectorySeparatorChar)));
+                            if (invocation.SearchPathFilter(full, false))
+                            {
+                                filtered.Add(match);
+                            }
+                        }
+
+                        matches = filtered;
+                    }
+                }
             }
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)

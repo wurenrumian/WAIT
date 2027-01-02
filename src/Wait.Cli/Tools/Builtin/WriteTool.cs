@@ -32,6 +32,11 @@ public sealed class WriteTool : IPlannedTool
             return planned.ExecuteAsync(invocation, ct);
         }
 
+        if (invocation.RequirePreparedPlan)
+        {
+            return Task.FromResult(ToolArguments.Error("Tool 'write' cannot execute without an approved plan."));
+        }
+
         if (!TryPrepare(invocation.Arguments, invocation.Cwd, out var plan, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
@@ -42,6 +47,18 @@ public sealed class WriteTool : IPlannedTool
 
     public IToolPlan? PreparePlan(JsonElement arguments, string cwd) =>
         TryPrepare(arguments, cwd, out var plan, out _) ? plan : null;
+
+    public bool TryPreparePlan(JsonElement arguments, string cwd, out IToolPlan? plan, out string errorMessage)
+    {
+        if (TryPrepare(arguments, cwd, out var filePlan, out errorMessage))
+        {
+            plan = filePlan;
+            return true;
+        }
+
+        plan = null;
+        return false;
+    }
 
     private bool TryPrepare(JsonElement args, string cwd, out FileMutationPlan plan, out string error)
     {

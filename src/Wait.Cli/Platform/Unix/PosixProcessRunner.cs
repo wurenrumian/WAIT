@@ -23,6 +23,9 @@ public sealed partial class PosixProcessRunner : IProcessRunner
     private const int SigTerm = 15;
     private const int SigKill = 9;
     private const int EIntr = 4;
+    private const short PollIn = 0x0001;
+    private const int FSetFd = 2;
+    private const int FdCloexec = 1;
 
     // Generous opaque buffers covering glibc (336 / 80 bytes), musl, and Darwin (8-byte pointers).
     private const nuint SpawnAttrBufferBytes = 512;
@@ -126,6 +129,10 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                 // Ignore read cancellation/IO errors during shutdown.
             }
 
+            // Even when stdout/stderr reached EOF (e.g. "sleep 60 >/dev/null 2>&1 &"), terminate
+            // any remaining process-group members still holding the inherited sentinel fd.
+            await child.TerminateRemainingGroupIfAliveAsync().ConfigureAwait(false);
+
             return new ProcessRunResult(
                 child.ExitCode ?? -1,
                 stdout.ToString(),
@@ -169,6 +176,7 @@ public sealed partial class PosixProcessRunner : IProcessRunner
         int stdinRead = -1, stdinWrite = -1;
         int stdoutRead = -1, stdoutWrite = -1;
         int stderrRead = -1, stderrWrite = -1;
+        int sentinelRead = -1, sentinelWrite = -1;
 
         var attr = IntPtr.Zero;
         var actions = IntPtr.Zero;
@@ -188,6 +196,7 @@ public sealed partial class PosixProcessRunner : IProcessRunner
 
             CreatePipe(out stdoutRead, out stdoutWrite);
             CreatePipe(out stderrRead, out stderrWrite);
+            CreateSentinelPipe(out sentinelRead, out sentinelWrite);
 
             attr = (IntPtr)NativeMemory.AllocZeroed(SpawnAttrBufferBytes);
             var rc = PosixSpawnAttrInit(attr);
@@ -266,6 +275,16 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                 CheckSpawnAction(PosixSpawnFileActionsAddClose(actions, stderrWrite), "addclose(stderrWrite)");
             }
 
+            if (sentinelRead > 2)
+            {
+                CheckSpawnAction(PosixSpawnFileActionsAddClose(actions, sentinelRead), "addclose(sentinelRead)");
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                CheckSpawnAction(PosixSpawnFileActionsAddInheritNp(actions, sentinelWrite), "addinherit_np(sentinelWrite)");
+            }
+
             if (resolvedWorkDir is not null)
             {
                 var dirPtr = AllocUtf8(resolvedWorkDir, allocatedStrings);
@@ -288,14 +307,17 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             CloseFd(ref stdinRead);
             CloseFd(ref stdoutWrite);
             CloseFd(ref stderrWrite);
+            CloseFd(ref sentinelWrite);
 
             Stream stdinStream = redirectStdinPipe
                 ? WrapFd(ref stdinWrite, FileAccess.Write)
                 : Stream.Null;
             Stream stdoutStream = WrapFd(ref stdoutRead, FileAccess.Read);
             Stream stderrStream = WrapFd(ref stderrRead, FileAccess.Read);
+            var ownedSentinelRead = sentinelRead;
+            sentinelRead = -1;
 
-            return new PosixChildProcess(pid, stdinStream, stdoutStream, stderrStream);
+            return new PosixChildProcess(pid, stdinStream, stdoutStream, stderrStream, ownedSentinelRead);
         }
         catch
         {
@@ -312,6 +334,8 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             CloseFd(ref stdoutWrite);
             CloseFd(ref stderrRead);
             CloseFd(ref stderrWrite);
+            CloseFd(ref sentinelRead);
+            CloseFd(ref sentinelWrite);
             throw;
         }
         finally
@@ -372,6 +396,27 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             throw new Win32Exception(err, $"pipe failed (errno {err}).");
         }
 
+        readFd = fds[0];
+        writeFd = fds[1];
+    }
+
+    /// <summary>
+    /// Creates a sentinel pipe whose write end is inherited across exec by the child process group
+    /// (and never written to). As long as any descendant holds the write end open, polling the
+    /// parent's read end reports not-EOF, proving pgid == pid is still live and safe to signal.
+    /// </summary>
+    private static unsafe void CreateSentinelPipe(out int readFd, out int writeFd)
+    {
+        var fds = stackalloc int[2];
+        var rc = Pipe(fds);
+        if (rc != 0)
+        {
+            var err = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(err, $"pipe(sentinel) failed (errno {err}).");
+        }
+
+        // Keep readFd close-on-exec in the parent; leave writeFd inheritable for the child group.
+        _ = Fcntl(fds[0], FSetFd, FdCloexec);
         readFd = fds[0];
         writeFd = fds[1];
     }
@@ -475,13 +520,15 @@ public sealed partial class PosixProcessRunner : IProcessRunner
     {
         private readonly int _pid;
         private readonly Task<int> _reapTask;
+        private int _sentinelReadFd;
         private int _reaped;
         private int _exitCode;
         private int _disposed;
 
-        public PosixChildProcess(int pid, Stream stdin, Stream stdout, Stream stderr)
+        public PosixChildProcess(int pid, Stream stdin, Stream stdout, Stream stderr, int sentinelReadFd)
         {
             _pid = pid;
+            _sentinelReadFd = sentinelReadFd;
             StandardInput = stdin;
             StandardOutput = stdout;
             StandardError = stderr;
@@ -559,6 +606,14 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                 await TerminateGroupGracefullyAsync().ConfigureAwait(false);
             }
 
+            await TerminateRemainingGroupIfAliveAsync().ConfigureAwait(false);
+
+            var sentinelFd = Interlocked.Exchange(ref _sentinelReadFd, -1);
+            if (sentinelFd >= 0)
+            {
+                _ = Close(sentinelFd);
+            }
+
             SafeDisposeStream(StandardInput);
             SafeDisposeStream(StandardOutput);
             SafeDisposeStream(StandardError);
@@ -573,6 +628,55 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             _ = KillNative(-_pid, SigTerm);
             await Task.Delay(100).ConfigureAwait(false);
             _ = KillNative(-_pid, SigKill);
+        }
+
+        public async Task TerminateRemainingGroupIfAliveAsync()
+        {
+            if (!IsSentinelAlive())
+            {
+                return;
+            }
+
+            // A descendant still holds the inherited sentinel write end, proving pgid == _pid
+            // cannot have been reused for an unrelated process group.
+            _ = KillNative(-_pid, SigTerm);
+            var deadline = Environment.TickCount64 + 150;
+            while (IsSentinelAlive() && Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(15).ConfigureAwait(false);
+            }
+
+            if (IsSentinelAlive())
+            {
+                _ = KillNative(-_pid, SigKill);
+            }
+        }
+
+        private unsafe bool IsSentinelAlive()
+        {
+            var fd = Volatile.Read(ref _sentinelReadFd);
+            if (fd < 0)
+            {
+                return false;
+            }
+
+            var pfd = new PollFd { Fd = fd, Events = PollIn, Revents = 0 };
+            while (true)
+            {
+                var rc = Poll(&pfd, 1, 0);
+                if (rc == 0)
+                {
+                    // No POLLHUP / POLLERR: at least one descendant still holds the write end open.
+                    return true;
+                }
+
+                if (rc < 0 && Marshal.GetLastPInvokeError() == EIntr)
+                {
+                    continue;
+                }
+
+                return false;
+            }
         }
 
         private void SignalGroup(int signal)
@@ -637,6 +741,23 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             }
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int Fd;
+        public short Events;
+        public short Revents;
+    }
+
+    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
+    private static unsafe partial int Poll(PollFd* fds, uint nfds, int timeout);
+
+    [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static partial int Fcntl(int fd, int cmd, int arg);
+
+    [LibraryImport("libc", EntryPoint = "posix_spawn_file_actions_addinherit_np")]
+    private static partial int PosixSpawnFileActionsAddInheritNp(IntPtr actions, int fd);
 
     [LibraryImport("libc", EntryPoint = "pipe", SetLastError = true)]
     private static unsafe partial int Pipe(int* fds);

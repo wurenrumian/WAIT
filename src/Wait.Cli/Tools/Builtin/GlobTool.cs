@@ -82,7 +82,28 @@ public sealed class GlobTool : ITool
         IReadOnlyList<string> matches;
         try
         {
-            matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false, ct);
+            if (_searchEngine is ManagedSearchEngine && invocation.SearchPathFilter is not null)
+            {
+                matches = ManagedSearchEngine.GlobFiltered(root, pattern, maxResults, hiddenOpt ?? false, invocation.SearchPathFilter, ct);
+            }
+            else
+            {
+                matches = _searchEngine.Glob(root, pattern, maxResults, hiddenOpt ?? false, ct);
+                if (invocation.SearchPathFilter is not null && matches.Count > 0)
+                {
+                    var filtered = new List<string>(matches.Count);
+                    foreach (var match in matches)
+                    {
+                        var full = Path.GetFullPath(Path.Combine(root, match.Replace('/', Path.DirectorySeparatorChar)));
+                        if (invocation.SearchPathFilter(full, Directory.Exists(full)))
+                        {
+                            filtered.Add(match);
+                        }
+                    }
+
+                    matches = filtered;
+                }
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException or IOException or UnauthorizedAccessException)
         {

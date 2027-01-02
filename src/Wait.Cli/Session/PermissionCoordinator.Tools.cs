@@ -30,23 +30,30 @@ public sealed partial class PermissionCoordinator
             {
                 return Denied(externalAction, canonical);
             }
+        }
 
-            // Use the resolved file for link targets and external prompts; ordinary paths and
-            // wait:// selectors keep their original rule-matching semantics.
-            if (!isSessionUri && action is "read" or "edit" && canonical.Length > 0 &&
-                (external != PermissionEffect.Allow || IsRedirected(target, session.Cwd, canonical)))
+        var useCanonicalEvaluation = !isSessionUri && action is "read" or "edit" && canonical.Length > 0;
+        var effect = useCanonicalEvaluation
+            ? _engine.EvaluatePath(action, resource, session.Cwd, canonical)
+            : _engine.Evaluate(action, resource);
+        if (effect == PermissionEffect.Deny)
+        {
+            var deniedResource = useCanonicalEvaluation &&
+                                 (external != PermissionEffect.Allow || (target is not null && IsRedirected(target, session.Cwd, canonical)))
+                ? canonical
+                : resource;
+            return Denied(action, deniedResource);
+        }
+
+        IToolPlan? plan = null;
+        if (tool is IPlannedTool planned)
+        {
+            if (!TryPrepareToolPlan(planned, call.Arguments, session.Cwd, out plan, out var planError))
             {
-                resource = canonical;
+                return (null, new ToolResult(planError, IsError: true));
             }
         }
 
-        var effect = _engine.Evaluate(action, resource);
-        if (effect == PermissionEffect.Deny)
-        {
-            return Denied(action, resource);
-        }
-
-        var plan = PrepareToolPlan(tool, call.Arguments, session.Cwd);
         var request = new ToolApprovalRequest(session.SessionId, call, plan?.Diffs, session.ForceAsk(action));
         if (external == PermissionEffect.Ask)
         {
@@ -81,20 +88,33 @@ public sealed partial class PermissionCoordinator
         }
     }
 
-    private static IToolPlan? PrepareToolPlan(ITool tool, JsonElement args, string cwd)
+    private static bool TryPrepareToolPlan(
+        IPlannedTool planned,
+        JsonElement args,
+        string cwd,
+        out IToolPlan? plan,
+        out string error)
     {
-        if (tool is not IPlannedTool planned)
-        {
-            return null;
-        }
-
         try
         {
-            return planned.PreparePlan(args, cwd);
+            if (planned.TryPreparePlan(args, cwd, out plan, out error) && plan is not null)
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(error))
+            {
+                error = $"Failed to prepare plan for '{planned.Name}'.";
+            }
+
+            plan = null;
+            return false;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return null;
+            plan = null;
+            error = $"Failed to prepare plan for '{planned.Name}': {ex.Message}";
+            return false;
         }
     }
 
@@ -240,11 +260,9 @@ public sealed partial class PermissionCoordinator
             externalEffect = external.ToString().ToLowerInvariant();
         }
 
-        var effectiveResource = !isSessionUri && action is "read" or "edit" && canonicalPath.Length > 0 &&
-                                (external != PermissionEffect.Allow || (externalTarget is not null && IsRedirected(externalTarget, cwd, canonicalPath)))
-            ? canonicalPath
-            : resource;
-        var actionEffect = engine.Evaluate(action, effectiveResource);
+        var actionEffect = !isSessionUri && action is "read" or "edit" && canonicalPath.Length > 0
+            ? engine.EvaluatePath(action, resource, cwd, canonicalPath)
+            : engine.Evaluate(action, resource);
         var forceAsk = IsForceAskAction(mode, action);
         var externalForceAsk = IsForceAskAction(mode, externalAction);
 

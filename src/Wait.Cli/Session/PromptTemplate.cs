@@ -436,6 +436,11 @@ public static class PromptTemplate
         {
             // "x in expr" optionally followed by `sep <expr>`
             var tokensOfClause = TokenizeExpression(clause);
+            if (tokensOfClause.Count < 2 || tokensOfClause[0].Kind != ExprTokenKind.Name)
+            {
+                throw new PromptTemplateException("Invalid {% for %} tag: expected '<name> in <expr>'.");
+            }
+
             var cursor = 0;
             var variable = tokensOfClause[cursor++].Value;
             ExpectName(tokensOfClause, ref cursor, "in");
@@ -452,6 +457,11 @@ public static class PromptTemplate
                 }
 
                 exprTokens.Add(tokensOfClause[cursor++]);
+            }
+
+            if (exprTokens.Count == 0)
+            {
+                throw new PromptTemplateException("Missing iterable expression in {% for %} tag.");
             }
 
             var iterable = ParseExpressionTokens(exprTokens);
@@ -673,7 +683,12 @@ public static class PromptTemplate
                     expr = new LiteralExpr(token.Value);
                     break;
                 case ExprTokenKind.Number:
-                    expr = new LiteralExpr(token.Value);
+                    if (!long.TryParse(token.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
+                    {
+                        throw new PromptTemplateException($"Invalid integer literal '{token.Value}' in template expression.");
+                    }
+
+                    expr = new LiteralExpr(number);
                     break;
                 case ExprTokenKind.Name:
                     expr = token.Value switch
@@ -948,9 +963,15 @@ public static class PromptTemplate
             {
                 case IReadOnlyList<object?> list:
                 {
-                    if (key is long l && l >= 0 && l < list.Count)
+                    long? idx = key switch
                     {
-                        return list[(int)l];
+                        long l => l,
+                        int i => i,
+                        _ => null,
+                    };
+                    if (idx is long lVal && lVal >= 0 && lVal < list.Count)
+                    {
+                        return list[(int)lVal];
                     }
 
                     return lenient || scope.Lenient ? null : throw new PromptTemplateException("Template list index out of range.");
@@ -1024,6 +1045,11 @@ public static class PromptTemplate
                     Convert.ToString(lhs, CultureInfo.InvariantCulture),
                     Convert.ToString(rhs, CultureInfo.InvariantCulture),
                     StringComparison.Ordinal);
+            }
+
+            if (lhs is int or long && rhs is int or long)
+            {
+                return Convert.ToInt64(lhs, CultureInfo.InvariantCulture) == Convert.ToInt64(rhs, CultureInfo.InvariantCulture);
             }
 
             return Equals(lhs, rhs);
@@ -1110,6 +1136,7 @@ public static class PromptTemplate
         bool b => b,
         string s => s.Length > 0,
         long n => n != 0,
+        int i => i != 0,
         IReadOnlyList<object?> list => list.Count > 0,
         IReadOnlyDictionary<string, object?> map => map.Count > 0,
         _ => true,

@@ -64,17 +64,27 @@ public sealed class PolicyEngine
 
         if (!IsShell(normalizedAction))
         {
-            return EvaluateResource(normalizedAction, NormalizeSlashes(rawResource)) == PolicyEffect.Deny;
+            var normalizedResource = NormalizeSlashes(rawResource);
+            var lexical = PermissionEngine.NormalizePathResource(normalizedAction, normalizedResource);
+            var (primaryEffect, primaryIndex, primaryCatchAll) = EvaluateResourceWithMetadata(normalizedAction, lexical);
+            if (primaryEffect == PolicyEffect.Deny)
+            {
+                return true;
+            }
+
+            if (!string.Equals(normalizedResource, lexical, StringComparison.Ordinal))
+            {
+                var (rawEffect, rawIndex, rawCatchAll) = EvaluateResourceWithMetadata(normalizedAction, normalizedResource);
+                if (rawEffect == PolicyEffect.Deny && (!rawCatchAll || primaryCatchAll || rawIndex > primaryIndex))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
-        if (EvaluateResource(normalizedAction, rawResource) == PolicyEffect.Deny)
-        {
-            return true;
-        }
-
-        var strippedWhole = ShellCommandPolicy.StripLeadingAssignments(rawResource);
-        if (strippedWhole is not null &&
-            EvaluateResource(normalizedAction, strippedWhole) == PolicyEffect.Deny)
+        if (IsShellSegmentDenied(normalizedAction, rawResource))
         {
             return true;
         }
@@ -82,13 +92,7 @@ public sealed class PolicyEngine
         var parsed = parsedShell ?? ShellCommandPolicy.Parse(rawResource);
         foreach (var candidate in parsed.Candidates)
         {
-            if (EvaluateResource(normalizedAction, candidate) == PolicyEffect.Deny)
-            {
-                return true;
-            }
-
-            var stripped = ShellCommandPolicy.StripLeadingAssignments(candidate);
-            if (stripped is not null && EvaluateResource(normalizedAction, stripped) == PolicyEffect.Deny)
+            if (IsShellSegmentDenied(normalizedAction, candidate))
             {
                 return true;
             }
@@ -98,13 +102,7 @@ public sealed class PolicyEngine
         {
             foreach (var fragment in ShellCommandPolicy.ExtractUncertainDenyFragments(rawResource))
             {
-                if (EvaluateResource(normalizedAction, fragment) == PolicyEffect.Deny)
-                {
-                    return true;
-                }
-
-                var stripped = ShellCommandPolicy.StripLeadingAssignments(fragment);
-                if (stripped is not null && EvaluateResource(normalizedAction, stripped) == PolicyEffect.Deny)
+                if (IsShellSegmentDenied(normalizedAction, fragment))
                 {
                     return true;
                 }
@@ -114,7 +112,28 @@ public sealed class PolicyEngine
         return false;
     }
 
-    private PolicyEffect EvaluateResource(string action, string resource)
+    private bool IsShellSegmentDenied(string normalizedAction, string segment)
+    {
+        var (primaryEffect, primaryIndex, primaryCatchAll) = EvaluateResourceWithMetadata(normalizedAction, segment);
+        if (primaryEffect == PolicyEffect.Deny)
+        {
+            return true;
+        }
+
+        foreach (var variant in ShellCommandPolicy.ExpandRestrictionVariants(segment))
+        {
+            var (effect, index, catchAll) = EvaluateResourceWithMetadata(normalizedAction, variant.Command);
+            if (effect == PolicyEffect.Deny &&
+                (variant.IsControlPrefix || !catchAll || primaryCatchAll || index > primaryIndex))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private (PolicyEffect Effect, int RuleIndex, bool IsCatchAll) EvaluateResourceWithMetadata(string action, string resource)
     {
         var candidate = NormalizeSlashes(action) + ":" + NormalizeSlashes(resource);
         var isShell = IsShell(action);
@@ -129,11 +148,12 @@ public sealed class PolicyEngine
 
             if (ResourceMatches(rule.Resource, candidate, isShell, ignoreCase))
             {
-                return rule.Effect;
+                var isCatchAll = rule.Resource == "*" || rule.Resource.EndsWith(":*", StringComparison.Ordinal);
+                return (rule.Effect, i, isCatchAll);
             }
         }
 
-        return PolicyEffect.Allow;
+        return (PolicyEffect.Allow, -1, true);
     }
 
     private static bool ResourceMatches(string pattern, string candidate, bool isShell, bool ignoreCase)

@@ -35,14 +35,33 @@ internal sealed class SubagentSandboxTool
         string callId,
         CancellationToken ct)
     {
-        if (!TryValidate(arguments, cwd, sensitiveDirectories, parentPermissions, out var resource, out var error))
+        if (!TryValidate(
+                arguments,
+                cwd,
+                sensitiveDirectories,
+                parentPermissions,
+                out var resource,
+                out var canonicalTarget,
+                out var rawTarget,
+                out var error))
         {
             return new ToolResult(error, IsError: true);
         }
 
-        var effect = Strictest(
-            parentPermissions.Evaluate(Action, resource),
-            childPermissions.Evaluate(Action, resource));
+        PermissionEffect effect;
+        if (Name == "read")
+        {
+            effect = Strictest(
+                parentPermissions.EvaluatePath(Action, resource, cwd, canonicalTarget),
+                childPermissions.EvaluatePath(Action, resource, cwd, canonicalTarget));
+        }
+        else
+        {
+            effect = Strictest(
+                parentPermissions.Evaluate(Action, resource),
+                childPermissions.Evaluate(Action, resource));
+        }
+
         if (effect == PermissionEffect.Deny)
         {
             return new ToolResult($"denied: {Action} {resource}", IsError: true);
@@ -56,6 +75,61 @@ internal sealed class SubagentSandboxTool
                 IsError: true);
         }
 
+        Func<string, bool, bool>? searchFilter = null;
+        if (Name is "grep" or "glob")
+        {
+            // Explicit single-file grep must pass the same read permission checks as read.
+            if (!string.IsNullOrWhiteSpace(canonicalTarget) && File.Exists(canonicalTarget))
+            {
+                var readResource = rawTarget ?? canonicalTarget;
+                var readEffect = Strictest(
+                    parentPermissions.EvaluatePath(ToolActions.Read, readResource, cwd, canonicalTarget),
+                    childPermissions.EvaluatePath(ToolActions.Read, readResource, cwd, canonicalTarget));
+                if (readEffect == PermissionEffect.Deny)
+                {
+                    return new ToolResult($"denied: read {readResource}", IsError: true);
+                }
+
+                if (readEffect == PermissionEffect.Ask)
+                {
+                    return new ToolResult(
+                        $"approval_required: read {readResource} requires approval, which read-only subagents cannot request.",
+                        IsError: true);
+                }
+            }
+
+            var resolvedCwd = PermissionEngine.ResolveLinks(Path.GetFullPath(cwd));
+            searchFilter = (fullPath, isDirectory) =>
+            {
+                var canonical = PermissionEngine.ResolveLinks(fullPath);
+                if (!IsInsideWorkspace(canonical, cwd) ||
+                    IsSensitiveDirectory(canonical, sensitiveDirectories, out _))
+                {
+                    return false;
+                }
+
+                if (isDirectory)
+                {
+                    return true;
+                }
+
+                string rel;
+                try
+                {
+                    rel = Path.GetRelativePath(resolvedCwd, canonical).Replace('\\', '/');
+                }
+                catch
+                {
+                    return false;
+                }
+
+                var fileEffect = Strictest(
+                    parentPermissions.EvaluatePath(ToolActions.Read, rel, cwd, canonical),
+                    childPermissions.EvaluatePath(ToolActions.Read, rel, cwd, canonical));
+                return fileEffect == PermissionEffect.Allow;
+            };
+        }
+
         return await _inner.ExecuteAsync(
             new ToolInvocation
             {
@@ -64,6 +138,7 @@ internal sealed class SubagentSandboxTool
                 SessionId = "subagent",
                 Cwd = cwd,
                 LogsDirectory = string.Empty,
+                SearchPathFilter = searchFilter,
             },
             ct).ConfigureAwait(false);
     }
@@ -74,9 +149,13 @@ internal sealed class SubagentSandboxTool
         IReadOnlyList<string> sensitiveDirectories,
         PermissionEngine parentPermissions,
         out string resource,
+        out string? canonicalTarget,
+        out string? rawTarget,
         out string error)
     {
         resource = string.Empty;
+        canonicalTarget = null;
+        rawTarget = null;
         error = string.Empty;
         if (arguments.ValueKind != JsonValueKind.Object)
         {
@@ -87,10 +166,10 @@ internal sealed class SubagentSandboxTool
         switch (Name)
         {
             case "read":
-                return TryValidateRead(arguments, cwd, sensitiveDirectories, parentPermissions, out resource, out error);
+                return TryValidateRead(arguments, cwd, sensitiveDirectories, parentPermissions, out resource, out canonicalTarget, out error);
             case "glob":
             case "grep":
-                return TryValidateSearch(arguments, cwd, sensitiveDirectories, parentPermissions, out resource, out error);
+                return TryValidateSearch(arguments, cwd, sensitiveDirectories, parentPermissions, out resource, out canonicalTarget, out rawTarget, out error);
             default:
                 error = $"denied: tool '{Name}' is not available to subagents.";
                 return false;
@@ -103,8 +182,10 @@ internal sealed class SubagentSandboxTool
         IReadOnlyList<string> sensitiveDirectories,
         PermissionEngine engine,
         out string resource,
+        out string? canonicalTarget,
         out string error)
     {
+        canonicalTarget = null;
         var rawPath = ToolCallInfo.GetString(arguments, "path");
         if (string.IsNullOrWhiteSpace(rawPath))
         {
@@ -119,7 +200,8 @@ internal sealed class SubagentSandboxTool
             return false;
         }
 
-        resource = canonical;
+        resource = rawPath;
+        canonicalTarget = canonical;
         return true;
     }
 
@@ -129,9 +211,13 @@ internal sealed class SubagentSandboxTool
         IReadOnlyList<string> sensitiveDirectories,
         PermissionEngine engine,
         out string resource,
+        out string? canonicalTarget,
+        out string? rawTarget,
         out string error)
     {
         resource = string.Empty;
+        canonicalTarget = null;
+        rawTarget = null;
         var pattern = ToolCallInfo.GetString(arguments, "pattern");
         if (pattern is not null && IsUnsafeSearchPattern(pattern))
         {
@@ -148,10 +234,13 @@ internal sealed class SubagentSandboxTool
         var rawPath = ToolCallInfo.GetString(arguments, "path");
         if (!string.IsNullOrWhiteSpace(rawPath))
         {
-            if (!TryCanonicalizeWorkspacePath(rawPath, cwd, sensitiveDirectories, engine, out _, out error))
+            if (!TryCanonicalizeWorkspacePath(rawPath, cwd, sensitiveDirectories, engine, out var canonical, out error))
             {
                 return false;
             }
+
+            canonicalTarget = canonical;
+            rawTarget = rawPath;
         }
         else if (IsSensitiveDirectory(cwd, sensitiveDirectories, out error))
         {

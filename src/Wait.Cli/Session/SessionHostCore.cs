@@ -30,8 +30,55 @@ internal sealed class SessionHostCore(TraceLogger trace)
         }
     }
 
+    public enum BeginTurnStatus
+    {
+        Ok,
+        NotFound,
+        ShuttingDown,
+        Busy,
+    }
+
     public bool TryGet(string sessionId, out SessionRuntime runtime) =>
         _sessions.TryGetValue(sessionId, out runtime!);
+
+    /// <summary>
+    /// Atomically looks up the session and begins a turn under the registry lock so idle reaping,
+    /// closing, or shutdown cannot race between lookup and <see cref="SessionRuntime.TryBeginTurn"/>.
+    /// </summary>
+    public BeginTurnStatus TryBeginTurn(
+        string sessionId,
+        CancellationToken ct,
+        out SessionRuntime? runtime,
+        out CancellationTokenSource? turnCts)
+    {
+        lock (_gate)
+        {
+            if (_shuttingDown)
+            {
+                runtime = null;
+                turnCts = null;
+                return BeginTurnStatus.ShuttingDown;
+            }
+
+            if (!_sessions.TryGetValue(sessionId, out var found))
+            {
+                runtime = null;
+                turnCts = null;
+                return BeginTurnStatus.NotFound;
+            }
+
+            if (!found.TryBeginTurn(ct, out var cts))
+            {
+                runtime = found;
+                turnCts = null;
+                return BeginTurnStatus.Busy;
+            }
+
+            runtime = found;
+            turnCts = cts;
+            return BeginTurnStatus.Ok;
+        }
+    }
 
     public SessionRuntime[] SnapshotSessions() => _sessions.Values.ToArray();
 

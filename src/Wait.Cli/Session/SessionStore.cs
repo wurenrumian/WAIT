@@ -109,17 +109,39 @@ public sealed partial class SessionStore : IDisposable
     /// <summary>True once any model_change entry was loaded or appended (CurrentEffort is then authoritative).</summary>
     public bool HasRecordedModelChange { get; private set; }
 
+    private SessionLogEntry[]? _entriesSnapshot;
+    private ReductionEntry[]? _reductionsSnapshot;
+
     /// <summary>
     /// Loaded entries plus entries appended in this process (malformed/unknown lines excluded).
     /// Entries summarized by a compaction may be trimmed from memory; the JSONL file keeps the full log.
+    /// Returns a thread-safe cached snapshot so concurrent background appends never invalidate callers.
     /// </summary>
-    public IReadOnlyList<SessionLogEntry> Entries => _entries;
+    public IReadOnlyList<SessionLogEntry> Entries
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _entriesSnapshot ??= [.. _entries];
+            }
+        }
+    }
 
     /// <summary>Increments on every in-memory entry mutation (append or compaction trim).</summary>
     public long Version => Volatile.Read(ref _version);
 
-    /// <summary>Reduction entries derived from <see cref="Entries"/>, in log order.</summary>
-    public IReadOnlyList<ReductionEntry> Reductions => _reductions;
+    /// <summary>Reduction entries derived from <see cref="Entries"/>, in log order (thread-safe snapshot).</summary>
+    public IReadOnlyList<ReductionEntry> Reductions
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _reductionsSnapshot ??= [.. _reductions];
+            }
+        }
+    }
 
     /// <summary>Problems found while loading the log (bad JSON, unknown types, etc.).</summary>
     public IReadOnlyList<string> LoadWarnings => _loadWarnings;
@@ -356,6 +378,7 @@ public sealed partial class SessionStore : IDisposable
                 timestamp: entry.CreatedAt != 0 ? entry.CreatedAt : null,
                 prepare: static e => e.ReductionId ??= e.Id);
             _reductions.Add(log.ToReductionEntry());
+            _reductionsSnapshot = null;
             return log.Id;
         }
     }
@@ -696,6 +719,7 @@ public sealed partial class SessionStore : IDisposable
         prepare?.Invoke(entry);
         WriteEntryLineLocked(entry, flushToDisk);
         _entries.Add(entry);
+        _entriesSnapshot = null;
         _lastEntryId = entry.Id;
         _version++;
     }

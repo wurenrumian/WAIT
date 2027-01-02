@@ -144,18 +144,31 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         EnsureNotShuttingDown();
 
-        if (string.IsNullOrWhiteSpace(options.SessionId) || !SessionStore.IsValidSessionId(options.SessionId))
+        var canonicalId = SessionStore.CanonicalizeSessionId(options.SessionId);
+        if (canonicalId is null)
         {
             throw new RuntimeControlException(400, "invalid_session_id", $"Invalid session id: {options.SessionId}");
         }
 
-        if (_hostCore.TryGet(options.SessionId, out var alreadyOpen))
+        if (_hostCore.TryGet(canonicalId, out var alreadyOpen))
         {
+            if (!string.IsNullOrWhiteSpace(options.Cwd))
+            {
+                var requestedCwd = _inspector.ResolveValidCwd(options.Cwd);
+                if (!PathsEqual(requestedCwd, alreadyOpen.Cwd))
+                {
+                    throw new RuntimeControlException(
+                        400,
+                        "cwd_mismatch",
+                        $"Session '{canonicalId}' belongs to '{alreadyOpen.Cwd}', not '{requestedCwd}'.");
+                }
+            }
+
             return BuildSnapshot(alreadyOpen);
         }
 
         var root = _workspaceFactory.ResolveSessionRoot();
-        var file = SessionStore.FindSessionFile(root, options.SessionId);
+        var file = SessionStore.FindSessionFile(root, canonicalId);
         if (file is null)
         {
             throw new RuntimeControlException(404, "session_not_found", $"Session not found: {options.SessionId}");
@@ -175,7 +188,7 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
             throw new RuntimeControlException(
                 400,
                 "cwd_mismatch",
-                $"Session '{options.SessionId}' belongs to '{headerCwd}', not '{resolvedCwd}'.");
+                $"Session '{canonicalId}' belongs to '{headerCwd}', not '{resolvedCwd}'.");
         }
 
         var services = _workspaceFactory.Build(resolvedCwd);
@@ -186,7 +199,7 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
                 services,
                 _sinkBridge,
                 resolvedCwd,
-                existingSessionId: options.SessionId,
+                existingSessionId: canonicalId,
                 incomingMcp: (IReadOnlyList<SessionMcpServerConfig>)[],
                 ct).ConfigureAwait(false);
         }
@@ -230,7 +243,6 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
         CancellationToken ct = default)
     {
         EnsureNotShuttingDown();
-        var runtime = RequireSession(sessionId);
 
         var decodedImages = new List<ImagePart>();
         if (images is { Count: > 0 })
@@ -259,7 +271,18 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
         }
 
         ct.ThrowIfCancellationRequested();
-        if (!runtime.TryBeginTurn(ct, out var turnCts))
+        var beginStatus = _hostCore.TryBeginTurn(sessionId, ct, out var runtime, out var turnCts);
+        if (beginStatus == SessionHostCore.BeginTurnStatus.ShuttingDown)
+        {
+            throw new RuntimeControlException(503, "server_shutting_down", "Runtime host is shutting down.");
+        }
+
+        if (beginStatus == SessionHostCore.BeginTurnStatus.NotFound || runtime is null)
+        {
+            throw new RuntimeControlException(404, "session_not_found", $"Active session not found: {sessionId}");
+        }
+
+        if (beginStatus == SessionHostCore.BeginTurnStatus.Busy || turnCts is null)
         {
             throw new RuntimeControlException(409, "session_busy", $"Session '{sessionId}' already has an active turn.");
         }
@@ -480,18 +503,19 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
 
     public async Task<bool> CloseSessionAsync(string sessionId, CancellationToken ct = default)
     {
+        var canonicalId = SessionStore.CanonicalizeSessionId(sessionId) ?? sessionId;
         var (removed, _, disposeTask) = _hostCore.StartDisposing(
-            sessionId,
+            canonicalId,
             reason: "session_close",
             kind: "close",
-            beforeDispose: _ => _permissions.CancelForSession(sessionId));
+            beforeDispose: _ => _permissions.CancelForSession(canonicalId));
         if (!removed)
         {
             await disposeTask.ConfigureAwait(false);
             return false;
         }
 
-        await CompleteClosedSessionAsync(sessionId, disposeTask).ConfigureAwait(false);
+        await CompleteClosedSessionAsync(canonicalId, disposeTask).ConfigureAwait(false);
         return true;
     }
 
@@ -507,30 +531,37 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
 
     public async Task<bool> DeleteSessionAsync(string sessionId, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(sessionId) || !SessionStore.IsValidSessionId(sessionId))
+        var canonicalId = SessionStore.CanonicalizeSessionId(sessionId);
+        if (canonicalId is null)
         {
             throw new RuntimeControlException(400, "invalid_session_id", $"Invalid session id: {sessionId}");
         }
 
+        var root = _workspaceFactory.ResolveSessionRoot();
+        var existingFile = SessionStore.FindSessionFile(root, canonicalId);
+        if (existingFile is not null)
+        {
+            canonicalId = Path.GetFileNameWithoutExtension(existingFile);
+        }
+
         var (_, removedRuntime, disposeTask) = _hostCore.StartDisposing(
-            sessionId,
+            canonicalId,
             reason: "session_delete",
             kind: "delete",
-            beforeDispose: _ => _permissions.CancelForSession(sessionId));
+            beforeDispose: _ => _permissions.CancelForSession(canonicalId));
         string? filePath = removedRuntime?.FilePath;
         await disposeTask.ConfigureAwait(false);
 
-        var root = _workspaceFactory.ResolveSessionRoot();
-        filePath ??= SessionStore.FindSessionFile(root, sessionId);
+        filePath ??= SessionStore.FindSessionFile(root, canonicalId);
         if (filePath is null)
         {
             return false;
         }
 
-        var canonicalId = Path.GetFileNameWithoutExtension(filePath);
+        canonicalId = Path.GetFileNameWithoutExtension(filePath);
         if (!SessionLock.TryAcquire(canonicalId, root, out var deleteLock) || deleteLock is null)
         {
-            throw new RuntimeControlException(409, "session_busy", $"Session '{sessionId}' is locked by another process.");
+            throw new RuntimeControlException(409, "session_busy", $"Session '{canonicalId}' is locked by another process.");
         }
 
         try
@@ -544,7 +575,7 @@ public sealed partial class WaitRuntimeHost : IAsyncDisposable
 
         _events.Publish(new RuntimeEvent
         {
-            SessionId = sessionId,
+            SessionId = canonicalId,
             Type = "session_deleted",
         });
         return true;

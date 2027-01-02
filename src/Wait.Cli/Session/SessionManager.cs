@@ -140,10 +140,11 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IT
 
         if (method == "session/close")
         {
-            var id = parameters?.Deserialize(AcpJsonContext.Default.SessionCloseParams)?.SessionId;
-            if (!string.IsNullOrWhiteSpace(id))
+            var rawId = parameters?.Deserialize(AcpJsonContext.Default.SessionCloseParams)?.SessionId;
+            var canonicalId = SessionStore.CanonicalizeSessionId(rawId);
+            if (!string.IsNullOrWhiteSpace(canonicalId))
             {
-                _ = StartDisposingRuntimeAsync(id, "normal", "normal");
+                _ = StartDisposingRuntimeAsync(canonicalId, "normal", "normal");
             }
         }
         else if (method == "session/cancel")
@@ -326,12 +327,18 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IT
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionPromptParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/prompt params.");
 
-        if (!_hostCore.TryGet(req.SessionId, out var runtime))
+        var beginStatus = _hostCore.TryBeginTurn(req.SessionId, peerCt, out var runtime, out var turnCts);
+        if (beginStatus == SessionHostCore.BeginTurnStatus.ShuttingDown)
+        {
+            throw new JsonRpcException(-32603, "Server is shutting down.");
+        }
+
+        if (beginStatus == SessionHostCore.BeginTurnStatus.NotFound || runtime is null)
         {
             throw _dialect.CreateUnsupportedSessionError(req.SessionId);
         }
 
-        if (!runtime.TryBeginTurn(peerCt, out var turnCts))
+        if (beginStatus == SessionHostCore.BeginTurnStatus.Busy || turnCts is null)
         {
             throw _dialect.CreateSessionBusyError();
         }
@@ -385,13 +392,14 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IT
     {
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionCloseParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/close params.");
-        if (string.IsNullOrWhiteSpace(req.SessionId))
+        var canonicalId = SessionStore.CanonicalizeSessionId(req.SessionId);
+        if (canonicalId is null)
         {
             throw new JsonRpcException(-32602, "Invalid session/close params.");
         }
 
-        await StartDisposingRuntimeAsync(req.SessionId, "normal", "normal").ConfigureAwait(false);
-        _trace.Log("session", $"session/close id={req.SessionId}");
+        await StartDisposingRuntimeAsync(canonicalId, "normal", "normal").ConfigureAwait(false);
+        _trace.Log("session", $"session/close id={canonicalId}");
 
         return AcpJsonContext.ToElement(new SessionCloseResponse(), AcpJsonContext.Default.SessionCloseResponse);
     }
@@ -400,27 +408,34 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IT
     {
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionDeleteParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/delete params.");
-        if (!SessionStore.IsValidSessionId(req.SessionId))
+        var canonicalId = SessionStore.CanonicalizeSessionId(req.SessionId);
+        if (canonicalId is null)
         {
             throw new JsonRpcException(-32602, "Invalid session/delete params.");
         }
 
-        await StartDisposingRuntimeAsync(req.SessionId, "deleted", "normal").ConfigureAwait(false);
-
         var root = SessionStore.ResolveRoot(_svc!.SessionRootOverride);
+        var existingFile = SessionStore.FindSessionFile(root, canonicalId);
+        if (existingFile is not null)
+        {
+            canonicalId = Path.GetFileNameWithoutExtension(existingFile);
+        }
+
+        await StartDisposingRuntimeAsync(canonicalId, "deleted", "normal").ConfigureAwait(false);
+
         var deleted = false;
-        if (SessionStore.FindSessionFile(root, req.SessionId) is not null)
+        if (SessionStore.FindSessionFile(root, canonicalId) is not null)
         {
             // Same exclusive check as CLI remove: a live holder (this process or another) must
             // release the session before its log can be deleted.
-            if (!SessionLock.TryAcquire(req.SessionId, root, out var deleteLock) || deleteLock is null)
+            if (!SessionLock.TryAcquire(canonicalId, root, out var deleteLock) || deleteLock is null)
             {
                 throw _dialect.CreateSessionBusyError();
             }
 
             try
             {
-                deleted = SessionStore.DeleteSessionFile(root, req.SessionId);
+                deleted = SessionStore.DeleteSessionFile(root, canonicalId);
             }
             finally
             {
@@ -428,7 +443,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IT
             }
         }
 
-        _trace.Log("session", $"session/delete id={req.SessionId} deleted={deleted}");
+        _trace.Log("session", $"session/delete id={canonicalId} deleted={deleted}");
         return AcpJsonContext.ToElement(new SessionDeleteResponse(), AcpJsonContext.Default.SessionDeleteResponse);
     }
 

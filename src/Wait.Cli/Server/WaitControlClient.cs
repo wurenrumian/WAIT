@@ -24,6 +24,12 @@ public sealed class WaitControlClient : IDisposable
         }
 
         var normalized = baseUrl.Trim().TrimEnd('/') + "/";
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var baseUri) ||
+            (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new ArgumentException($"Invalid server URL '{baseUrl}': expected http:// or https://.", nameof(baseUrl));
+        }
+
         if (httpClient is not null)
         {
             _http = httpClient;
@@ -37,7 +43,7 @@ public sealed class WaitControlClient : IDisposable
             };
             _http = new HttpClient(handler, disposeHandler: true)
             {
-                BaseAddress = new Uri(normalized, UriKind.Absolute),
+                BaseAddress = baseUri,
                 Timeout = Timeout.InfiniteTimeSpan,
             };
             _ownsHttp = true;
@@ -45,7 +51,7 @@ public sealed class WaitControlClient : IDisposable
 
         if (_http.BaseAddress is null)
         {
-            _http.BaseAddress = new Uri(normalized, UriKind.Absolute);
+            _http.BaseAddress = baseUri;
         }
 
         if (!string.IsNullOrEmpty(bearerToken))
@@ -122,11 +128,9 @@ public sealed class WaitControlClient : IDisposable
             ct);
 
     public Task<ActionResultDto> CloseSessionAsync(string sessionId, CancellationToken ct = default) =>
-        SendJsonAsync(
-            HttpMethod.Post,
-            $"v1/sessions/{Uri.EscapeDataString(sessionId)}/close",
-            new ActionResultDto { Ok = true },
-            RuntimeJsonContext.Default.ActionResultDto,
+        SendEmptyAsync(
+            HttpMethod.Delete,
+            $"v1/sessions/{Uri.EscapeDataString(sessionId)}?closeOnly=true",
             RuntimeJsonContext.Default.ActionResultDto,
             ct);
 
@@ -207,7 +211,16 @@ public sealed class WaitControlClient : IDisposable
                     case "permission_request" when !string.IsNullOrEmpty(evt.RequestId) && onPermissionRequest is not null:
                     {
                         var decision = await onPermissionRequest(evt, ct).ConfigureAwait(false);
-                        await ResolvePermissionAsync(sessionId, evt.RequestId, decision, ct).ConfigureAwait(false);
+                        try
+                        {
+                            await ResolvePermissionAsync(sessionId, evt.RequestId, decision, ct).ConfigureAwait(false);
+                        }
+                        catch (RuntimeControlException ex) when (ex.StatusCode == 404 && string.Equals(ex.Code, "permission_not_found", StringComparison.Ordinal))
+                        {
+                            // Permission request was already cancelled/resolved server-side (e.g. /cancel
+                            // or session close); continue consuming SSE so turn_completed arrives.
+                        }
+
                         break;
                     }
                     case "turn_completed":
@@ -260,6 +273,24 @@ public sealed class WaitControlClient : IDisposable
             ContextWindow = contextWindow,
             ToolCalls = toolCalls,
         };
+    }
+
+    private async Task<TResponse> SendEmptyAsync<TResponse>(
+        HttpMethod method,
+        string relativeUrl,
+        JsonTypeInfo<TResponse> responseTypeInfo,
+        CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, relativeUrl);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            await ThrowHttpErrorAsync(response, ct).ConfigureAwait(false);
+        }
+
+        var responseBytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(responseBytes, responseTypeInfo)
+               ?? throw new RuntimeControlException(502, "invalid_response", "Server returned empty JSON response.");
     }
 
     private async Task<TResponse> SendJsonAsync<TRequest, TResponse>(

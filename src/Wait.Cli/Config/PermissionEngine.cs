@@ -164,10 +164,136 @@ public sealed partial class PermissionEngine
 
         return isShell
             ? EvaluateShell(normalizedAction, resource, parsedShell!.Value)
-            : EvaluateRulesOnly(normalizedAction, NormalizeSlashes(resource));
+            : EvaluateNonShell(normalizedAction, NormalizeSlashes(resource));
     }
 
-    private PermissionEffect EvaluateRulesOnly(string normalizedAction, string resource)
+    /// <summary>
+    /// Evaluates a path-bearing action using the lexically normalized resource together with the
+    /// link-resolved canonical path and (when inside <paramref name="cwd"/>) its workspace-relative
+    /// form so neither <c>..</c> segments, absolute paths, nor in-workspace symlinks bypass relative
+    /// deny/ask rules or hard-deny policies.
+    /// </summary>
+    internal PermissionEffect EvaluatePath(
+        string action,
+        string resource,
+        string? cwd,
+        string? canonicalPath = null)
+    {
+        action ??= string.Empty;
+        resource ??= string.Empty;
+
+        var normalizedAction = NormalizeSlashes(action);
+        if (resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase) ||
+            resource.StartsWith("skill://", StringComparison.OrdinalIgnoreCase) ||
+            resource.StartsWith("wait://", StringComparison.OrdinalIgnoreCase) ||
+            IsAction(normalizedAction, "shell"))
+        {
+            return Evaluate(action, resource);
+        }
+
+        var normalizedRaw = NormalizeSlashes(resource);
+        var lexical = NormalizePathResource(normalizedAction, normalizedRaw);
+        var candidates = new List<string>(4) { lexical };
+
+        void AddCandidate(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            var norm = NormalizePathResource(normalizedAction, NormalizeSlashes(value));
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var existing in candidates)
+            {
+                if (string.Equals(existing, norm, comparison))
+                {
+                    return;
+                }
+            }
+
+            candidates.Add(norm);
+        }
+
+        if (!string.IsNullOrWhiteSpace(canonicalPath))
+        {
+            var resolvedCanonical = NormalizeSlashes(canonicalPath);
+            if (!string.IsNullOrWhiteSpace(cwd))
+            {
+                var rel = TryMakeRelativeInside(canonicalPath, cwd);
+                if (rel is not null)
+                {
+                    AddCandidate(rel);
+                }
+            }
+
+            AddCandidate(resolvedCanonical);
+        }
+
+        if (_policies is not null)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (_policies.IsDenied(action, candidate, parsedShell: null))
+                {
+                    return PermissionEffect.Deny;
+                }
+            }
+
+            if (!string.Equals(normalizedRaw, lexical, StringComparison.Ordinal) &&
+                _policies.IsDenied(action, normalizedRaw, parsedShell: null))
+            {
+                return PermissionEffect.Deny;
+            }
+        }
+
+        var primary = EvaluateRulesWithMetadata(normalizedAction, candidates[0]);
+        var combined = primary.Effect;
+        for (var i = 1; i < candidates.Count; i++)
+        {
+            var secondary = EvaluateRulesWithMetadata(normalizedAction, candidates[i]);
+            if (secondary.Effect != PermissionEffect.Allow &&
+                (!secondary.IsCatchAll || primary.IsCatchAll || secondary.RuleIndex > primary.RuleIndex))
+            {
+                combined = Strictest(combined, secondary.Effect);
+            }
+        }
+
+        if (!string.Equals(normalizedRaw, lexical, StringComparison.Ordinal))
+        {
+            var rawMatch = EvaluateRulesWithMetadata(normalizedAction, normalizedRaw);
+            if (rawMatch.Effect != PermissionEffect.Allow &&
+                (!rawMatch.IsCatchAll || primary.IsCatchAll || rawMatch.RuleIndex > primary.RuleIndex))
+            {
+                combined = Strictest(combined, rawMatch.Effect);
+            }
+        }
+
+        return combined;
+    }
+
+    private PermissionEffect EvaluateNonShell(string normalizedAction, string normalizedResource)
+    {
+        var lexical = NormalizePathResource(normalizedAction, normalizedResource);
+        var primary = EvaluateRulesWithMetadata(normalizedAction, lexical);
+        if (string.Equals(normalizedResource, lexical, StringComparison.Ordinal))
+        {
+            return primary.Effect;
+        }
+
+        var rawMatch = EvaluateRulesWithMetadata(normalizedAction, normalizedResource);
+        if (rawMatch.Effect != PermissionEffect.Allow &&
+            (!rawMatch.IsCatchAll || primary.IsCatchAll || rawMatch.RuleIndex > primary.RuleIndex))
+        {
+            return Strictest(primary.Effect, rawMatch.Effect);
+        }
+
+        return primary.Effect;
+    }
+
+    private readonly record struct RuleMatch(PermissionEffect Effect, int RuleIndex, bool IsCatchAll);
+
+    private RuleMatch EvaluateRulesWithMetadata(string normalizedAction, string resource)
     {
         var normalizedResource = NormalizeSlashes(resource);
         var ignoreCase = OperatingSystem.IsWindows();
@@ -183,28 +309,33 @@ public sealed partial class PermissionEngine
 
             if (ResourceMatches(normalizedAction, rule.Resource, normalizedResource, ignoreCase))
             {
-                return rule.Effect;
+                return new RuleMatch(rule.Effect, i, rule.Resource == "*");
             }
         }
 
         // Fail-safe default when no rule matches.
-        return PermissionEffect.Ask;
+        return new RuleMatch(PermissionEffect.Ask, -1, true);
     }
+
+    private PermissionEffect EvaluateRulesOnly(string normalizedAction, string resource) =>
+        EvaluateRulesWithMetadata(normalizedAction, resource).Effect;
 
     /// <summary>
     /// Shell rules are evaluated per command: a compound command is split at unquoted control
     /// operators and command substitutions, every piece is evaluated, and the strictest effect
     /// wins (deny &gt; ask &gt; allow). An allow rule cannot approve a command by wildcard-matching
-    /// across a control operator; deny/ask rules also see leading NAME=value assignments stripped.
+    /// across a control operator; deny/ask rules also see unquoted forms, leading NAME=value
+    /// assignments, control keywords, wrappers, and executable basenames stripped.
     /// Input that cannot be tokenized never auto-allows.
     /// </summary>
     private PermissionEffect EvaluateShell(string normalizedAction, string command, ShellCommandPolicy.Parsed parsed)
     {
-        var whole = EvaluateRulesOnly(normalizedAction, command);
+        var wholeMatch = EvaluateRulesWithMetadata(normalizedAction, command);
+        var whole = wholeMatch.Effect;
 
         if (!parsed.HasControlSyntax)
         {
-            var simple = ApplyStrippedRestrictions(normalizedAction, command, whole);
+            var simple = ApplyStrippedRestrictions(normalizedAction, command, wholeMatch, whole);
             if (parsed.Uncertain)
             {
                 simple = ApplyUncertainDenyFragments(normalizedAction, command, simple);
@@ -226,8 +357,9 @@ public sealed partial class PermissionEngine
 
         foreach (var candidate in parsed.Candidates)
         {
-            combined = Strictest(combined, EvaluateRulesOnly(normalizedAction, candidate));
-            combined = ApplyStrippedRestrictions(normalizedAction, candidate, combined);
+            var candidateMatch = EvaluateRulesWithMetadata(normalizedAction, candidate);
+            combined = Strictest(combined, candidateMatch.Effect);
+            combined = ApplyStrippedRestrictions(normalizedAction, candidate, candidateMatch, combined);
         }
 
         if (parsed.Uncertain)
@@ -251,31 +383,51 @@ public sealed partial class PermissionEngine
 
         foreach (var fragment in ShellCommandPolicy.ExtractUncertainDenyFragments(command))
         {
-            if (EvaluateRulesOnly(normalizedAction, fragment) == PermissionEffect.Deny)
+            var fragmentMatch = EvaluateRulesWithMetadata(normalizedAction, fragment);
+            if (fragmentMatch.Effect == PermissionEffect.Deny)
             {
                 return PermissionEffect.Deny;
             }
 
-            var stripped = ShellCommandPolicy.StripLeadingAssignments(fragment);
-            if (stripped is not null && EvaluateRulesOnly(normalizedAction, stripped) == PermissionEffect.Deny)
+            foreach (var variant in ShellCommandPolicy.ExpandRestrictionVariants(fragment))
             {
-                return PermissionEffect.Deny;
+                var match = EvaluateRulesWithMetadata(normalizedAction, variant.Command);
+                if (match.Effect == PermissionEffect.Deny &&
+                    (variant.IsControlPrefix || !match.IsCatchAll || fragmentMatch.IsCatchAll || match.RuleIndex > fragmentMatch.RuleIndex))
+                {
+                    return PermissionEffect.Deny;
+                }
             }
         }
 
         return current;
     }
 
-    private PermissionEffect ApplyStrippedRestrictions(string normalizedAction, string command, PermissionEffect current)
+    private PermissionEffect ApplyStrippedRestrictions(
+        string normalizedAction,
+        string command,
+        RuleMatch primaryMatch,
+        PermissionEffect current)
     {
-        var stripped = ShellCommandPolicy.StripLeadingAssignments(command);
-        if (stripped is null)
+        foreach (var variant in ShellCommandPolicy.ExpandRestrictionVariants(command))
         {
-            return current;
+            var match = EvaluateRulesWithMetadata(normalizedAction, variant.Command);
+            if (match.Effect == PermissionEffect.Allow)
+            {
+                continue;
+            }
+
+            if (variant.IsControlPrefix || !match.IsCatchAll || primaryMatch.IsCatchAll || match.RuleIndex > primaryMatch.RuleIndex)
+            {
+                current = Strictest(current, match.Effect);
+                if (current == PermissionEffect.Deny)
+                {
+                    return current;
+                }
+            }
         }
 
-        var effect = EvaluateRulesOnly(normalizedAction, stripped);
-        return effect == PermissionEffect.Allow ? current : Strictest(current, effect);
+        return current;
     }
 
     private static PermissionEffect Strictest(PermissionEffect left, PermissionEffect right)
@@ -514,6 +666,123 @@ public sealed partial class PermissionEngine
     private static string NormalizeSlashes(string value)
     {
         return value.Contains('\\') ? value.Replace('\\', '/') : value;
+    }
+
+    internal static string NormalizePathResource(string normalizedAction, string normalizedResource)
+    {
+        if (string.IsNullOrEmpty(normalizedResource))
+        {
+            return normalizedResource;
+        }
+
+        if (!IsAction(normalizedAction, "read") &&
+            !IsAction(normalizedAction, "edit") &&
+            !IsAction(normalizedAction, "external_directory"))
+        {
+            return normalizedResource;
+        }
+
+        if (normalizedResource.Contains("://", StringComparison.Ordinal))
+        {
+            return normalizedResource;
+        }
+
+        var prefix = string.Empty;
+        var body = normalizedResource;
+        var isRooted = false;
+
+        if (body.StartsWith("~/", StringComparison.Ordinal))
+        {
+            prefix = "~/";
+            body = body[2..];
+        }
+        else if (body.StartsWith("$HOME/", StringComparison.Ordinal))
+        {
+            prefix = "$HOME/";
+            body = body[6..];
+        }
+        else if (body.StartsWith("//", StringComparison.Ordinal))
+        {
+            prefix = "//";
+            body = body[2..];
+            isRooted = true;
+        }
+        else if (body.Length >= 3 && char.IsLetter(body[0]) && body[1] == ':' && body[2] == '/')
+        {
+            prefix = body[..3];
+            body = body[3..];
+            isRooted = true;
+        }
+        else if (body.StartsWith('/'))
+        {
+            prefix = "/";
+            body = body[1..];
+            isRooted = true;
+        }
+
+        var segments = new List<string>();
+        foreach (var rawPart in body.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawPart == ".")
+            {
+                continue;
+            }
+
+            if (rawPart == "..")
+            {
+                if (segments.Count > 0 && segments[^1] != "..")
+                {
+                    segments.RemoveAt(segments.Count - 1);
+                }
+                else if (!isRooted)
+                {
+                    segments.Add("..");
+                }
+
+                continue;
+            }
+
+            segments.Add(rawPart);
+        }
+
+        if (segments.Count == 0)
+        {
+            if (prefix.Length > 0)
+            {
+                return prefix;
+            }
+
+            return ".";
+        }
+
+        return prefix + string.Join('/', segments);
+    }
+
+    private static string? TryMakeRelativeInside(string canonicalPath, string cwd)
+    {
+        try
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var resolvedCwd = ResolveLinks(Path.GetFullPath(cwd));
+            var resolvedTarget = ResolveLinks(Path.GetFullPath(canonicalPath));
+            if (!IsInside(resolvedTarget, resolvedCwd, comparison))
+            {
+                return null;
+            }
+
+            var rel = NormalizeSlashes(Path.GetRelativePath(resolvedCwd, resolvedTarget));
+            return rel.StartsWith("..", StringComparison.Ordinal) ? null : rel;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool IsInsideRoot(string fullPath, string root)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return IsInside(fullPath, root, comparison);
     }
 
     private static bool CharsEqual(char a, char b, bool ignoreCase)

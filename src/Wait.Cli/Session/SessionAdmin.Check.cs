@@ -27,11 +27,11 @@ public static partial class SessionAdmin
             var fileIssues = ValidateSessionFile(id, file);
             if (fileIssues.Count > 0)
             {
-                issues.AddRange(fileIssues);
                 if (fix)
                 {
                     if (!SessionLock.TryAcquire(id, root, out var fixLock) || fixLock is null)
                     {
+                        issues.AddRange(fileIssues);
                         issues.Add(new SessionCheckIssue(
                             id,
                             file,
@@ -42,6 +42,16 @@ public static partial class SessionAdmin
 
                     try
                     {
+                        // Re-validate under the lock so a concurrent write/repair cannot be
+                        // quarantined based on a stale pre-lock scan.
+                        var lockedIssues = ValidateSessionFile(id, file);
+                        if (lockedIssues.Count == 0)
+                        {
+                            CheckUnfinishedTurnLocked(id, file, issues, repaired);
+                            continue;
+                        }
+
+                        issues.AddRange(lockedIssues);
                         MoveToCorrupt(root, id, file, now ?? DateTimeOffset.UtcNow);
                         fixedFiles.Add(file);
                     }
@@ -52,6 +62,10 @@ public static partial class SessionAdmin
                     {
                         fixLock.Release();
                     }
+                }
+                else
+                {
+                    issues.AddRange(fileIssues);
                 }
 
                 continue;
@@ -74,6 +88,98 @@ public static partial class SessionAdmin
         List<SessionCheckIssue> issues,
         List<string> repaired)
     {
+        if (!fix)
+        {
+            SessionStore store;
+            try
+            {
+                store = SessionStore.OpenPath(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                issues.Add(new SessionCheckIssue(sessionId, file, null, $"unreadable session file: {ex.Message}"));
+                return;
+            }
+
+            using (store)
+            {
+                var plan = SessionRepair.Analyze(store);
+                var interruptedRuns = SessionRepair.FindInterruptedRunIds(store.SnapshotEntries());
+                foreach (var issue in plan.Issues)
+                {
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
+                }
+
+                if (interruptedRuns.Count > 0)
+                {
+                    issues.Add(new SessionCheckIssue(
+                        sessionId,
+                        file,
+                        null,
+                        $"interrupted subagent run(s) without terminal record: {string.Join(", ", interruptedRuns)}"));
+                }
+            }
+
+            return;
+        }
+
+        // Pre-check read-only so healthy locked sessions do not fail check --fix with lock errors;
+        // if anything appears to need repair, drop the pre-lock snapshot, acquire the session lock,
+        // and reopen/re-analyze exclusively from the post-lock file before appending anything.
+        bool mightNeedRepair;
+        try
+        {
+            using var preview = SessionStore.OpenPath(file);
+            var previewPlan = SessionRepair.Analyze(preview);
+            var previewInterrupted = SessionRepair.FindInterruptedRunIds(preview.SnapshotEntries());
+            mightNeedRepair = previewPlan.NeedsRepair || previewInterrupted.Count > 0;
+            if (!mightNeedRepair)
+            {
+                foreach (var issue in previewPlan.Issues)
+                {
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
+                }
+
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            issues.Add(new SessionCheckIssue(sessionId, file, null, $"unreadable session file: {ex.Message}"));
+            return;
+        }
+
+        if (!SessionLock.TryAcquire(sessionId, root, out var repairLock) || repairLock is null)
+        {
+            issues.Add(new SessionCheckIssue(
+                sessionId,
+                file,
+                null,
+                "cannot repair unfinished turn: session is locked by a live process"));
+            return;
+        }
+
+        try
+        {
+            CheckUnfinishedTurnLocked(sessionId, file, issues, repaired);
+        }
+        finally
+        {
+            repairLock.Release();
+        }
+    }
+
+    private static void CheckUnfinishedTurnLocked(
+        string sessionId,
+        string file,
+        List<SessionCheckIssue> issues,
+        List<string> repaired)
+    {
+        if (!File.Exists(file))
+        {
+            return;
+        }
+
         SessionStore store;
         try
         {
@@ -89,16 +195,6 @@ public static partial class SessionAdmin
         {
             var plan = SessionRepair.Analyze(store);
             var interruptedRuns = SessionRepair.FindInterruptedRunIds(store.SnapshotEntries());
-            if (!plan.NeedsRepair && interruptedRuns.Count == 0)
-            {
-                foreach (var issue in plan.Issues)
-                {
-                    issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
-                }
-
-                return;
-            }
-
             foreach (var issue in plan.Issues)
             {
                 issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
@@ -113,50 +209,28 @@ public static partial class SessionAdmin
                     $"interrupted subagent run(s) without terminal record: {string.Join(", ", interruptedRuns)}"));
             }
 
-            if (!fix)
+            if (plan.NeedsRepair)
             {
-                return;
-            }
-
-            if (!SessionLock.TryAcquire(sessionId, root, out var repairLock) || repairLock is null)
-            {
-                issues.Add(new SessionCheckIssue(
-                    sessionId,
-                    file,
-                    null,
-                    "cannot repair unfinished turn: session is locked by a live process"));
-                return;
-            }
-
-            try
-            {
-                if (plan.NeedsRepair)
+                var result = SessionRepair.RepairIfNeeded(store);
+                if (result.Repaired)
                 {
-                    var result = SessionRepair.RepairIfNeeded(store);
-                    if (result.Repaired)
+                    foreach (var action in result.Actions)
                     {
-                        foreach (var action in result.Actions)
-                        {
-                            repaired.Add($"{sessionId}: {action}");
-                            issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
-                        }
-                    }
-                }
-
-                if (interruptedRuns.Count > 0)
-                {
-                    var closed = SessionRepair.CloseInterruptedRuns(store);
-                    if (closed.Count > 0)
-                    {
-                        var summary = $"closed {closed.Count} interrupted run(s): {string.Join(", ", closed)}";
-                        repaired.Add($"{sessionId}: {summary}");
-                        issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {summary}"));
+                        repaired.Add($"{sessionId}: {action}");
+                        issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
                     }
                 }
             }
-            finally
+
+            if (interruptedRuns.Count > 0)
             {
-                repairLock.Release();
+                var closed = SessionRepair.CloseInterruptedRuns(store);
+                if (closed.Count > 0)
+                {
+                    var summary = $"closed {closed.Count} interrupted run(s): {string.Join(", ", closed)}";
+                    repaired.Add($"{sessionId}: {summary}");
+                    issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {summary}"));
+                }
             }
         }
     }
@@ -199,7 +273,7 @@ public static partial class SessionAdmin
 
             if (fix)
             {
-                var removed = validId ? SessionLock.Remove(root, id) : TryDeleteFile(lockPath);
+                var removed = validId ? SessionLock.RemoveStale(root, id) : TryDeleteFile(lockPath);
                 if (removed)
                 {
                     repaired.Add($"removed stale lock: {id}");
@@ -231,11 +305,7 @@ public static partial class SessionAdmin
                     continue;
                 }
 
-                var status = SessionLock.Inspect(root, id);
-                if (status.Exists && status.Stale)
-                {
-                    SessionLock.Remove(root, id);
-                }
+                SessionLock.RemoveStale(root, id);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

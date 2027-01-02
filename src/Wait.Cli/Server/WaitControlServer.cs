@@ -298,6 +298,18 @@ public sealed class WaitControlServer : IAsyncDisposable
                     await WriteJsonAsync(ctx, 200, new ActionResultDto { Ok = true }, RuntimeJsonContext.Default.ActionResultDto, ct).ConfigureAwait(false);
                     return;
                 }
+                case "close" when req.Method == "POST":
+                {
+                    var ok = await _host.CloseSessionAsync(sessionId, ct).ConfigureAwait(false);
+                    if (!ok)
+                    {
+                        await WriteErrorAsync(ctx, 404, "session_not_found", $"Session not found: {sessionId}", ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    await WriteJsonAsync(ctx, 200, new ActionResultDto { Ok = true }, RuntimeJsonContext.Default.ActionResultDto, ct).ConfigureAwait(false);
+                    return;
+                }
                 case "mode" when req.Method == "POST":
                 {
                     var body = DeserializeRequired(req.Body, RuntimeJsonContext.Default.SetModeRequestDto);

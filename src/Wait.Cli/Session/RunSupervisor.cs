@@ -491,8 +491,18 @@ internal sealed class RunSupervisor
             {
                 if (run.Lifetime == RunLifetime.TurnScoped)
                 {
-                    _runs.Remove(run.RunId);
-                    run.DisposeTimers();
+                    if (run.IsTerminalLocked)
+                    {
+                        _runs.Remove(run.RunId);
+                        run.DisposeTimers();
+                    }
+                    else
+                    {
+                        // Keep non-terminal runs tracked with their grace timer intact so they
+                        // still transition to interrupted/terminal, remain visible to DrainAsync,
+                        // and clean themselves up upon reaching a terminal state.
+                        run.RemoveOnTerminal = true;
+                    }
                 }
             }
         }
@@ -821,6 +831,10 @@ internal sealed class RunSupervisor
         lock (_gate)
         {
             run.DisposeTimers();
+            if (run.RemoveOnTerminal)
+            {
+                _runs.Remove(run.RunId);
+            }
         }
 
         if (run.Lifetime == RunLifetime.SessionScoped)
@@ -883,6 +897,7 @@ internal sealed class RunSupervisor
         public Action<RunSnapshot>? OnUpdate { get; init; }
         public Task? Execution { get; set; }
         private int _ctsDisposed;
+        public bool RemoveOnTerminal { get; set; }
         public TaskCompletionSource<RunSnapshot> Terminal { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 

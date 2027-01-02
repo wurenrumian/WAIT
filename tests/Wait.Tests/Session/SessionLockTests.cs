@@ -41,7 +41,7 @@ public sealed class SessionLockTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(
             path,
-            $$"""{"pid":{{pid}},"startedAt":"{{FormatIso(startedAt)}}","host":"test","sessionId":"{{sessionId}}"}""");
+            $$"""{"pid":{{pid}},"startedAt":"{{FormatIso(startedAt)}}","host":"{{Environment.MachineName}}","sessionId":"{{sessionId}}"}""");
     }
 
     [Fact]

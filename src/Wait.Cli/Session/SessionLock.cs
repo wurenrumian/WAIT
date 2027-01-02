@@ -38,15 +38,17 @@ public sealed class SessionLock : IDisposable
     private readonly string _lockPath;
     private readonly int _pid;
     private readonly string _host;
+    private readonly TimeSpan _staleTimeout;
     private SessionLockInfo _info;
     private bool _released;
 
-    private SessionLock(string sessionId, string lockPath, SessionLockInfo info)
+    private SessionLock(string sessionId, string lockPath, SessionLockInfo info, TimeSpan staleTimeout)
     {
         _sessionId = sessionId;
         _lockPath = lockPath;
         _pid = info.Pid;
         _host = info.Host;
+        _staleTimeout = staleTimeout;
         _info = info;
     }
 
@@ -118,7 +120,7 @@ public sealed class SessionLock : IDisposable
                     stream.Flush(flushToDisk: true);
                 }
 
-                lockHandle = new SessionLock(sessionId, lockPath, info);
+                lockHandle = new SessionLock(sessionId, lockPath, info, staleTimeout);
                 return true;
             }
             catch (IOException)
@@ -219,13 +221,30 @@ public sealed class SessionLock : IDisposable
         }
 
         var lockPath = GetLockPath(rootDir, sessionId);
-        if (!File.Exists(lockPath))
+        var readState = TryReadLockFile(lockPath, out var info);
+        if (readState == LockReadState.Missing)
         {
             return new SessionLockStatus(false, false, false, null, lockPath);
         }
 
-        var info = ReadLockFile(lockPath);
-        if (info is null)
+        if (readState == LockReadState.TransientOrEmpty)
+        {
+            if (!File.Exists(lockPath))
+            {
+                return new SessionLockStatus(false, false, false, null, lockPath);
+            }
+
+            // A freshly created lock file may still be flushing its JSON bytes; never classify
+            // it as stale so concurrent prune/check cannot delete a live holder's lock.
+            if (IsFreshUnreadableLock(lockPath))
+            {
+                return new SessionLockStatus(true, true, false, null, lockPath);
+            }
+
+            return new SessionLockStatus(true, false, true, null, lockPath);
+        }
+
+        if (readState == LockReadState.Corrupt || info is null)
         {
             if (!File.Exists(lockPath))
             {
@@ -242,6 +261,76 @@ public sealed class SessionLock : IDisposable
     /// <summary>True when a live, non-stale lock file exists for the session.</summary>
     public static bool IsLocked(string rootDir, string sessionId, TimeSpan? staleTimeout = null) =>
         Inspect(rootDir, sessionId, staleTimeout).Active;
+
+    /// <summary>
+    /// Removes a stale lock file atomically via tombstone verification so a concurrently acquired
+    /// live lock is restored rather than deleted.
+    /// </summary>
+    public static bool RemoveStale(string rootDir, string sessionId, TimeSpan? staleTimeout = null)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(sessionId) || !SessionStore.IsValidSessionId(sessionId))
+        {
+            return false;
+        }
+
+        var timeout = staleTimeout ?? DefaultStaleTimeout;
+        var lockPath = GetLockPath(rootDir, sessionId);
+        var status = Inspect(rootDir, sessionId, timeout);
+        if (!status.Exists || !status.Stale)
+        {
+            return false;
+        }
+
+        var lockDir = Path.GetDirectoryName(lockPath);
+        if (string.IsNullOrEmpty(lockDir))
+        {
+            return false;
+        }
+
+        var tombstone = Path.Combine(lockDir, $"{sessionId}.{Guid.NewGuid():N}.cleanup");
+        try
+        {
+            File.Move(lockPath, tombstone, overwrite: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        try
+        {
+            var readState = TryReadLockFile(tombstone, out var moved);
+            var stillLive = readState == LockReadState.Valid && moved is not null && !IsStale(moved, DateTimeOffset.UtcNow, timeout)
+                || (readState == LockReadState.TransientOrEmpty && IsFreshUnreadableLock(tombstone));
+            if (stillLive)
+            {
+                try
+                {
+                    File.Move(tombstone, lockPath, overwrite: false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tombstone))
+                {
+                    File.Delete(tombstone);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
 
     /// <summary>Force-deletes a session lock file regardless of holder (used after removing a session).</summary>
     public static bool Remove(string rootDir, string sessionId)
@@ -268,8 +357,9 @@ public sealed class SessionLock : IDisposable
     }
 
     /// <summary>
-    /// Refreshes the heartbeat timestamp when this handle still owns the lock file. No-op after
-    /// release or when another holder took over the lock.
+    /// Refreshes the heartbeat timestamp when this handle still owns the lock file. Uses a
+    /// move-to-tombstone ownership check and non-overwriting install so a delayed refresh cannot
+    /// clobber a lock taken over by another process.
     /// </summary>
     public void Refresh()
     {
@@ -288,10 +378,20 @@ public sealed class SessionLock : IDisposable
                     return;
                 }
 
-                var next = new SessionLockInfo(_pid, TruncateToMilliseconds(DateTimeOffset.UtcNow), _host, _sessionId);
+                var now = TruncateToMilliseconds(DateTimeOffset.UtcNow);
+                var next = new SessionLockInfo(_pid, now, _host, _sessionId);
                 var bytes = Utf8NoBom.GetBytes(Serialize(next));
                 var dir = Path.GetDirectoryName(_lockPath)!;
                 var tmp = Path.Combine(dir, $"{_sessionId}.{Guid.NewGuid():N}.tmp");
+                var tombstone = Path.Combine(dir, $"{_sessionId}.{Guid.NewGuid():N}.refresh");
+                var movedToTombstone = false;
+                // When our own heartbeat is still well inside the stale timeout, no healthy
+                // contender can legally steal the lock, so an atomic overwrite preserves unbroken
+                // visibility for concurrent Inspect readers. Once past half the stale timeout
+                // (e.g. after a process pause/sleep), use tombstone verification + non-overwriting
+                // install so a delayed refresh can never clobber a new owner's lock.
+                var canOverwriteAtomically = _staleTimeout <= TimeSpan.Zero ||
+                                             now - _info.StartedAt < _staleTimeout / 2;
                 try
                 {
                     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -300,9 +400,41 @@ public sealed class SessionLock : IDisposable
                         stream.Flush(flushToDisk: true);
                     }
 
-                    // Atomic replace: concurrent Inspect readers see either the old or new complete
-                    // lock file, never a truncated/empty one.
-                    File.Move(tmp, _lockPath, overwrite: true);
+                    if (canOverwriteAtomically)
+                    {
+                        var recheck = ReadLockFile(_lockPath);
+                        if (recheck is null || !IsOwnedByThisHandle(recheck))
+                        {
+                            return;
+                        }
+
+                        File.Move(tmp, _lockPath, overwrite: true);
+                        _info = next;
+                        return;
+                    }
+
+                    File.Move(_lockPath, tombstone, overwrite: false);
+                    movedToTombstone = true;
+
+                    var moved = ReadLockFile(tombstone);
+                    if (moved is null || !IsOwnedByThisHandle(moved))
+                    {
+                        // Another holder replaced the lock before we moved it: restore their lock and give up.
+                        try
+                        {
+                            File.Move(tombstone, _lockPath, overwrite: false);
+                            movedToTombstone = false;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                        }
+
+                        return;
+                    }
+
+                    // Install our refreshed lock without overwriting any contender that may have
+                    // acquired the lock while ours was stale.
+                    File.Move(tmp, _lockPath, overwrite: false);
                     _info = next;
                 }
                 finally
@@ -317,6 +449,20 @@ public sealed class SessionLock : IDisposable
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                     }
+
+                    if (movedToTombstone)
+                    {
+                        try
+                        {
+                            if (File.Exists(tombstone))
+                            {
+                                File.Delete(tombstone);
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                        }
+                    }
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -327,7 +473,11 @@ public sealed class SessionLock : IDisposable
 
     public void Dispose() => Release();
 
-    /// <summary>Releases the lock file, but only when it is still the lock this handle wrote.</summary>
+    /// <summary>
+    /// Releases the lock file, but only when it is still the lock this handle wrote. Moves the
+    /// lock aside to a tombstone before verifying ownership so a delayed release cannot delete a
+    /// successor's lock.
+    /// </summary>
     public void Release()
     {
         lock (_gate)
@@ -346,7 +496,46 @@ public sealed class SessionLock : IDisposable
                     return;
                 }
 
-                File.Delete(_lockPath);
+                var dir = Path.GetDirectoryName(_lockPath)!;
+                var tombstone = Path.Combine(dir, $"{_sessionId}.{Guid.NewGuid():N}.release");
+                try
+                {
+                    File.Move(_lockPath, tombstone, overwrite: false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return;
+                }
+
+                try
+                {
+                    var moved = ReadLockFile(tombstone);
+                    if (moved is not null && !IsOwnedByThisHandle(moved))
+                    {
+                        try
+                        {
+                            File.Move(tombstone, _lockPath, overwrite: false);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                        }
+
+                        return;
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(tombstone))
+                        {
+                            File.Delete(tombstone);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -356,12 +545,22 @@ public sealed class SessionLock : IDisposable
 
     private bool IsOwnedByThisHandle(SessionLockInfo existing) =>
         existing.Pid == _pid
+        && string.Equals(existing.Host, _host, StringComparison.OrdinalIgnoreCase)
         && string.Equals(existing.SessionId, _sessionId, StringComparison.Ordinal)
         && existing.StartedAt == _info.StartedAt;
 
     private static bool IsStale(SessionLockInfo info, DateTimeOffset now, TimeSpan staleTimeout)
     {
-        if (info.Pid <= 0 || !IsProcessAlive(info.Pid))
+        if (info.Pid <= 0)
+        {
+            return true;
+        }
+
+        // Only check the local process table when the lock was created on this host; locks on a
+        // shared filesystem created by another host rely solely on the heartbeat timeout.
+        var isSameHost = string.IsNullOrWhiteSpace(info.Host)
+                         || string.Equals(info.Host, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+        if (isSameHost && !IsProcessAlive(info.Pid))
         {
             return true;
         }

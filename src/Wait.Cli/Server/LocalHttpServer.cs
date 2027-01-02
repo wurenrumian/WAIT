@@ -201,6 +201,7 @@ public sealed class LocalHttpContext
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
@@ -213,18 +214,25 @@ public sealed class LocalHttpContext
 
 /// <summary>
 /// Minimal, zero-dependency, NativeAOT-clean HTTP/1.1 + SSE server backed by <see cref="TcpListener"/>.
-/// Supports ephemeral port binding (<c>127.0.0.1:0</c>), constant-time Bearer token auth, 64 KiB header
-/// limit, 16 MiB body cap, chunked requests and flushed chunked SSE streams across Windows/Linux/macOS.
+/// Supports ephemeral port binding (<c>127.0.0.1:0</c>), constant-time Bearer token auth (checked
+/// before reading request bodies), bounded concurrent connections, 64 KiB header limit, 16 MiB body
+/// cap with incremental reads and body timeout, chunked requests and flushed chunked SSE streams.
 /// </summary>
 public sealed class LocalHttpServer : IAsyncDisposable
 {
     public const int MaxHeaderBytes = 64 * 1024;
     public const int MaxBodyBytes = 16 * 1024 * 1024;
+    public const int DefaultMaxConcurrentConnections = 256;
+    public static readonly TimeSpan DefaultHeaderReadTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultBodyReadTimeout = TimeSpan.FromSeconds(30);
 
     private readonly TcpListener _listener;
     private readonly Func<LocalHttpContext, CancellationToken, Task> _handler;
     private readonly byte[]? _bearerTokenBytes;
     private readonly TraceLogger _trace;
+    private readonly SemaphoreSlim _connectionSlots;
+    private readonly TimeSpan _headerReadTimeout;
+    private readonly TimeSpan _bodyReadTimeout;
     private readonly CancellationTokenSource _stopCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
     private long _clientSeq;
@@ -236,7 +244,10 @@ public sealed class LocalHttpServer : IAsyncDisposable
         int port,
         Func<LocalHttpContext, CancellationToken, Task> handler,
         string? bearerToken = null,
-        TraceLogger? trace = null)
+        TraceLogger? trace = null,
+        int maxConcurrentConnections = DefaultMaxConcurrentConnections,
+        TimeSpan? headerReadTimeout = null,
+        TimeSpan? bodyReadTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(bindAddress);
         ArgumentNullException.ThrowIfNull(handler);
@@ -244,6 +255,10 @@ public sealed class LocalHttpServer : IAsyncDisposable
         _handler = handler;
         _bearerTokenBytes = string.IsNullOrEmpty(bearerToken) ? null : Encoding.UTF8.GetBytes(bearerToken);
         _trace = trace ?? new TraceLogger(null);
+        var limit = Math.Max(1, maxConcurrentConnections);
+        _connectionSlots = new SemaphoreSlim(limit, limit);
+        _headerReadTimeout = headerReadTimeout is { } ht && ht > TimeSpan.Zero ? ht : DefaultHeaderReadTimeout;
+        _bodyReadTimeout = bodyReadTimeout is { } bt && bt > TimeSpan.Zero ? bt : DefaultBodyReadTimeout;
     }
 
     public IPEndPoint BoundEndPoint { get; private set; } = new(IPAddress.Loopback, 0);
@@ -307,6 +322,7 @@ public sealed class LocalHttpServer : IAsyncDisposable
         }
 
         _stopCts.Dispose();
+        _connectionSlots.Dispose();
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -336,6 +352,12 @@ public sealed class LocalHttpServer : IAsyncDisposable
                 continue;
             }
 
+            if (!_connectionSlots.Wait(0, CancellationToken.None))
+            {
+                _ = RejectOverloadedClientAsync(client);
+                continue;
+            }
+
             var id = Interlocked.Increment(ref _clientSeq);
             var task = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
             _activeClients[id] = task;
@@ -354,69 +376,131 @@ public sealed class LocalHttpServer : IAsyncDisposable
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
+    private static async Task RejectOverloadedClientAsync(TcpClient client)
     {
-        using (client)
+        try
         {
-            client.NoDelay = true;
-            using var stream = client.GetStream();
-            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
-            try
+            using (client)
             {
-                var parsed = await ReadRequestAsync(stream, connCts.Token).ConfigureAwait(false);
-                if (parsed.ErrorStatus is { } errorStatus)
-                {
-                    var errCtx = new LocalHttpContext(
-                        new LocalHttpRequest("", "", new Dictionary<string, string>(), new Dictionary<string, string>(), []),
-                        stream);
-                    var msg = Encoding.UTF8.GetBytes(
-                        $$"""{"code":"http_error","message":"{{parsed.ErrorMessage ?? "Malformed HTTP request"}}"}""");
-                    await errCtx.WriteJsonAsync(errorStatus, msg, connCts.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                var request = parsed.Request!;
-                var ctx = new LocalHttpContext(request, stream);
-
-                if (_bearerTokenBytes is not null && !IsAuthorized(request.Headers, _bearerTokenBytes))
-                {
-                    var unauthorized = Encoding.UTF8.GetBytes("""{"code":"unauthorized","message":"Missing or invalid bearer token."}""");
-                    await ctx.WriteJsonAsync(401, unauthorized, connCts.Token).ConfigureAwait(false);
-                    return;
-                }
-
-                var handling = _handler(ctx, connCts.Token);
-                if (handling.IsCompleted)
-                {
-                    await handling.ConfigureAwait(false);
-                    return;
-                }
-
-                // One request per connection. Only start reading for EOF after the entire
-                // body (including chunk framing) has been consumed.
-                var disconnect = WatchDisconnectAsync(stream, connCts);
+                using var stream = client.GetStream();
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                var ctx = new LocalHttpContext(
+                    new LocalHttpRequest("", "", new Dictionary<string, string>(), new Dictionary<string, string>(), []),
+                    stream);
+                var payload = Encoding.UTF8.GetBytes("""{"code":"server_busy","message":"Too many concurrent connections."}""");
+                await ctx.WriteJsonAsync(503, payload, cts.Token).ConfigureAwait(false);
                 try
                 {
-                    await handling.ConfigureAwait(false);
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    using var drainCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                    var discard = new byte[512];
+                    while (await stream.ReadAsync(discard, drainCts.Token).ConfigureAwait(false) > 0)
+                    {
+                    }
                 }
-                finally
+                catch
                 {
-                    await connCts.CancelAsync().ConfigureAwait(false);
-                    await disconnect.ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException)
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
+    {
+        try
+        {
+            using (client)
             {
+                client.NoDelay = true;
+                using var stream = client.GetStream();
+                using var connCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+                try
+                {
+                    var head = await ReadRequestHeadAsync(stream, _headerReadTimeout, connCts.Token).ConfigureAwait(false);
+                    if (head.ErrorStatus is { } headError)
+                    {
+                        var errCtx = new LocalHttpContext(
+                            new LocalHttpRequest("", "", new Dictionary<string, string>(), new Dictionary<string, string>(), []),
+                            stream);
+                        var msg = Encoding.UTF8.GetBytes(
+                            $$"""{"code":"http_error","message":"{{head.ErrorMessage ?? "Malformed HTTP request"}}"}""");
+                        await errCtx.WriteJsonAsync(headError, msg, connCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // Enforce bearer authentication BEFORE reading or allocating any request body.
+                    if (_bearerTokenBytes is not null && !IsAuthorized(head.Headers!, _bearerTokenBytes))
+                    {
+                        var authCtx = new LocalHttpContext(
+                            new LocalHttpRequest(head.Method!, head.Path!, head.Query!, head.Headers!, []),
+                            stream);
+                        var unauthorized = Encoding.UTF8.GetBytes("""{"code":"unauthorized","message":"Missing or invalid bearer token."}""");
+                        await authCtx.WriteJsonAsync(401, unauthorized, connCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var bodyResult = await ReadRequestBodyAsync(stream, head.Headers!, head.Leftover!, _bodyReadTimeout, connCts.Token)
+                        .ConfigureAwait(false);
+                    if (bodyResult.ErrorStatus is { } bodyError)
+                    {
+                        var errCtx = new LocalHttpContext(
+                            new LocalHttpRequest(head.Method!, head.Path!, head.Query!, head.Headers!, []),
+                            stream);
+                        var msg = Encoding.UTF8.GetBytes(
+                            $$"""{"code":"http_error","message":"{{bodyResult.ErrorMessage ?? "Failed to read HTTP request body"}}"}""");
+                        await errCtx.WriteJsonAsync(bodyError, msg, connCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var request = new LocalHttpRequest(head.Method!, head.Path!, head.Query!, head.Headers!, bodyResult.Body!);
+                    var ctx = new LocalHttpContext(request, stream);
+
+                    var handling = _handler(ctx, connCts.Token);
+                    if (handling.IsCompleted)
+                    {
+                        await handling.ConfigureAwait(false);
+                        return;
+                    }
+
+                    // One request per connection. Only start reading for EOF after the entire
+                    // body (including chunk framing) has been consumed.
+                    var disconnect = WatchDisconnectAsync(stream, connCts);
+                    try
+                    {
+                        await handling.ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await connCts.CancelAsync().ConfigureAwait(false);
+                        await disconnect.ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
+                catch (SocketException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _trace.Log("serve", $"unhandled HTTP connection error: {ex.Message}");
+                }
             }
-            catch (IOException)
+        }
+        finally
+        {
+            try
             {
+                _connectionSlots.Release();
             }
-            catch (SocketException)
+            catch (ObjectDisposedException)
             {
-            }
-            catch (Exception ex)
-            {
-                _trace.Log("serve", $"unhandled HTTP connection error: {ex.Message}");
             }
         }
     }
@@ -443,7 +527,7 @@ public sealed class LocalHttpServer : IAsyncDisposable
         await connection.CancelAsync().ConfigureAwait(false);
     }
 
-    private static bool IsAuthorized(IReadOnlyDictionary<string, string> headers, byte[] expectedToken)
+    private static bool IsAuthorized(Dictionary<string, string> headers, byte[] expectedToken)
     {
         if (!headers.TryGetValue("authorization", out var auth) || string.IsNullOrWhiteSpace(auth))
         {
@@ -461,12 +545,22 @@ public sealed class LocalHttpServer : IAsyncDisposable
                CryptographicOperations.FixedTimeEquals(provided, expectedToken);
     }
 
-    private readonly record struct ParsedRequest(LocalHttpRequest? Request, int? ErrorStatus, string? ErrorMessage);
+    private readonly record struct ParsedRequestHead(
+        string? Method,
+        string? Path,
+        Dictionary<string, string>? Query,
+        Dictionary<string, string>? Headers,
+        byte[]? Leftover,
+        int? ErrorStatus,
+        string? ErrorMessage);
 
-    private static async Task<ParsedRequest> ReadRequestAsync(Stream stream, CancellationToken ct)
+    private static async Task<ParsedRequestHead> ReadRequestHeadAsync(
+        Stream stream,
+        TimeSpan headerReadTimeout,
+        CancellationToken ct)
     {
         using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        headerCts.CancelAfter(TimeSpan.FromSeconds(15));
+        headerCts.CancelAfter(headerReadTimeout);
 
         var buffer = new ArrayBufferWriter<byte>(2048);
         var chunk = new byte[4096];
@@ -474,22 +568,31 @@ public sealed class LocalHttpServer : IAsyncDisposable
 
         while (headerEnd < 0)
         {
-            var read = await stream.ReadAsync(chunk, headerCts.Token).ConfigureAwait(false);
+            int read;
+            try
+            {
+                read = await stream.ReadAsync(chunk, headerCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return new ParsedRequestHead(null, null, null, null, null, 408, "Timed out waiting for HTTP headers.");
+            }
+
             if (read == 0)
             {
-                return new ParsedRequest(null, 400, "Connection closed before HTTP headers completed.");
+                return new ParsedRequestHead(null, null, null, null, null, 400, "Connection closed before HTTP headers completed.");
             }
 
             if (buffer.WrittenCount + read > MaxHeaderBytes + 4096)
             {
-                return new ParsedRequest(null, 431, "HTTP headers exceed 64 KiB limit.");
+                return new ParsedRequestHead(null, null, null, null, null, 431, "HTTP headers exceed 64 KiB limit.");
             }
 
             buffer.Write(chunk.AsSpan(0, read));
             headerEnd = IndexOfHeaderEnd(buffer.WrittenSpan);
             if (headerEnd < 0 && buffer.WrittenCount > MaxHeaderBytes)
             {
-                return new ParsedRequest(null, 431, "HTTP headers exceed 64 KiB limit.");
+                return new ParsedRequestHead(null, null, null, null, null, 431, "HTTP headers exceed 64 KiB limit.");
             }
         }
 
@@ -497,13 +600,13 @@ public sealed class LocalHttpServer : IAsyncDisposable
         var lines = headerText.Split("\r\n", StringSplitOptions.None);
         if (lines.Length == 0)
         {
-            return new ParsedRequest(null, 400, "Empty HTTP request.");
+            return new ParsedRequestHead(null, null, null, null, null, 400, "Empty HTTP request.");
         }
 
         var requestLine = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (requestLine.Length < 2)
         {
-            return new ParsedRequest(null, 400, "Malformed HTTP request line.");
+            return new ParsedRequestHead(null, null, null, null, null, 400, "Malformed HTTP request line.");
         }
 
         var method = requestLine[0].ToUpperInvariant();
@@ -516,7 +619,7 @@ public sealed class LocalHttpServer : IAsyncDisposable
         }
         catch (UriFormatException)
         {
-            return new ParsedRequest(null, 400, "Malformed request target.");
+            return new ParsedRequestHead(null, null, null, null, null, 400, "Malformed request target.");
         }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -541,54 +644,80 @@ public sealed class LocalHttpServer : IAsyncDisposable
 
         var bodyStart = headerEnd + 4;
         var leftover = buffer.WrittenSpan[bodyStart..].ToArray();
+        return new ParsedRequestHead(method, path, query, headers, leftover, null, null);
+    }
 
-        if (headers.TryGetValue("transfer-encoding", out var te) &&
-            te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+    private static async Task<(byte[]? Body, int? ErrorStatus, string? ErrorMessage)> ReadRequestBodyAsync(
+        Stream stream,
+        Dictionary<string, string> headers,
+        byte[] leftover,
+        TimeSpan bodyReadTimeout,
+        CancellationToken ct)
+    {
+        using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bodyCts.CancelAfter(bodyReadTimeout);
+
+        try
         {
-            var (body, errStatus, errMsg) = await ReadChunkedBodyAsync(stream, leftover, ct).ConfigureAwait(false);
-            if (errStatus is not null)
+            if (headers.TryGetValue("transfer-encoding", out var te) &&
+                te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
             {
-                return new ParsedRequest(null, errStatus, errMsg);
+                return await ReadChunkedBodyAsync(stream, leftover, bodyCts.Token).ConfigureAwait(false);
             }
 
-            return new ParsedRequest(new LocalHttpRequest(method, path, query, headers, body!), null, null);
-        }
-
-        long contentLength = 0;
-        if (headers.TryGetValue("content-length", out var clText))
-        {
-            if (!long.TryParse(clText, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) ||
-                contentLength < 0)
+            long contentLength = 0;
+            if (headers.TryGetValue("content-length", out var clText))
             {
-                return new ParsedRequest(null, 400, "Invalid Content-Length header.");
+                if (!long.TryParse(clText, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) ||
+                    contentLength < 0)
+                {
+                    return (null, 400, "Invalid Content-Length header.");
+                }
+
+                if (contentLength > MaxBodyBytes)
+                {
+                    return (null, 413, $"Request body exceeds {MaxBodyBytes} byte limit.");
+                }
             }
 
-            if (contentLength > MaxBodyBytes)
+            if (contentLength == 0)
             {
-                return new ParsedRequest(null, 413, $"Request body exceeds {MaxBodyBytes} byte limit.");
-            }
-        }
-
-        if (contentLength == 0)
-        {
-            return new ParsedRequest(new LocalHttpRequest(method, path, query, headers, []), null, null);
-        }
-
-        var bodyBytes = new byte[(int)contentLength];
-        var copied = Math.Min(leftover.Length, bodyBytes.Length);
-        Buffer.BlockCopy(leftover, 0, bodyBytes, 0, copied);
-        while (copied < bodyBytes.Length)
-        {
-            var read = await stream.ReadAsync(bodyBytes.AsMemory(copied), ct).ConfigureAwait(false);
-            if (read == 0)
-            {
-                return new ParsedRequest(null, 400, "Unexpected EOF while reading HTTP request body.");
+                return ([], null, null);
             }
 
-            copied += read;
-        }
+            var expected = (int)contentLength;
+            // Grow incrementally instead of preallocating up to 16 MiB before data arrives.
+            using var bodyStream = new MemoryStream(Math.Min(expected, 16 * 1024));
+            var initial = Math.Min(leftover.Length, expected);
+            if (initial > 0)
+            {
+                bodyStream.Write(leftover, 0, initial);
+            }
 
-        return new ParsedRequest(new LocalHttpRequest(method, path, query, headers, bodyBytes), null, null);
+            var remaining = expected - initial;
+            if (remaining > 0)
+            {
+                var scratch = new byte[Math.Min(remaining, 16 * 1024)];
+                while (remaining > 0)
+                {
+                    var toRead = Math.Min(remaining, scratch.Length);
+                    var read = await stream.ReadAsync(scratch.AsMemory(0, toRead), bodyCts.Token).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        return (null, 400, "Unexpected EOF while reading HTTP request body.");
+                    }
+
+                    bodyStream.Write(scratch, 0, read);
+                    remaining -= read;
+                }
+            }
+
+            return (bodyStream.ToArray(), null, null);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return (null, 408, "Timed out reading HTTP request body.");
+        }
     }
 
     private static async Task<(byte[]? Body, int? ErrorStatus, string? ErrorMessage)> ReadChunkedBodyAsync(

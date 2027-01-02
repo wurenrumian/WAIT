@@ -5,8 +5,14 @@ namespace Wait.Cli.Tools.Builtin;
 
 internal static partial class WebTools
 {
+    private const int MaxHtmlFrameDepth = 64;
+
     /// <summary>Convert HTML to readable markdown (default) or plain text.</summary>
-    public static string HtmlToText(string html, bool markdown)
+    public static string HtmlToText(string html, bool markdown) =>
+        ConvertHtmlToText(html, markdown, CancellationToken.None);
+
+    /// <summary>Convert HTML to readable markdown (default) or plain text with cooperative cancellation.</summary>
+    internal static string ConvertHtmlToText(string html, bool markdown, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(html))
         {
@@ -17,11 +23,17 @@ internal static partial class WebTools
         var frames = new Stack<HtmlFrame>();
         var i = 0;
         var length = html.Length;
+        var iterations = 0;
 
         StringBuilder Current() => frames.Count > 0 ? frames.Peek().Builder : output;
 
         while (i < length)
         {
+            if ((++iterations & 1023) == 0)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
+
             if (html[i] != '<')
             {
                 var next = html.IndexOf('<', i);
@@ -89,16 +101,26 @@ internal static partial class WebTools
                 continue;
             }
 
+            var selfClosing = IsSelfClosing(attrs);
+
             if (IsTag(name, "script") || IsTag(name, "style") || IsTag(name, "noscript") ||
                 IsTag(name, "svg") || IsTag(name, "template"))
             {
-                SkipElement(html, ref i, name);
+                if (!selfClosing)
+                {
+                    SkipElement(html, ref i, name, ct);
+                }
+
                 continue;
             }
 
             if (IsTag(name, "pre"))
             {
-                HandlePre(html, ref i, markdown, Current());
+                if (!selfClosing)
+                {
+                    HandlePre(html, ref i, markdown, Current(), ct);
+                }
+
                 continue;
             }
 
@@ -137,9 +159,18 @@ internal static partial class WebTools
                 continue;
             }
 
+            if (selfClosing)
+            {
+                continue;
+            }
+
             if (IsTag(name, "li"))
             {
-                frames.Push(new HtmlFrame(HtmlFrameKind.ListItem));
+                if (frames.Count < MaxHtmlFrameDepth)
+                {
+                    frames.Push(new HtmlFrame(HtmlFrameKind.ListItem));
+                }
+
                 continue;
             }
 
@@ -150,14 +181,18 @@ internal static partial class WebTools
 
             if (IsTag(name, "a"))
             {
-                var href = ExtractAttribute(attrs, "href").Trim();
-                frames.Push(new HtmlFrame(HtmlFrameKind.Link) { Argument = href });
+                if (frames.Count < MaxHtmlFrameDepth)
+                {
+                    var href = ExtractAttribute(attrs, "href").Trim();
+                    frames.Push(new HtmlFrame(HtmlFrameKind.Link) { Argument = href });
+                }
+
                 continue;
             }
 
             if (IsTag(name, "strong") || IsTag(name, "b"))
             {
-                if (AllowsFormatting(frames))
+                if (frames.Count < MaxHtmlFrameDepth && AllowsFormatting(frames))
                 {
                     frames.Push(new HtmlFrame(HtmlFrameKind.Bold));
                 }
@@ -167,7 +202,7 @@ internal static partial class WebTools
 
             if (IsTag(name, "em") || IsTag(name, "i"))
             {
-                if (AllowsFormatting(frames))
+                if (frames.Count < MaxHtmlFrameDepth && AllowsFormatting(frames))
                 {
                     frames.Push(new HtmlFrame(HtmlFrameKind.Italic));
                 }
@@ -177,7 +212,7 @@ internal static partial class WebTools
 
             if (IsTag(name, "code"))
             {
-                if (AllowsFormatting(frames))
+                if (frames.Count < MaxHtmlFrameDepth && AllowsFormatting(frames))
                 {
                     frames.Push(new HtmlFrame(HtmlFrameKind.Code));
                 }
@@ -186,6 +221,7 @@ internal static partial class WebTools
             }
 
             if (name.Length == 2 && (name[0] == 'h' || name[0] == 'H') && name[1] >= '1' && name[1] <= '6' &&
+                frames.Count < MaxHtmlFrameDepth &&
                 (AllowsFormatting(frames) || frames.Count == 0) &&
                 !IsInsideInlineOrList(frames))
             {
@@ -196,6 +232,7 @@ internal static partial class WebTools
         // Unclosed formatting frames degrade to their inner text (like a non-matching regex pair).
         while (frames.Count > 0)
         {
+            ct.ThrowIfCancellationRequested();
             var frame = frames.Pop();
             AppendPlainFrame(Current(), frame);
         }
@@ -434,11 +471,23 @@ internal static partial class WebTools
         return false;
     }
 
-    private static void SkipElement(string html, ref int i, ReadOnlySpan<char> name)
+    private static bool IsSelfClosing(ReadOnlySpan<char> attrs)
+    {
+        var trimmed = attrs.TrimEnd();
+        return trimmed.Length > 0 && trimmed[^1] == '/';
+    }
+
+    private static void SkipElement(string html, ref int i, ReadOnlySpan<char> name, CancellationToken ct)
     {
         var length = html.Length;
+        var iterations = 0;
         while (i < length)
         {
+            if ((++iterations & 1023) == 0)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
+
             var lt = html.IndexOf('<', i);
             if (lt < 0)
             {
@@ -463,10 +512,10 @@ internal static partial class WebTools
         }
     }
 
-    private static void HandlePre(string html, ref int i, bool markdown, StringBuilder target)
+    private static void HandlePre(string html, ref int i, bool markdown, StringBuilder target, CancellationToken ct)
     {
         var content = new StringBuilder();
-        var closed = CapturePreContent(html, ref i, content);
+        var closed = CapturePreContent(html, ref i, content, ct);
         var code = content.ToString();
         if (!closed)
         {
@@ -484,11 +533,17 @@ internal static partial class WebTools
         }
     }
 
-    private static bool CapturePreContent(string html, ref int i, StringBuilder sb)
+    private static bool CapturePreContent(string html, ref int i, StringBuilder sb, CancellationToken ct)
     {
         var length = html.Length;
+        var iterations = 0;
         while (i < length)
         {
+            if ((++iterations & 1023) == 0)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
+
             if (html[i] != '<')
             {
                 var next = html.IndexOf('<', i);
@@ -538,6 +593,7 @@ internal static partial class WebTools
             }
 
             var name = html.AsSpan(nameStart, p - nameStart);
+            var attrStart = p;
             if (!TryScanTagEnd(html, p, out var tagEnd))
             {
                 AppendDecodedText(sb, html.AsSpan(i));
@@ -545,6 +601,7 @@ internal static partial class WebTools
                 return false;
             }
 
+            var attrs = html.AsSpan(attrStart, tagEnd - attrStart);
             i = tagEnd + 1;
             if (closing)
             {
@@ -556,10 +613,11 @@ internal static partial class WebTools
                 continue;
             }
 
-            if (IsTag(name, "script") || IsTag(name, "style") || IsTag(name, "noscript") ||
-                IsTag(name, "svg") || IsTag(name, "template"))
+            if (!IsSelfClosing(attrs) &&
+                (IsTag(name, "script") || IsTag(name, "style") || IsTag(name, "noscript") ||
+                 IsTag(name, "svg") || IsTag(name, "template")))
             {
-                SkipElement(html, ref i, name);
+                SkipElement(html, ref i, name, ct);
             }
         }
 

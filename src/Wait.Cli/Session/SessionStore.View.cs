@@ -154,6 +154,7 @@ public sealed partial class SessionStore : IDisposable
             if (boundary.FirstKeptIndex > 0)
             {
                 _entries.RemoveRange(0, boundary.FirstKeptIndex);
+                _entriesSnapshot = null;
                 _version++;
                 TrimStaleCachesLocked();
                 return;
@@ -168,6 +169,7 @@ public sealed partial class SessionStore : IDisposable
                     && targets.Contains(entry.Id));
                 if (removed > 0)
                 {
+                    _entriesSnapshot = null;
                     _version++;
                     TrimStaleCachesLocked();
                 }
@@ -208,6 +210,7 @@ public sealed partial class SessionStore : IDisposable
                 if (!live)
                 {
                     _reductions.RemoveAt(i);
+                    _reductionsSnapshot = null;
                 }
             }
         }

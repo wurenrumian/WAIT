@@ -279,9 +279,32 @@ public static class RunCommand
         }
 
         var isAttached = !string.IsNullOrWhiteSpace(attachUrl);
-        var effectiveCwd = string.IsNullOrWhiteSpace(cwd)
-            ? Directory.GetCurrentDirectory()
-            : Path.GetFullPath(cwd);
+        if (isAttached)
+        {
+            var trimmedAttach = attachUrl!.Trim();
+            if (!Uri.TryCreate(trimmedAttach, UriKind.Absolute, out var parsedAttach) ||
+                (parsedAttach.Scheme != Uri.UriSchemeHttp && parsedAttach.Scheme != Uri.UriSchemeHttps))
+            {
+                stderr.WriteLine($"error: invalid --attach URL '{attachUrl}': expected an absolute http:// or https:// URL.");
+                return 2;
+            }
+
+            attachUrl = trimmedAttach;
+        }
+
+        string effectiveCwd;
+        try
+        {
+            effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+                ? Directory.GetCurrentDirectory()
+                : Path.GetFullPath(cwd);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            stderr.WriteLine($"error: invalid working directory '{cwd}': {ex.Message}");
+            return 2;
+        }
+
         if (!isAttached && !Directory.Exists(effectiveCwd))
         {
             stderr.WriteLine($"error: working directory does not exist: {effectiveCwd}");
@@ -349,7 +372,18 @@ public static class RunCommand
                 targetToken = ephemeralToken;
             }
 
-            using var client = new WaitControlClient(targetUrl, targetToken);
+            WaitControlClient client;
+            try
+            {
+                client = new WaitControlClient(targetUrl, targetToken);
+            }
+            catch (Exception ex) when (ex is ArgumentException or UriFormatException or NotSupportedException or InvalidOperationException)
+            {
+                stderr.WriteLine($"error: invalid server URL '{targetUrl}': {ex.Message}");
+                return 2;
+            }
+
+            using var ownedClient = client;
             using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             string? activeSessionId = null;
             var openedFreshAttachedSession = false;
@@ -467,16 +501,16 @@ public static class RunCommand
                             }
                         }
                     },
-                    (permEvt, _) =>
+                    async (permEvt, permCt) =>
                     {
                         if (resolvedPermMode == RuntimePermissionMode.AllowAll)
                         {
-                            return Task.FromResult("allow_once");
+                            return "allow_once";
                         }
 
                         if (resolvedPermMode == RuntimePermissionMode.DenyAsk || !isInteractive)
                         {
-                            return Task.FromResult("reject_once");
+                            return "reject_once";
                         }
 
                         var detail = string.IsNullOrWhiteSpace(permEvt.Summary)
@@ -484,14 +518,14 @@ public static class RunCommand
                             : $" ({permEvt.Summary})";
                         stderr.Write($"\n[permission] {permEvt.Title ?? permEvt.Kind ?? permEvt.ToolCallId}{detail} — allow? [y/N/a]: ");
                         stderr.Flush();
-                        var answer = Console.In.ReadLine()?.Trim().ToLowerInvariant();
+                        var answer = (await Console.In.ReadLineAsync(permCt).ConfigureAwait(false))?.Trim().ToLowerInvariant();
                         var decision = answer switch
                         {
                             "y" or "yes" => "allow_once",
                             "a" or "always" => "allow_always",
                             _ => "reject_once",
                         };
-                        return Task.FromResult(decision);
+                        return decision;
                     },
                     turnCts.Token).ConfigureAwait(false);
 
@@ -524,6 +558,11 @@ public static class RunCommand
                 return ex.StatusCode is 400 ? 2 : 1;
             }
             catch (HttpRequestException ex)
+            {
+                stderr.WriteLine($"error (connection_failed): failed to reach WAIT server '{targetUrl}': {ex.Message}");
+                return 1;
+            }
+            catch (Exception ex) when (ex is UriFormatException or NotSupportedException or InvalidOperationException)
             {
                 stderr.WriteLine($"error (connection_failed): failed to reach WAIT server '{targetUrl}': {ex.Message}");
                 return 1;

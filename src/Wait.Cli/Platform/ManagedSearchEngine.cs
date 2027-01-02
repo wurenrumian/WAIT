@@ -42,6 +42,15 @@ public sealed class ManagedSearchEngine : ISearchEngine
         string pattern,
         int maxResults = 300,
         bool includeHidden = false,
+        CancellationToken ct = default) =>
+        GlobFiltered(root, pattern, maxResults, includeHidden, entryFilter: null, ct);
+
+    internal static IReadOnlyList<string> GlobFiltered(
+        string root,
+        string pattern,
+        int maxResults,
+        bool includeHidden,
+        Func<string, bool, bool>? entryFilter,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(root) ||
@@ -71,11 +80,12 @@ public sealed class ManagedSearchEngine : ISearchEngine
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
         var matches = new List<string>();
-        foreach (var (_, relativePath) in EnumerateEntriesOrdered(
+        foreach (var (fullPath, relativePath, isDirectory) in EnumerateEntriesOrdered(
                      rootFull,
                      includeDirectories: true,
                      includeHidden,
                      ignoreRules,
+                     entryFilter,
                      ct))
         {
             if (matches.Count >= maxResults)
@@ -84,6 +94,11 @@ public sealed class ManagedSearchEngine : ISearchEngine
             }
 
             if (ignoreRules.Length > 0 && IsIgnored(ignoreRules, relativePath))
+            {
+                continue;
+            }
+
+            if (entryFilter is not null && !entryFilter(fullPath, isDirectory))
             {
                 continue;
             }
@@ -107,6 +122,18 @@ public sealed class ManagedSearchEngine : ISearchEngine
         bool caseSensitive,
         int contextLines,
         int maxResults = 300,
+        CancellationToken ct = default) =>
+        GrepFiltered(root, pattern, globFilter, isRegex, caseSensitive, contextLines, maxResults, entryFilter: null, ct);
+
+    internal static IReadOnlyList<GrepMatch> GrepFiltered(
+        string root,
+        string pattern,
+        string? globFilter,
+        bool isRegex,
+        bool caseSensitive,
+        int contextLines,
+        int maxResults,
+        Func<string, bool, bool>? entryFilter,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(root) ||
@@ -143,11 +170,12 @@ public sealed class ManagedSearchEngine : ISearchEngine
         var ignoreRules = LoadGitIgnore(rootFull);
         var results = new List<GrepMatch>();
 
-        foreach (var (fullPath, relativePath) in EnumerateEntriesOrdered(
+        foreach (var (fullPath, relativePath, _) in EnumerateEntriesOrdered(
                      rootFull,
                      includeDirectories: false,
                      includeHidden: true,
                      ignoreRules,
+                     entryFilter,
                      ct))
         {
             ct.ThrowIfCancellationRequested();
@@ -166,13 +194,22 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 continue;
             }
 
-            GrepFile(fullPath, relativePath, matcher, contextLines, maxResults, results, ct);
+            if (entryFilter is not null && !entryFilter(fullPath, false))
+            {
+                continue;
+            }
+
+            GrepFile(fullPath, relativePath, matcher, contextLines, maxResults, results, strictSingleFile: false, ct);
         }
 
         return results;
     }
 
-    /// <summary>Streams a single file with the same size cap, binary probe, BOM detection and cancellation as directory Grep.</summary>
+    /// <summary>
+    /// Streams an explicitly requested single file without applying the directory-scan 5 MiB cap;
+    /// unreadable files or binary files (NUL byte without Unicode BOM) raise <see cref="IOException"/>
+    /// instead of silently reporting no matches.
+    /// </summary>
     public static IReadOnlyList<GrepMatch> GrepSingleFile(
         string fullPath,
         string displayPath,
@@ -198,7 +235,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
                       (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
         var matcher = new Regex(regexPattern, options, TimeSpan.FromSeconds(2));
         var results = new List<GrepMatch>();
-        GrepFile(fullPath, displayPath, matcher, contextLines, maxResults, results, ct);
+        GrepFile(fullPath, displayPath, matcher, contextLines, maxResults, results, strictSingleFile: true, ct);
         return results;
     }
 
@@ -209,6 +246,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
         int contextLines,
         int maxResults,
         List<GrepMatch> results,
+        bool strictSingleFile,
         CancellationToken ct)
     {
         FileStream stream;
@@ -222,7 +260,11 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 bufferSize: 4096,
                 FileOptions.SequentialScan);
         }
-        catch
+        catch (Exception ex) when (!strictSingleFile && ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+        catch when (!strictSingleFile)
         {
             return;
         }
@@ -234,12 +276,12 @@ public sealed class ManagedSearchEngine : ISearchEngine
             {
                 length = stream.Length;
             }
-            catch
+            catch when (!strictSingleFile)
             {
                 return;
             }
 
-            if (length == 0 || length > MaxGrepFileBytes)
+            if (length == 0 || (!strictSingleFile && length > MaxGrepFileBytes))
             {
                 return;
             }
@@ -261,6 +303,11 @@ public sealed class ManagedSearchEngine : ISearchEngine
                     {
                         if (probe[i] == 0)
                         {
+                            if (strictSingleFile)
+                            {
+                                throw new IOException($"Binary file (NUL byte detected): {relativePath} cannot be searched as text.");
+                            }
+
                             return;
                         }
                     }
@@ -275,7 +322,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
             {
                 stream.Position = detected.Offset;
             }
-            catch
+            catch when (!strictSingleFile)
             {
                 return;
             }
@@ -515,11 +562,12 @@ public sealed class ManagedSearchEngine : ISearchEngine
     /// Small max-result requests therefore stop early instead of materializing/sorting every
     /// entry under the root; excluded/hidden/ignored directories are still pruned identically.
     /// </summary>
-    private static IEnumerable<(string FullPath, string RelativePath)> EnumerateEntriesOrdered(
+    private static IEnumerable<(string FullPath, string RelativePath, bool IsDirectory)> EnumerateEntriesOrdered(
         string rootFull,
         bool includeDirectories,
         bool includeHidden,
         IgnoreRule[] ignoreRules,
+        Func<string, bool, bool>? entryFilter,
         CancellationToken ct)
     {
         var pruneIgnoredDirectories = ignoreRules.Length > 0 && !HasNegatedRule(ignoreRules);
@@ -561,6 +609,11 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 ct.ThrowIfCancellationRequested();
                 if (isDirectory)
                 {
+                    if (entryFilter is not null && !entryFilter(full, true))
+                    {
+                        continue;
+                    }
+
                     var fileName = Path.GetFileName(full);
                     var canRecurse = !IsExcludedDirectory(fileName) &&
                                      !(pruneIgnoredDirectories && IsIgnored(ignoreRules, relative));
@@ -584,7 +637,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
             {
                 if (includeDirectories)
                 {
-                    yield return (entry.FullPath, entry.RelativePath);
+                    yield return (entry.FullPath, entry.RelativePath, true);
                 }
 
                 var fileName = Path.GetFileName(entry.FullPath);
@@ -598,7 +651,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
                 continue;
             }
 
-            yield return (entry.FullPath, entry.RelativePath);
+            yield return (entry.FullPath, entry.RelativePath, false);
         }
     }
 

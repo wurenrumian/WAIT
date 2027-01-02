@@ -62,9 +62,10 @@ public static class SkillLoader
                 continue;
             }
 
+            var canonicalRoot = PermissionEngine.ResolveLinks(fullRoot);
             var candidates = new List<string>();
             var rootSkillFile = Path.Combine(fullRoot, SkillFileName);
-            if (File.Exists(rootSkillFile))
+            if (File.Exists(rootSkillFile) && IsSafeSkillFile(rootSkillFile, canonicalRoot))
             {
                 candidates.Add(fullRoot);
             }
@@ -76,7 +77,13 @@ public static class SkillLoader
                     Array.Sort(subDirectories, StringComparer.Ordinal);
                     foreach (var subDirectory in subDirectories)
                     {
-                        if (File.Exists(Path.Combine(subDirectory, SkillFileName)))
+                        if (IsReparsePoint(subDirectory))
+                        {
+                            continue;
+                        }
+
+                        var candidateFile = Path.Combine(subDirectory, SkillFileName);
+                        if (File.Exists(candidateFile) && IsSafeSkillFile(candidateFile, canonicalRoot))
                         {
                             candidates.Add(subDirectory);
                         }
@@ -90,7 +97,7 @@ public static class SkillLoader
 
             foreach (var directory in candidates)
             {
-                var info = TryReadSkill(directory);
+                var info = TryReadSkill(directory, canonicalRoot);
                 if (info is null)
                 {
                     continue;
@@ -143,7 +150,14 @@ public static class SkillLoader
     /// <summary>Reads the SKILL.md body with the front-matter block removed.</summary>
     public static string? ReadSkillBody(SkillInfo skill)
     {
-        if (skill is null || string.IsNullOrWhiteSpace(skill.SkillFilePath))
+        if (skill is null || string.IsNullOrWhiteSpace(skill.SkillFilePath) || string.IsNullOrWhiteSpace(skill.Directory))
+        {
+            return null;
+        }
+
+        // Re-verify right before reading so a symlink swapped in after discovery cannot escape
+        // the skill directory and bypass read/external_directory permission checks.
+        if (IsReparsePoint(skill.Directory) || !IsSafeSkillFile(skill.SkillFilePath, PermissionEngine.ResolveLinks(skill.Directory)))
         {
             return null;
         }
@@ -151,9 +165,48 @@ public static class SkillLoader
         return MarkdownFrontMatter.ReadBody(skill.SkillFilePath);
     }
 
-    private static SkillInfo? TryReadSkill(string directory)
+    private static bool IsSafeSkillFile(string skillFilePath, string canonicalRoot)
+    {
+        if (IsReparsePoint(skillFilePath))
+        {
+            return false;
+        }
+
+        var parentDir = Path.GetDirectoryName(skillFilePath);
+        if (!string.IsNullOrEmpty(parentDir) && IsReparsePoint(parentDir) &&
+            !string.Equals(
+                Path.TrimEndingDirectorySeparator(PermissionEngine.ResolveLinks(parentDir)),
+                Path.TrimEndingDirectorySeparator(canonicalRoot),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var resolved = PermissionEngine.ResolveLinks(skillFilePath);
+        return PermissionEngine.IsInsideRoot(resolved, canonicalRoot);
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return true;
+        }
+    }
+
+    private static SkillInfo? TryReadSkill(string directory, string canonicalRoot)
     {
         var skillFile = Path.Combine(directory, SkillFileName);
+        if (!IsSafeSkillFile(skillFile, canonicalRoot))
+        {
+            return null;
+        }
+
         try
         {
             var metadata = MarkdownFrontMatter.ReadMetadataOnly(skillFile);

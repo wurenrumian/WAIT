@@ -113,6 +113,11 @@ public sealed class ToolExecutionPipeline
     private async Task<ToolResult> ExecuteApprovedAsync(
         SessionToolCall call, ITool tool, ToolCallInfo info, IToolPlan? plan, CancellationToken ct)
     {
+        if (tool is IPlannedTool && plan is null)
+        {
+            return new ToolResult($"Tool '{tool.Name}' cannot execute without an approved plan.", IsError: true);
+        }
+
         await _host.SendToolUpdateAsync(_session.SessionId, ToolUpdate.Running(info), ct).ConfigureAwait(false);
         // Persist the start before any side effect so an interrupted call is recoverable.
         _session.RecordToolStart(call, ToolCallInfo.GetString(info.Arguments, "command"), ToolCallInfo.GetString(info.Arguments, "path"));
@@ -138,6 +143,7 @@ public sealed class ToolExecutionPipeline
                 SubToolCaller = _subToolCaller,
                 RequestCompact = _requestCompact,
                 Plan = plan,
+                RequirePreparedPlan = tool is IPlannedTool,
                 Progress = progress,
             }, info.Locations, ct).ConfigureAwait(false);
         }
