@@ -21,9 +21,11 @@ public sealed record SessionLaunchContext(IReadOnlyList<string> RawArgs);
 public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 {
     private readonly SessionServices? _svc;
+    private readonly Func<string, SessionServices>? _workspaceFactory;
     private readonly IAcpDialect _dialect;
     private readonly TraceLogger _trace;
     private readonly ConcurrentDictionary<string, SessionRuntime> _runtimes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _disposing = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PendingPrompt> _pending = new(StringComparer.Ordinal);
     private readonly Lock _shutdownGate = new();
     private readonly ProbeSessionManager? _probe;
@@ -31,9 +33,19 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
     private int _shuttingDown;
 
     /// <summary>Real runtime constructor (M1+).</summary>
-    public SessionManager(SessionServices services)
+    public SessionManager(SessionServices services) : this(services, null)
+    {
+    }
+
+    /// <summary>
+    /// Real runtime constructor with a per-workspace snapshot factory. Each opened session builds
+    /// its own configuration/catalog/permissions/skills/commands from its working directory;
+    /// process-wide transport, HTTP, filesystem and process primitives stay shared.
+    /// </summary>
+    public SessionManager(SessionServices services, Func<string, SessionServices>? workspaceFactory)
     {
         _svc = services;
+        _workspaceFactory = workspaceFactory;
         _dialect = services.Dialect;
         _trace = services.Trace;
     }
@@ -157,13 +169,46 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         return AcpJsonContext.ToElement(response, AcpJsonContext.Default.InitializeResponse);
     }
 
+    private SessionServices ResolveWorkspaceServices(string cwd) =>
+        _workspaceFactory is null ? _svc! : _workspaceFactory(NormalizeCwd(cwd));
+
+    private static string NormalizeCwd(string cwd)
+    {
+        try
+        {
+            return Path.GetFullPath(cwd);
+        }
+        catch
+        {
+            return cwd;
+        }
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        static string Trim(string path) =>
+            path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        try
+        {
+            return string.Equals(Trim(Path.GetFullPath(left)), Trim(Path.GetFullPath(right)), comparison);
+        }
+        catch
+        {
+            return string.Equals(Trim(left), Trim(right), comparison);
+        }
+    }
+
     private async Task<JsonElement> HandleSessionNewAsync(JsonElement? parameters, CancellationToken ct)
     {
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionNewParams);
-        var cwd = req?.Cwd ?? Environment.CurrentDirectory;
+        var cwd = NormalizeCwd(req?.Cwd ?? Environment.CurrentDirectory);
+        var started = Stopwatch.StartNew();
+        var workspaceServices = ResolveWorkspaceServices(cwd);
 
         var runtime = await SessionRuntime.OpenAsync(
-            _svc!,
+            workspaceServices,
             this,
             cwd,
             existingSessionId: null,
@@ -174,7 +219,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 
         _trace.Log(
             "session",
-            $"session/new id={runtime.SessionId} cwd={cwd} model={runtime.ModelId} models={runtime.Catalog.Models.Count} incomingMcp={req?.McpServers?.Count ?? 0}");
+            $"session/new id={runtime.SessionId} cwd={cwd} model={runtime.ModelId} models={runtime.Catalog.Models.Count} incomingMcp={req?.McpServers?.Count ?? 0} elapsedMs={started.ElapsedMilliseconds}");
 
         return BuildSessionOpenedResponse(runtime);
     }
@@ -188,10 +233,28 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionLoadParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/load params.");
-        var cwd = req.Cwd ?? Environment.CurrentDirectory;
+        var started = Stopwatch.StartNew();
+        var root = SessionStore.ResolveRoot(_svc.SessionRootOverride);
+        var sessionFile = SessionStore.FindSessionFile(root, req.SessionId);
+        string? storedCwd = null;
+        if (sessionFile is not null &&
+            SessionFileScan.TryReadHeader(sessionFile, out var headerCwd) &&
+            !string.IsNullOrWhiteSpace(headerCwd))
+        {
+            storedCwd = NormalizeCwd(headerCwd);
+        }
 
+        if (storedCwd is not null && req.Cwd is not null && !PathsEqual(storedCwd, req.Cwd))
+        {
+            throw new JsonRpcException(
+                -32602,
+                $"Session '{req.SessionId}' was created for cwd '{storedCwd}', not '{req.Cwd}'.");
+        }
+
+        var cwd = storedCwd ?? NormalizeCwd(req.Cwd ?? Environment.CurrentDirectory);
+        var workspaceServices = ResolveWorkspaceServices(cwd);
         var runtime = await SessionRuntime.OpenAsync(
-            _svc,
+            workspaceServices,
             this,
             cwd,
             req.SessionId,
@@ -202,7 +265,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 
         _trace.Log(
             "session",
-            $"session/load id={runtime.SessionId} cwd={cwd} model={runtime.ModelId} models={runtime.Catalog.Models.Count} incomingMcp={req.McpServers?.Count ?? 0}");
+            $"session/load id={runtime.SessionId} cwd={cwd} model={runtime.ModelId} models={runtime.Catalog.Models.Count} incomingMcp={req.McpServers?.Count ?? 0} elapsedMs={started.ElapsedMilliseconds}");
 
         return BuildSessionOpenedResponse(runtime);
     }
@@ -213,14 +276,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
     /// </summary>
     private async Task SendOpenedSessionInitializationAsync(SessionRuntime runtime, CancellationToken ct)
     {
-        try
-        {
-            await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _trace.Log("warn", $"usage_update failed: {ex.Message}");
-        }
+        await SendUsageSnapshotSafeAsync(runtime, ct).ConfigureAwait(false);
 
         try
         {
@@ -322,11 +378,8 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             throw new JsonRpcException(-32602, "Invalid session/close params.");
         }
 
-        if (_runtimes.TryRemove(req.SessionId, out var runtime))
-        {
-            await DisposeRuntimeSafeAsync(runtime, "normal", "normal").ConfigureAwait(false);
-            _trace.Log("session", $"session/close id={req.SessionId}");
-        }
+        await StartDisposingRuntimeAsync(req.SessionId, "normal", "normal").ConfigureAwait(false);
+        _trace.Log("session", $"session/close id={req.SessionId}");
 
         return AcpJsonContext.ToElement(new SessionCloseResponse(), AcpJsonContext.Default.SessionCloseResponse);
     }
@@ -340,13 +393,29 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             throw new JsonRpcException(-32602, "Invalid session/delete params.");
         }
 
-        if (_runtimes.TryRemove(req.SessionId, out var runtime))
-        {
-            await DisposeRuntimeSafeAsync(runtime, "deleted", "normal").ConfigureAwait(false);
-        }
+        await StartDisposingRuntimeAsync(req.SessionId, "deleted", "normal").ConfigureAwait(false);
 
         var root = SessionStore.ResolveRoot(_svc!.SessionRootOverride);
-        var deleted = SessionStore.DeleteSessionFile(root, req.SessionId);
+        var deleted = false;
+        if (SessionStore.FindSessionFile(root, req.SessionId) is not null)
+        {
+            // Same exclusive check as CLI remove: a live holder (this process or another) must
+            // release the session before its log can be deleted.
+            if (!SessionLock.TryAcquire(req.SessionId, root, out var deleteLock) || deleteLock is null)
+            {
+                throw _dialect.CreateSessionBusyError();
+            }
+
+            try
+            {
+                deleted = SessionStore.DeleteSessionFile(root, req.SessionId);
+            }
+            finally
+            {
+                deleteLock.Release();
+            }
+        }
+
         _trace.Log("session", $"session/delete id={req.SessionId} deleted={deleted}");
         return AcpJsonContext.ToElement(new SessionDeleteResponse(), AcpJsonContext.Default.SessionDeleteResponse);
     }
@@ -418,7 +487,20 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         }
 
         await SendConfigOptionUpdateAsync(runtime, ct).ConfigureAwait(false);
+        await SendUsageSnapshotSafeAsync(runtime, ct).ConfigureAwait(false);
         return AcpJsonContext.ToElement(new SessionSetModelResponse(runtime.ModelId), AcpJsonContext.Default.SessionSetModelResponse);
+    }
+
+    private async Task SendUsageSnapshotSafeAsync(SessionRuntime runtime, CancellationToken ct)
+    {
+        try
+        {
+            await runtime.SendUsageSnapshotAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _trace.Log("warn", $"usage_update failed: {ex.Message}");
+        }
     }
 
     private async Task<JsonElement> HandleSetConfigOptionAsync(JsonElement? parameters, CancellationToken ct)
@@ -451,6 +533,8 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             runtime.SessionId,
             new AcpSessionUpdate(SessionUpdate: "config_option_update", ConfigOptions: configOptions),
             ct).ConfigureAwait(false);
+        // The context window can differ across effort variants; keep the client's usage snapshot current.
+        await SendUsageSnapshotSafeAsync(runtime, ct).ConfigureAwait(false);
         return AcpJsonContext.ToElement(
             new SessionSetConfigOptionResponse(configOptions),
             AcpJsonContext.Default.SessionSetConfigOptionResponse);
@@ -498,9 +582,10 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             throw new InvalidOperationException("Peer not attached.");
         }
 
+        var fitted = ToolDisplayBudget.FitToolUpdate(sessionId, update, _trace);
         return _peer.SendNotificationAsync(
             "session/update",
-            new ToolSessionUpdateNotification(sessionId, update),
+            new ToolSessionUpdateNotification(sessionId, fitted),
             AcpJsonContext.Default.ToolSessionUpdateNotification,
             ct);
     }
@@ -520,7 +605,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             throw new InvalidOperationException("Peer not attached.");
         }
 
-        var withSession = request with { SessionId = sessionId };
+        var withSession = ToolDisplayBudget.FitPermissionRequest(sessionId, request, _trace) with { SessionId = sessionId };
         return _peer.SendRequestAsync(
             "session/request_permission",
             withSession,
@@ -662,6 +747,35 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         if (displaced is not null)
         {
             await DisposeRuntimeSafeAsync(displaced, "normal", "normal").ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Removes a live runtime (if any) and returns the shared disposal task. Concurrent callers
+    /// for the same session await the same completion instead of returning before cleanup ends.
+    /// </summary>
+    private Task StartDisposingRuntimeAsync(string sessionId, string reason, string kind)
+    {
+        lock (_shutdownGate)
+        {
+            if (_runtimes.TryRemove(sessionId, out var runtime))
+            {
+                var task = DisposeRuntimeSafeAsync(runtime, reason, kind);
+                _disposing[sessionId] = task;
+                _ = task.ContinueWith(
+                    static (_, state) =>
+                    {
+                        var (map, id, expected) = ((ConcurrentDictionary<string, Task>, string, Task))state!;
+                        ((ICollection<KeyValuePair<string, Task>>)map).Remove(new KeyValuePair<string, Task>(id, expected));
+                    },
+                    (_disposing, sessionId, task),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return task;
+            }
+
+            return _disposing.TryGetValue(sessionId, out var pending) ? pending : Task.CompletedTask;
         }
     }
 

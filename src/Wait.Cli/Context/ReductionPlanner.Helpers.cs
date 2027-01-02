@@ -63,6 +63,8 @@ public sealed partial class ReductionPlanner
     private static HashSet<string> CoveredCategories(ReductionEntry reduction)
     {
         var categories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var partialImageOnly = false;
+        var hasWholeImageDrop = false;
         if (reduction.DropPartKinds is { Count: > 0 } drops)
         {
             foreach (var drop in drops)
@@ -80,6 +82,12 @@ public sealed partial class ReductionPlanner
                          || string.Equals(drop, "images", StringComparison.OrdinalIgnoreCase))
                 {
                     categories.Add(CoveredImages);
+                    hasWholeImageDrop = true;
+                }
+                else if (drop.StartsWith(ReductionPlanner.ImageDropIndexPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Per-attachment eviction: remaining images are still planned/evictable.
+                    partialImageOnly = true;
                 }
                 else if (string.Equals(drop, "toolArguments", StringComparison.OrdinalIgnoreCase))
                 {
@@ -100,7 +108,10 @@ public sealed partial class ReductionPlanner
             }
             else if (string.Equals(reduction.Kind, "images", StringComparison.OrdinalIgnoreCase))
             {
-                categories.Add(CoveredImages);
+                if (!partialImageOnly || hasWholeImageDrop)
+                {
+                    categories.Add(CoveredImages);
+                }
             }
             else if (string.Equals(reduction.Kind, "toolArgs", StringComparison.OrdinalIgnoreCase))
             {

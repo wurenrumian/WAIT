@@ -119,19 +119,28 @@ internal sealed class GoogleGenAiClient(HttpClient http, TimeProvider timeProvid
             }
         }
 
-        public void Complete(List<ModelStreamEvent> events)
+        public void Complete(List<ModelStreamEvent> events, bool sawDoneMarker)
         {
-            if (!_completed)
+            if (_completed)
             {
-                if (_pendingUsage is not null)
-                {
-                    events.Add(_pendingUsage);
-                }
-
-                events.Add(new CompletedEvent(_finishReason is not null
-                    ? MapFinishReason(_finishReason, _hasToolCall)
-                    : _hasToolCall ? "tool_use" : "end_turn"));
+                return;
             }
+
+            if (_finishReason is null)
+            {
+                throw new ProviderRequestException(
+                    "Google stream ended before finishReason was received",
+                    retryable: true);
+            }
+
+            if (_pendingUsage is not null)
+            {
+                events.Add(_pendingUsage);
+                _pendingUsage = null;
+            }
+
+            _completed = true;
+            events.Add(new CompletedEvent(MapFinishReason(_finishReason, _hasToolCall)));
         }
     }
 
@@ -238,12 +247,17 @@ internal sealed class GoogleGenAiClient(HttpClient http, TimeProvider timeProvid
             }
         }
 
-        if (maxTokens is not null || thinkingBudget is not null)
+        if (maxTokens is not null || thinkingBudget is not null || request.Temperature is not null)
         {
             writer.WriteStartObject("generationConfig");
             if (maxTokens is { } max)
             {
                 writer.WriteNumber("maxOutputTokens", max);
+            }
+
+            if (request.Temperature is { } temperature)
+            {
+                writer.WriteNumber("temperature", temperature);
             }
 
             if (thinkingBudget is { } budget)

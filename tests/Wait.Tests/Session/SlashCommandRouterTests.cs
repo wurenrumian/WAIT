@@ -21,6 +21,7 @@ public sealed class SlashCommandRouterTests
         public List<ReductionEntry> AppliedReductions { get; } = [];
         public List<string> Texts { get; } = [];
         public List<bool> UsageEstimates { get; } = [];
+        public int ConfigOptionsSent { get; private set; }
         public string? CompactFocus { get; private set; }
         public string? CompactReply { get; set; }
         public int CompactCalls { get; private set; }
@@ -56,6 +57,11 @@ public sealed class SlashCommandRouterTests
             SendUsageUpdateAsync = (useEstimate, _) =>
             {
                 UsageEstimates.Add(useEstimate);
+                return Task.CompletedTask;
+            },
+            SendConfigOptionsAsync = _ =>
+            {
+                ConfigOptionsSent++;
                 return Task.CompletedTask;
             },
             SendTextAsync = (text, _) =>
@@ -94,6 +100,8 @@ public sealed class SlashCommandRouterTests
         Assert.True(handled);
         Assert.Equal("fake/b", fake.AppliedModel);
         Assert.Equal([Dialect.FormatModelSetReply("fake/b")], fake.Texts);
+        Assert.Equal(1, fake.ConfigOptionsSent);
+        Assert.Equal([true], fake.UsageEstimates);
     }
 
     [Fact]
@@ -104,6 +112,8 @@ public sealed class SlashCommandRouterTests
 
         Assert.True(handled);
         Assert.Equal([Dialect.FormatUnknownModelReply("nope")], fake.Texts);
+        Assert.Equal(0, fake.ConfigOptionsSent);
+        Assert.Empty(fake.UsageEstimates);
     }
 
     [Fact]

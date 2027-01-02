@@ -41,12 +41,13 @@ public static class SystemPromptBuilder
         Action<string>? onWarning = null,
         IReadOnlyList<string>? tools = null,
         string? userHome = null,
-        bool mcpDeferred = false)
+        bool mcpDeferred = false,
+        bool untrustedProject = false)
     {
         config ??= new WaitConfig();
         cwd ??= string.Empty;
         var shellKind = string.IsNullOrWhiteSpace(shell?.Kind) ? "auto" : shell!.Kind;
-        var sources = SystemPromptSources.Discover(config, cwd, userHome, onWarning);
+        var sources = SystemPromptSources.Discover(config, cwd, userHome, onWarning, untrustedProject);
         var data = BuildData(config, cwd, shellKind, ShellSyntax(shellKind), skills, mcpServers, commands, tools, sources, mcpDeferred);
 
         var agentSystem = ResolveAgentSystem(config);
@@ -176,7 +177,7 @@ public static class SystemPromptBuilder
 
     private static List<string> NormalizeTools(IReadOnlyList<string>? tools)
     {
-        if (tools is null || tools.Count == 0)
+        if (tools is null)
         {
             return [.. DefaultTools];
         }

@@ -17,7 +17,7 @@ public sealed class StdioMcpClient : IMcpTransport
 
     private readonly IChildProcess _process;
     private readonly TraceLogger _trace;
-    private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
+    private readonly ConcurrentDictionary<long, PendingRequest> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _readCts = new();
     private readonly Task _readTask;
@@ -82,8 +82,8 @@ public sealed class StdioMcpClient : IMcpTransport
         }
 
         var id = Interlocked.Increment(ref _nextId);
-        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[id] = tcs;
+        var pending = new PendingRequest();
+        _pending[id] = pending;
 
         // Re-check after publishing the pending entry: the read loop may have hit EOF and
         // failed all pending requests just before this entry was added.
@@ -95,8 +95,8 @@ public sealed class StdioMcpClient : IMcpTransport
 
         try
         {
-            await SendMessageAsync(id, method, parameters, ct).ConfigureAwait(false);
-            return await tcs.Task.WaitAsync(ct).ConfigureAwait(false);
+            await SendMessageAsync(id, method, parameters, pending, ct).ConfigureAwait(false);
+            return await pending.Tcs.Task.WaitAsync(ct).ConfigureAwait(false);
         }
         catch
         {
@@ -112,10 +112,15 @@ public sealed class StdioMcpClient : IMcpTransport
             throw new McpTransportException("MCP stdio server is not running.");
         }
 
-        await SendMessageAsync(null, method, parameters, ct).ConfigureAwait(false);
+        await SendMessageAsync(null, method, parameters, pending: null, ct).ConfigureAwait(false);
     }
 
-    private async Task SendMessageAsync(long? id, string method, JsonElement? parameters, CancellationToken ct)
+    private async Task SendMessageAsync(
+        long? id,
+        string method,
+        JsonElement? parameters,
+        PendingRequest? pending,
+        CancellationToken ct)
     {
         var buffer = McpJson.BuildRequest(id, method, parameters);
 
@@ -135,6 +140,9 @@ public sealed class StdioMcpClient : IMcpTransport
             try
             {
                 var stdin = _process.StandardInput;
+                // From this point on the request may have reached the server; failures below
+                // must not be classified as "never sent".
+                pending?.MarkSent();
                 await stdin.WriteAsync(buffer.WrittenMemory, ct).ConfigureAwait(false);
                 await stdin.WriteAsync(Newline, ct).ConfigureAwait(false);
                 await stdin.FlushAsync(ct).ConfigureAwait(false);
@@ -146,7 +154,10 @@ public sealed class StdioMcpClient : IMcpTransport
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or NotSupportedException)
             {
                 _closed = true;
-                throw new McpTransportException($"Failed to write to MCP stdio server: {ex.Message}", ex);
+                throw new McpTransportException(
+                    $"Failed to write to MCP stdio server: {ex.Message}",
+                    ex,
+                    pending?.Sent ?? false);
             }
         }
         finally
@@ -202,7 +213,7 @@ public sealed class StdioMcpClient : IMcpTransport
             var reason = failure is null
                 ? "MCP stdio server closed its stdout."
                 : $"MCP stdio read failed: {failure.Message}";
-            FailAll(new McpTransportException(reason, failure));
+            FailAll(reason, failure);
         }
     }
 
@@ -286,24 +297,24 @@ public sealed class StdioMcpClient : IMcpTransport
                 return;
             }
 
-            if (!_pending.TryRemove(id, out var tcs))
+            if (!_pending.TryRemove(id, out var pending))
             {
                 return;
             }
 
             if (McpJson.TryReadProtocolError(root, out var protocolError))
             {
-                tcs.TrySetException(protocolError);
+                pending.Tcs.TrySetException(protocolError);
                 return;
             }
 
             if (root.TryGetProperty("result", out var resultElement))
             {
-                tcs.TrySetResult(resultElement.Clone());
+                pending.Tcs.TrySetResult(resultElement.Clone());
             }
             else
             {
-                tcs.TrySetResult(McpJson.Null);
+                pending.Tcs.TrySetResult(McpJson.Null);
             }
         }
     }
@@ -339,13 +350,14 @@ public sealed class StdioMcpClient : IMcpTransport
         }
     }
 
-    private void FailAll(Exception exception)
+    private void FailAll(string reason, Exception? failure)
     {
         foreach (var key in _pending.Keys.ToArray())
         {
-            if (_pending.TryRemove(key, out var tcs))
+            if (_pending.TryRemove(key, out var pending))
             {
-                tcs.TrySetException(exception);
+                var exception = new McpTransportException(reason, failure, pending.Sent);
+                pending.Tcs.TrySetException(exception);
             }
         }
     }
@@ -366,7 +378,7 @@ public sealed class StdioMcpClient : IMcpTransport
         {
         }
 
-        FailAll(new McpTransportException("MCP stdio transport disposed."));
+        FailAll("MCP stdio transport disposed.", failure: null);
 
         try
         {
@@ -408,5 +420,17 @@ public sealed class StdioMcpClient : IMcpTransport
 
         _writeLock.Dispose();
         _readCts.Dispose();
+    }
+
+    private sealed class PendingRequest
+    {
+        private int _sent;
+
+        public TaskCompletionSource<JsonElement> Tcs { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Sent => Volatile.Read(ref _sent) != 0;
+
+        public void MarkSent() => Volatile.Write(ref _sent, 1);
     }
 }

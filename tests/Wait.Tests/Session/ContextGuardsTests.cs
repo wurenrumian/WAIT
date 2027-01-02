@@ -234,6 +234,127 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
+    public async Task ExplicitVisionFalse_ProjectsImagesOutOfRequestView_ButKeepsStoredBlobs()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"maxOutput\": 4096",
+            "\"maxOutput\": 4096,\n          \"vision\": false",
+            StringComparison.Ordinal).Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"images\": { \"noAutoResize\": true }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+        var pngPath = Path.Combine(h.WorkDirectory, "img.png");
+        await File.WriteAllBytesAsync(pngPath, PngTestImage.CreateRgb(4, 4));
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_read", "read", JsonSerializer.Serialize(new { path = "img.png" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done"));
+        await h.SendAsync(PromptJson(3, sid, "read image"));
+        Assert.Equal("done", (await h.ReadPromptResultAsync(3)).Text);
+
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+        var body = h.ModelServer.Requests[1].Body;
+        Assert.DoesNotContain("data:image", body, StringComparison.Ordinal);
+        Assert.Contains("[image omitted: model does not support images]", body, StringComparison.Ordinal);
+
+        var sessionFile = SessionLogPath(h, sid);
+        Assert.Contains(SessionTestFile.ReadLines(sessionFile), line => line.Contains("\"blob\"", StringComparison.Ordinal));
+        var blobsDir = Path.Combine(Path.GetDirectoryName(sessionFile)!, "blobs");
+        Assert.NotEmpty(Directory.GetFiles(blobsDir));
+    }
+
+    [Fact]
+    public async Task PartialImageEviction_KeepsRecentAttachments_PersistsAndSurvivesReload()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"mcp\": { \"servers\": {} }",
+            "\"mcp\": { \"servers\": {} }, \"images\": { \"noAutoResize\": true }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        const string id = "s-image-partial";
+        using (var store = SessionStore.Create(h.SessionRoot, h.WorkDirectory, sessionId: id, model: "fake/test"))
+        {
+            store.AppendUserMessage(
+                "nine images",
+                Enumerable.Range(0, 9)
+                    .Select(i => new SessionImage
+                    {
+                        MimeType = "image/png",
+                        DataBase64 = Convert.ToBase64String(PngTestImage.CreateRgb(4 + i, 4)),
+                    })
+                    .ToList());
+        }
+
+        static int CountOccurrences(string text, string needle)
+        {
+            var count = 0;
+            var position = 0;
+            while ((position = text.IndexOf(needle, position, StringComparison.Ordinal)) >= 0)
+            {
+                count++;
+                position += needle.Length;
+            }
+
+            return count;
+        }
+
+        await h.SendAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 3,
+            method = "session/load",
+            @params = new { sessionId = id, cwd = h.WorkDirectory, mcpServers = Array.Empty<object>() },
+        }));
+        using (var load = await h.ReadUntilIdAsync(3))
+        {
+            Assert.False(load.RootElement.TryGetProperty("error", out _));
+        }
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok-1"));
+        await h.SendAsync(PromptJson(4, id, "go"));
+        Assert.Equal("ok-1", (await h.ReadPromptResultAsync(4)).Text);
+        Assert.Equal(6, CountOccurrences(h.ModelServer.Requests[0].Body, "data:image/png;base64,"));
+        Assert.Contains("3 image(s) omitted to fit the request limit", h.ModelServer.Requests[0].Body, StringComparison.Ordinal);
+        Assert.Contains("remaining images kept in original order", h.ModelServer.Requests[0].Body, StringComparison.Ordinal);
+
+        var log = SessionLogPath(h, id);
+        var reductions = ReadLogEntries(log).Where(e => e.Type == "reduction").ToList();
+        var entry = Assert.Single(reductions);
+        Assert.Equal("images", entry.Root.GetProperty("kind").GetString());
+        Assert.Single(entry.Root.GetProperty("targetEventIds").EnumerateArray(), target => !string.IsNullOrEmpty(target.GetString()));
+        Assert.Equal(
+            ["image:0", "image:1", "image:2"],
+            entry.Root.GetProperty("dropPartKinds").EnumerateArray().Select(e => e.GetString()!).ToArray());
+
+        // Reload the same session: the persisted partial reduction replays and no second eviction happens.
+        await h.SendAsync($$$"""{"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":{{{JsonSerializer.Serialize(id)}}}}}""");
+        using (var close = await h.ReadUntilIdAsync(5))
+        {
+            Assert.False(close.RootElement.TryGetProperty("error", out _));
+        }
+
+        await h.SendAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 6,
+            method = "session/load",
+            @params = new { sessionId = id, cwd = h.WorkDirectory, mcpServers = Array.Empty<object>() },
+        }));
+        using (var reload = await h.ReadUntilIdAsync(6))
+        {
+            Assert.False(reload.RootElement.TryGetProperty("error", out _));
+        }
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok-2"));
+        await h.SendAsync(PromptJson(7, id, "again"));
+        Assert.Equal("ok-2", (await h.ReadPromptResultAsync(7)).Text);
+        Assert.Equal(6, CountOccurrences(h.ModelServer.Requests[1].Body, "data:image/png;base64,"));
+        Assert.Single(ReadLogEntries(log), e => e.Type == "reduction");
+    }
+
+    [Fact]
     public async Task UsageAnchor_PureAppend_UsesProviderUsageAnchor()
     {
         await using var h = await RealAcpHarness.StartAsync();
@@ -259,6 +380,43 @@ public sealed class ContextGuardsTests
             .ToList();
         Assert.NotEmpty(usage);
         Assert.Equal(expected, usage[0]);
+    }
+
+    [Fact]
+    public async Task SetModel_SendsUsageSnapshot_WithNewContextWindow()
+    {
+        var config = TwoModelConfig.Replace(
+            "\"name\": \"Fake B\", \"contextWindow\": 200000",
+            "\"name\": \"Fake B\", \"contextWindow\": 100000",
+            StringComparison.Ordinal);
+        Assert.Contains("100000", config, StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var sizes = new List<long>();
+        await h.SendAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 30,
+            method = "session/set_model",
+            @params = new { sessionId = sid, modelId = "fake/b" },
+        }));
+        using (var response = await h.ReadUntilIdAsync(30, frame =>
+        {
+            if (frame.TryGetProperty("method", out var method) &&
+                method.GetString() == "session/update" &&
+                frame.GetProperty("params").GetProperty("update") is { } update &&
+                update.TryGetProperty("sessionUpdate", out var kind) &&
+                kind.GetString() == "usage_update")
+            {
+                sizes.Add(update.GetProperty("size").GetInt64());
+            }
+        }))
+        {
+            Assert.Equal("fake/b", response.RootElement.GetProperty("result").GetProperty("modelId").GetString());
+        }
+
+        Assert.Contains(100000L, sizes);
     }
 
     [Fact]

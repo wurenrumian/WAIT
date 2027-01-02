@@ -201,6 +201,28 @@ public sealed class ManagedSearchEngineTests
     }
 
     [Fact]
+    public void Glob_OrderIsOrdinalAcrossDirectoryBoundaries_AndMaxResultsStopsEarly()
+    {
+        using var temp = new TempDirectory("w8-search-order-");
+        WriteFile(temp.Root, "a-b.cs", "x\n");
+        WriteFile(temp.Root, "a.cs", "x\n");
+        WriteFile(temp.Root, "a/b.cs", "x\n");
+        WriteFile(temp.Root, "a0/c.cs", "x\n");
+        WriteFile(temp.Root, "aa.txt", "x\n");
+
+        var engine = new ManagedSearchEngine();
+
+        // Ordinal order compares the full relative path, not per-directory listings:
+        // '-' (45) < '.' (46) < '/' (47) < '0' (48).
+        Assert.Equal(
+            new[] { "a-b.cs", "a.cs", "a/b.cs", "a0/c.cs" },
+            engine.Glob(temp.Root, "*.cs"));
+        Assert.Equal(
+            new[] { "a-b.cs", "a.cs" },
+            engine.Glob(temp.Root, "*.cs", maxResults: 2));
+    }
+
+    [Fact]
     public void Glob_IncludeHidden_IncludesDotEntriesButStillExcludesVcsDirectories()
     {
         using var temp = new TempDirectory("w8-hidden-");

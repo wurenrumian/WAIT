@@ -21,10 +21,13 @@
 |---|---|---|
 | `images.noAutoResize` | false | 自动缩放 |
 | 缩放阈值 | >1568 px 或 >500 KiB | 按 1568 长边等比缩放，编码后 ≤500 KiB（JPEG/WebP，按模型能力） |
-| `images.evictionStep` | 0.25 | 超 provider 图片数上限时按 25% 步进淘汰最旧图片（避免每来一张就破坏 prompt cache）；0 = 只丢超出数 |
+| `images.evictionStep` | 0.25 | 超 provider 图片数上限时按 25% 步进**按张**淘汰最旧附件（避免每来一张就破坏 prompt cache）；默认上限 8、步长 25% 时单条 9 图保留最近 6 张；0 = 只丢超出数 |
 | `images.blockImages` | false | true 时从不发图给模型 |
+| `models.<id>.vision: false` | 未声明 | 显式不支持图片：仅在发送视图把图片替换为 `[image omitted: model does not support images]`，不删原始附件、不触发图片逐出；未声明仍按原样发送 |
 | 文本模型图片描述（原 `images.describeForTextModels`） | — | 未实现（无配置键）；v1 可选 |
 | `read image?q=` | — | 走 vision 角色（v1 可选） |
+
+图片逐出以 **原始消息 ID + 原始附件序号** 定位（reduction `dropPartKinds: ["image:<n>"]`，`n` 为该消息图片附件 0-based 序号），同一 blob 多次出现按附件位置区分，序号不随已删减视图重编号；旧的整消息 `image`/`images` 淘汰条目仍按整条解释。当前输入本身超限时按最近策略保留，淘汰较早回合优先；发生逐出时在当次请求视图追加 `[image note: N image(s) omitted to fit the request limit; remaining images kept in original order]` 明示省略数与保留顺序（不改写会话存储）。
 
 实现：图片存盘为压缩 blob，发送时逐张解码（1568² RGBA ≈ 10 MB/张峰值，一次一张）。Windows 用 WIC。
 
@@ -40,7 +43,9 @@
 
 逐轮后缀守卫与 usage 锚定（T-0025）：
 
-- **usage 锚定估算**：每个模型请求记录 provider usage 的输入侧（`input + cacheRead + cacheWrite`，不含 output）和该请求视图最后一条消息的锚点。纯追加时 `estimate = anchor + estimate(锚点之后新增消息) + (system/tools 变化)`；compaction/reduction/图片逐出/模型切换使锚点失效，回退 `TokenEstimator.EstimateMessages(view, system) + tools`。`usage_update`、自动压缩阈值、预摘要与 idle compaction 共用同一估算。
+- **usage 归一化**：`UsageEvent.InputTokens` 在协议边界归一化为**输入总数（已含缓存）**：OpenAI Completions/Responses 的 `prompt_tokens`/`input_tokens` 本身含缓存；Anthropic 的 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` 合并为总数；Google `promptTokenCount` 已含缓存。`CacheReadTokens`/`CacheWriteTokens` 只作明细，不再二次相加；`SessionUsage.TotalTokens = input + output`（例：输入 10 含缓存 3 → total 15；非缓存 7 + 读 3 + 写 2 → 归一化 input 12、total 17）。旧 JSONL 保留历史数字不重写。
+- **usage 锚定估算**：每个模型请求记录归一化输入总数（不含 output）和该请求视图最后一条消息的锚点；返回后的输出作为本轮新追加消息计入增量，后续增量不重复计算同一段输出。纯追加时 `estimate = anchor + estimate(锚点之后新增消息) + (system/tools 变化)`；compaction/reduction/图片逐出/模型切换使锚点失效，回退 `TokenEstimator.EstimateMessages(view, system) + tools`。`usage_update`、`/context`、自动压缩阈值、预摘要与 idle compaction 共用同一估算；实时 `usage_update` 用归一化 `input + output`，无实报时退回估算。
+- **流完整性**：SSE 正常结束只有在协议终止信号出现时才算完成——Completions 需 `finish_reason`（`[DONE]` 后可能还有 usage 尾帧，需保留）、Responses 需 `response.completed`/`response.incomplete`、Anthropic 需 `message_delta`/`message_stop`、Google 需 `finishReason`。普通 EOF 无终止信号视为不完整流并报错，不伪造成功、不执行截断/不完整工具参数；`max_tokens` 截断时的 tool call 不执行。流已展示的文本/thinking 会以 `aborted` assistant 记录，避免重载后重复补写。等待预算区分响应头（provider timeout）与首事件（5 分钟）/流空闲（2 分钟，内部常量）；每次上游 read 单独计时，宿主写入耗时不计入空闲，用户取消优先。内部明细见 `ProviderStreamTimeoutStream.cs` 与 `SseProviderClientBaseTests`。
 - **缓存后缀守卫**：比较当前视图与上次请求视图的消息指纹公共前缀；纯追加且上下文未变时跳过自动 reduction（保护 prompt cache）；仅在前缀被改写、compaction/reduction/图片逐出/模型切换后允许。自动 reduction 需预计节省 ≥ 8000 tokens（`CacheAwareGate.MinReductionSavingTokens`，可由 `context.reduction.minSavingTokens` 覆盖），且上一次自动 reduction 节省不足 8000 时不连续空转；缓存 TTL 默认 5 分钟（`context.reduction.cacheTtlSeconds`）；用户显式 `/shake` 不受限。
 - **空闲 30min flush**：`TimeProvider` 可注入；空闲且无活跃 turn 满 30 分钟清理 pre-summary 缓存、丢弃 usage 锚点与上次请求指纹，下一次 turn 重新计算估算（后台 ticker 与下一轮入口惰性触发，重复 tick 只触发一次）。
 

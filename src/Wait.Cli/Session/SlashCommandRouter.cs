@@ -34,12 +34,24 @@ public sealed class SlashCommandRouter
         if (commandLine == "/model" || commandLine.StartsWith("/model ", StringComparison.Ordinal))
         {
             var arg = commandLine.Length > 6 ? commandLine[6..].Trim() : string.Empty;
-            var reply = string.IsNullOrEmpty(arg)
-                ? $"Current model: {ctx.CurrentModelId()}"
-                : ctx.TryApplyModel(arg)
-                    ? ctx.Dialect.FormatModelSetReply(ctx.CurrentModelId())
-                    : ctx.Dialect.FormatUnknownModelReply(arg);
-            await ctx.SendTextAsync(reply, ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(arg))
+            {
+                await ctx.SendTextAsync($"Current model: {ctx.CurrentModelId()}", ct).ConfigureAwait(false);
+                return true;
+            }
+
+            if (ctx.TryApplyModel(arg))
+            {
+                await ctx.SendTextAsync(ctx.Dialect.FormatModelSetReply(ctx.CurrentModelId()), ct).ConfigureAwait(false);
+                // Reasoning effort options and the context window may differ per model.
+                await ctx.SendConfigOptionsAsync(ct).ConfigureAwait(false);
+                await ctx.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await ctx.SendTextAsync(ctx.Dialect.FormatUnknownModelReply(arg), ct).ConfigureAwait(false);
+            }
+
             return true;
         }
 
@@ -139,4 +151,7 @@ public sealed class SlashCommandContext
     public required Func<bool, CancellationToken, Task> SendUsageUpdateAsync { get; init; }
     public required Func<string, CancellationToken, Task> SendTextAsync { get; init; }
     public required Func<string?, CancellationToken, Task<string?>> CompactAsync { get; init; }
+
+    /// <summary>Pushes the model's configOptions (e.g. effort) after a local /model switch.</summary>
+    public Func<CancellationToken, Task> SendConfigOptionsAsync { get; init; } = static _ => Task.CompletedTask;
 }

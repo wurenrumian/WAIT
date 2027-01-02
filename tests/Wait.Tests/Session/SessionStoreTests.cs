@@ -628,4 +628,32 @@ public sealed class SessionStoreTests : IDisposable
             reopened.Entries.Select(EntryText).ToArray(),
             reopenedAgain.Entries.Select(EntryText).ToArray());
     }
+
+    [Fact]
+    public void Seal_AppendsSingleExitAndRejectsLaterWrites()
+    {
+        var cwd = CreateCwd("sealed");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        using var store = SessionStore.Create(sessionsRoot, cwd, sessionId: "s-sealed", model: "fake/model");
+        store.AppendUserMessage("hello");
+
+        Assert.True(store.Seal("normal", "normal", ["call_1"], out var error));
+        Assert.Equal(string.Empty, error);
+
+        // Every append entry point is rejected after sealing.
+        Assert.Equal(string.Empty, store.AppendUserMessage("late message"));
+        Assert.Equal(string.Empty, store.AppendTitleChange("late title"));
+        Assert.Equal(string.Empty, store.AppendToolResult("call_1", "shell", "late result", false));
+        Assert.False(store.Seal("normal", "normal", null, out var secondError));
+        Assert.NotEqual(string.Empty, secondError);
+
+        using var reopened = SessionStore.Open(sessionsRoot, "s-sealed");
+        Assert.NotNull(reopened);
+        Assert.Equal(2, reopened!.Entries.Count);
+        var exit = Assert.Single(reopened.Entries, e => e.Type == SessionEventTypes.SessionExit);
+        Assert.Equal("normal", exit.Reason);
+        Assert.Equal("normal", exit.Kind);
+        Assert.Equal(["call_1"], exit.PendingToolCalls!);
+        Assert.Equal(exit.Id, reopened.Entries[^1].Id);
+    }
 }

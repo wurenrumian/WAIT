@@ -32,9 +32,15 @@ public static partial class ConfigLoader
                 ["name"] = m.Name,
                 ["contextWindow"] = m.ContextWindow,
                 ["maxOutput"] = m.MaxTokens,
-                ["vision"] = m.Vision,
-                ["reasoning"] = m.Reasoning,
             };
+            if (m.Vision)
+            {
+                // Compat only knows positively-detected vision; omitting false preserves
+                // "undeclared" so WAIT does not hard-disable images for unknown models.
+                node["vision"] = true;
+            }
+
+            node["reasoning"] = m.Reasoning;
             if (m.ThinkingEfforts.Count > 0 || m.Reasoning)
             {
                 var thinking = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -207,14 +213,21 @@ public static partial class ConfigLoader
         List<string> warnings,
         string? home)
     {
-        if (!TryGetKey(layer.Tree, "permissions", out var key) || layer.Tree[key] is not List<object?> raw)
+        if (!TryGetKey(layer.Tree, "permissions", out var key) || layer.Tree[key] is null)
         {
             return;
         }
 
-        var list = InterpolateValue(raw, options, warnings) as List<object?> ?? raw;
-        foreach (var item in list)
+        if (layer.Tree[key] is not List<object?> raw)
         {
+            AddWarning(warnings, $"invalid permissions in {layer.Path}: expected an array of rules");
+            return;
+        }
+
+        var list = InterpolateValue(raw, options, warnings) as List<object?> ?? raw;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var item = list[i];
             if (item is not Dictionary<string, object?> ruleMap)
             {
                 AddWarning(warnings, $"invalid permission rule in {layer.Path}: expected an object");
@@ -224,6 +237,7 @@ public static partial class ConfigLoader
             var action = GetStringValue(ruleMap, "action") ?? string.Empty;
             var resource = GetStringValue(ruleMap, "resource") ?? string.Empty;
             var effect = GetStringValue(ruleMap, "effect") ?? "ask";
+            ValidatePermissionRule(action, resource, effect, $"{layer.Path} (permissions[{i}])", warnings);
 
             output.Add(new PermissionRuleConfig
             {
@@ -232,6 +246,158 @@ public static partial class ConfigLoader
                 Effect = effect,
             });
         }
+    }
+
+    // ------------------------------------------------------------------ policies assembly
+
+    /// <summary>
+    /// Policies evaluate with reversed layer precedence: broader/higher authority wins, so project
+    /// policies come first (lowest), then user, explicit overlay, and managed (highest). Within
+    /// the project layer the applied-file order already puts near .wait files first and outer
+    /// direct files last, so outer direct policies override inner/direct/.wait ones.
+    /// </summary>
+    private static List<PolicyRuleConfig> BuildOrderedPolicies(
+        List<AppliedLayer> applied,
+        ConfigLoadOptions options,
+        List<string> warnings)
+    {
+        var home = ResolveHome(options);
+        var rules = new List<PolicyRuleConfig>();
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "project")
+            {
+                AddLayerPolicyRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "user")
+            {
+                AddLayerPolicyRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "overlay")
+            {
+                AddLayerPolicyRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        foreach (var layer in applied)
+        {
+            if (layer.Layer == "managed")
+            {
+                AddLayerPolicyRules(rules, layer, options, warnings, home);
+            }
+        }
+
+        return rules;
+    }
+
+    private static void AddLayerPolicyRules(
+        List<PolicyRuleConfig> output,
+        AppliedLayer layer,
+        ConfigLoadOptions options,
+        List<string> warnings,
+        string? home)
+    {
+        if (!TryGetKey(layer.Tree, "policies", out var key) || layer.Tree[key] is null)
+        {
+            return;
+        }
+
+        if (layer.Tree[key] is not List<object?> raw)
+        {
+            AddWarning(warnings, $"invalid policies in {layer.Path}: expected an array of rules");
+            return;
+        }
+
+        var list = InterpolateValue(raw, options, warnings) as List<object?> ?? raw;
+        for (var i = 0; i < list.Count; i++)
+        {
+            var item = list[i];
+            if (item is not Dictionary<string, object?> ruleMap)
+            {
+                AddWarning(warnings, $"invalid policy rule in {layer.Path}: expected an object");
+                continue;
+            }
+
+            var action = GetStringValue(ruleMap, "action") ?? string.Empty;
+            var resource = GetStringValue(ruleMap, "resource") ?? string.Empty;
+            var effect = GetStringValue(ruleMap, "effect") ?? string.Empty;
+            if (!ValidatePolicyRule(action, resource, effect, $"{layer.Path} (policies[{i}])", warnings))
+            {
+                continue;
+            }
+
+            output.Add(new PolicyRuleConfig
+            {
+                Action = action.Trim().ToLowerInvariant(),
+                Resource = ExpandPolicyResource(action.Trim(), resource, home),
+                Effect = effect.Trim().ToLowerInvariant(),
+            });
+        }
+    }
+
+    private static bool ValidatePolicyRule(
+        string action,
+        string resource,
+        string effect,
+        string where,
+        List<string> warnings)
+    {
+        var valid = true;
+        if (!string.Equals(action.Trim(), "tool.use", StringComparison.OrdinalIgnoreCase))
+        {
+            AddWarning(
+                warnings,
+                string.IsNullOrWhiteSpace(action)
+                    ? $"invalid policy rule missing action in {where}"
+                    : $"unsupported policy action '{action.Trim()}' in {where} (only tool.use is supported; rule ignored)");
+            valid = false;
+        }
+
+        if (string.IsNullOrWhiteSpace(resource))
+        {
+            AddWarning(warnings, $"invalid policy rule missing resource in {where}");
+            valid = false;
+        }
+
+        var normalizedEffect = effect.Trim().ToLowerInvariant();
+        if (normalizedEffect is not ("allow" or "deny"))
+        {
+            AddWarning(warnings, $"invalid policy effect '{effect}' in {where} (expected allow or deny)");
+            valid = false;
+        }
+
+        return valid;
+    }
+
+    private static string ExpandPolicyResource(string action, string resource, string? home)
+    {
+        if (!string.Equals(action, "tool.use", StringComparison.OrdinalIgnoreCase))
+        {
+            return resource;
+        }
+
+        var normalized = resource.Contains('\\') ? resource.Replace('\\', '/') : resource;
+        if (normalized.Length == 0 || normalized == "*" || normalized.EndsWith(":*", StringComparison.Ordinal))
+        {
+            return normalized;
+        }
+
+        var colon = normalized.IndexOf(':');
+        if (colon <= 0)
+        {
+            return normalized;
+        }
+
+        var permissionAction = normalized[..colon];
+        return permissionAction + ":" + PermissionEngine.ExpandHome(permissionAction, normalized[(colon + 1)..], home);
     }
 
     // ------------------------------------------------------------------ env
@@ -481,7 +647,11 @@ public static partial class ConfigLoader
         public long? TimeoutMs;
     }
 
-    private static ModelCatalog BuildCatalog(WaitConfig cfg, AgentConfig? activeAgent, OmpCompatSnapshot compat)
+    private static ModelCatalog BuildCatalog(
+        WaitConfig cfg,
+        AgentConfig? activeAgent,
+        OmpCompatSnapshot compat,
+        List<string> warnings)
     {
         var providerAccs = new Dictionary<string, ProviderAcc>(StringComparer.OrdinalIgnoreCase);
         var providerOrder = new List<string>();
@@ -577,7 +747,7 @@ public static partial class ConfigLoader
                 Name: string.IsNullOrWhiteSpace(mc.Name) ? id : mc.Name!,
                 ContextWindow: contextWindow is > 0 ? contextWindow.Value : 200000,
                 MaxOutput: maxOutput is > 0 ? maxOutput.Value : 8192,
-                Vision: mc.Vision ?? false,
+                Vision: mc.Vision,
                 Reasoning: reasoning,
                 ThinkingEfforts: efforts,
                 ToolCall: mc.ToolCall ?? true,
@@ -593,6 +763,14 @@ public static partial class ConfigLoader
             var matched = models.FirstOrDefault(m => m.Id.Equals(candidate, StringComparison.OrdinalIgnoreCase))
                 ?? models.FirstOrDefault(m => m.Id.EndsWith("/" + candidate, StringComparison.OrdinalIgnoreCase));
             defaultModelId = matched?.Id;
+            if (matched is null)
+            {
+                var available = models.Count == 0
+                    ? "no models configured"
+                    : "configured: " + string.Join(", ", models.Take(5).Select(m => m.Id)) +
+                      (models.Count > 5 ? ", …" : string.Empty);
+                AddWarning(warnings, $"model '{candidate}' does not match any configured model ({available})");
+            }
         }
 
         return new ModelCatalog

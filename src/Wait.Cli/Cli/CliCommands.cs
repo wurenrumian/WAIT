@@ -18,8 +18,9 @@ public static class CliHelp
     {
         output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
         output.WriteLine("Usage:");
-        output.WriteLine("  w8 acp [--trace-file <path>] [--trace-stderr]");
-        output.WriteLine("  w8 config dump [--json] | config schema");
+        output.WriteLine("  w8 acp [--config <path>] [--untrusted-project] [--trace-file <path>] [--trace-stderr]");
+        output.WriteLine("  w8 config dump [--json] [--config <path>] [--cwd <path>]");
+        output.WriteLine("  w8 config schema");
         output.WriteLine("  w8 doctor");
         output.WriteLine("  w8 memory [--json]");
         output.WriteLine("  w8 bench [all|idle|text|images|codemode] [--json] [--quick]");

@@ -8,7 +8,12 @@ internal interface IProviderStreamSession
 {
     void ProcessSseEvent(SseEvent sse, JsonElement root, List<ModelStreamEvent> events);
 
-    void Complete(List<ModelStreamEvent> events);
+    /// <summary>
+    /// Called when the transport ended cleanly (EOF or explicit <c>[DONE]</c>). Must emit protocol
+    /// completion events only when this protocol's own terminal signal was observed, otherwise
+    /// throw <see cref="ProviderRequestException"/> so a truncated stream is never treated as success.
+    /// </summary>
+    void Complete(List<ModelStreamEvent> events, bool sawDoneMarker);
 }
 
 /// <summary>
@@ -52,10 +57,15 @@ internal abstract class SseProviderClientBase(HttpClient http, TimeProvider time
             (req, content) => ApplyAuth(req, content, apiKey),
             _time,
             ct).ConfigureAwait(false);
-        await using var stream = await ProviderTransport.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
+        var stream = await ProviderTransport.OpenSseStreamAsync(response, ct).ConfigureAwait(false);
+        await using var timedStream = new ProviderStreamTimeoutStream(
+            stream,
+            _time,
+            ProviderStreamTimeouts.FirstEvent,
+            ProviderStreamTimeouts.Idle);
 
         var providerLabel = ProviderAuth.ProviderLabel(request);
-        var reader = new SseReader(stream);
+        var reader = new SseReader(timedStream);
         var session = CreateSession();
         var events = new List<ModelStreamEvent>(4);
 
@@ -75,6 +85,7 @@ internal abstract class SseProviderClientBase(HttpClient http, TimeProvider time
             }
 
             session.ProcessSseEvent(sse, root, events);
+            timedStream.MarkFirstEvent();
             foreach (var ev in events)
             {
                 yield return ev;
@@ -83,7 +94,7 @@ internal abstract class SseProviderClientBase(HttpClient http, TimeProvider time
             events.Clear();
         }
 
-        session.Complete(events);
+        session.Complete(events, reader.SawDoneMarker);
         foreach (var ev in events)
         {
             yield return ev;

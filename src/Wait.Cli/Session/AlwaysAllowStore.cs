@@ -5,50 +5,76 @@ using Wait.Cli.Transport;
 
 namespace Wait.Cli.Session;
 
-/// <summary>One persisted ACP <c>allow_always</c> decision.</summary>
-public sealed record AlwaysAllowEntry(string Action, string Tool);
+/// <summary>One persisted ACP <c>allow_always</c> decision scoped to a workspace.</summary>
+public sealed record AlwaysAllowEntry(string Workspace, string Action, string Tool);
 
-/// <summary>On-disk shape of <c>&lt;project&gt;/.wait/always-allow.json</c>.</summary>
+/// <summary>On-disk shape of the user-side approvals store (<c>~/.config/wait/always-allow.json</c>).</summary>
 public sealed record AlwaysAllowFile(int Version, List<AlwaysAllowEntry> Entries);
 
 /// <summary>
-/// Project-scoped persistence for ACP <c>allow_always</c>: one
-/// <c>.wait/always-allow.json</c> next to the project config, keyed like the session cache
-/// (action + tool name). Loading tolerates missing/malformed files; saving merges with the
-/// entries already on disk so two sessions writing concurrently cannot drop each other's grants.
-/// IO failures never block tool approval.
+/// User-scoped persistence for ACP <c>allow_always</c>. Grants live in the user's config directory
+/// (never inside the project) and are keyed by normalized workspace + action + tool name. Loading
+/// tolerates missing/malformed files; saving merges with entries already on disk so concurrent
+/// sessions and other workspaces are preserved. IO failures never block tool approval.
 /// </summary>
 public sealed class AlwaysAllowStore
 {
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 
-    public static readonly AlwaysAllowStore None = new(cwd: null, fileStore: null, trace: null);
+    public static readonly AlwaysAllowStore None = new(workspace: null, path: null, fileStore: null, trace: null);
+
+    private static readonly StringComparer WorkspaceComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
 
     private readonly string? _path;
+    private readonly string? _workspace;
     private readonly IAtomicFileStore? _fileStore;
     private readonly TraceLogger? _trace;
 
-    public AlwaysAllowStore(string? cwd, IAtomicFileStore? fileStore, TraceLogger? trace)
+    public AlwaysAllowStore(string? workspace, string? path, IAtomicFileStore? fileStore, TraceLogger? trace)
     {
-        _path = string.IsNullOrWhiteSpace(cwd)
-            ? null
-            : Path.Combine(cwd, ".wait", "always-allow.json");
+        _path = string.IsNullOrWhiteSpace(path) ? null : path;
+        _workspace = NormalizeWorkspace(workspace);
         _fileStore = fileStore;
         _trace = trace;
     }
 
     public string? FilePath => _path;
 
+    public string? Workspace => _workspace;
+
+    /// <summary>Default user-side approvals file: <c>&lt;home&gt;/.config/wait/always-allow.json</c>.</summary>
+    public static string ResolveDefaultPath(string? userHome = null)
+    {
+        var home = string.IsNullOrWhiteSpace(userHome)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : userHome;
+        if (string.IsNullOrWhiteSpace(home))
+        {
+            home = Environment.GetEnvironmentVariable("HOME")
+                ?? Environment.GetEnvironmentVariable("USERPROFILE")
+                ?? ".";
+        }
+
+        return Path.Combine(home, ".config", "wait", "always-allow.json");
+    }
+
     public HashSet<string> Load()
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        if (_path is null)
+        if (_path is null || _workspace is null)
         {
             return keys;
         }
 
         foreach (var entry in ReadEntries(_path))
         {
+            if (!WorkspaceComparer.Equals(entry.Workspace, _workspace))
+            {
+                continue;
+            }
+
             keys.Add(PermissionCoordinator.CacheKey(entry.Action, entry.Tool));
         }
 
@@ -57,7 +83,7 @@ public sealed class AlwaysAllowStore
 
     public void Save(string action, string tool)
     {
-        if (_path is null || string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(tool))
+        if (_path is null || _workspace is null || string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(tool))
         {
             return;
         }
@@ -66,11 +92,18 @@ public sealed class AlwaysAllowStore
         {
             var entries = ReadEntries(_path);
             entries.RemoveAll(e =>
+                WorkspaceComparer.Equals(e.Workspace, _workspace) &&
                 e.Action.Equals(action, StringComparison.Ordinal) &&
                 e.Tool.Equals(tool, StringComparison.Ordinal));
-            entries.Add(new AlwaysAllowEntry(action, tool));
+            entries.Add(new AlwaysAllowEntry(_workspace, action, tool));
             entries.Sort(static (a, b) =>
             {
+                var workspaceOrder = StringComparer.OrdinalIgnoreCase.Compare(a.Workspace, b.Workspace);
+                if (workspaceOrder != 0)
+                {
+                    return workspaceOrder;
+                }
+
                 var actionOrder = StringComparer.Ordinal.Compare(a.Action, b.Action);
                 return actionOrder != 0 ? actionOrder : StringComparer.Ordinal.Compare(a.Tool, b.Tool);
             });
@@ -99,6 +132,23 @@ public sealed class AlwaysAllowStore
         }
     }
 
+    private static string? NormalizeWorkspace(string? workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return workspace.Trim();
+        }
+    }
+
     private List<AlwaysAllowEntry> ReadEntries(string path)
     {
         var entries = new List<AlwaysAllowEntry>();
@@ -119,13 +169,20 @@ public sealed class AlwaysAllowStore
             foreach (var entry in file.Entries)
             {
                 if (entry is null ||
+                    string.IsNullOrWhiteSpace(entry.Workspace) ||
                     string.IsNullOrWhiteSpace(entry.Action) ||
                     string.IsNullOrWhiteSpace(entry.Tool))
                 {
                     continue;
                 }
 
-                entries.Add(entry);
+                var workspace = NormalizeWorkspace(entry.Workspace);
+                if (workspace is null)
+                {
+                    continue;
+                }
+
+                entries.Add(new AlwaysAllowEntry(workspace, entry.Action, entry.Tool));
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

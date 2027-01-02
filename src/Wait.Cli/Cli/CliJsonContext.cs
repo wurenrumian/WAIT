@@ -151,6 +151,7 @@ public sealed partial class CliJsonContext : JsonSerializerContext
     WriteIndented = true)]
 [JsonSerializable(typeof(SessionListReportDto))]
 [JsonSerializable(typeof(SessionShowData))]
+[JsonSerializable(typeof(ToolCallStats))]
 [JsonSerializable(typeof(SessionExportData))]
 [JsonSerializable(typeof(SessionCheckReportDto))]
 [JsonSerializable(typeof(SessionSearchReportDto))]

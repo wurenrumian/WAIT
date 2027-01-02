@@ -13,10 +13,12 @@ public sealed class FakeModelServer : IAsyncDisposable
 {
     public sealed record RecordedRequest(string Method, string Path, string Body);
 
+    private sealed record SseScript(string[] Chunks, Action<int>? AfterChunk = null);
+
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _acceptLoop;
-    private readonly Queue<string> _queuedSse = new();
+    private readonly Queue<SseScript> _queuedSse = new();
     private readonly Lock _gate = new();
 
     public int Port { get; }
@@ -35,7 +37,21 @@ public sealed class FakeModelServer : IAsyncDisposable
     {
         lock (_gate)
         {
-            _queuedSse.Enqueue(sseBody);
+            _queuedSse.Enqueue(new SseScript([sseBody]));
+        }
+    }
+
+    /// <summary>
+    /// Enqueues an SSE response delivered as separate flushed chunks. <paramref name="afterChunk"/>
+    /// runs after chunk <c>i</c> is flushed, letting a test advance a manual TimeProvider between
+    /// streamed deltas without real sleeps.
+    /// </summary>
+    public void EnqueueSseChunks(string[] chunks, Action<int>? afterChunk = null)
+    {
+        ArgumentNullException.ThrowIfNull(chunks);
+        lock (_gate)
+        {
+            _queuedSse.Enqueue(new SseScript(chunks, afterChunk));
         }
     }
 
@@ -178,26 +194,38 @@ public sealed class FakeModelServer : IAsyncDisposable
 
                 if (method == "POST" && path.EndsWith("/chat/completions", StringComparison.Ordinal))
                 {
-                    string sse;
+                    SseScript script;
                     lock (_gate)
                     {
-                        sse = _queuedSse.Count > 0 ? _queuedSse.Dequeue() : TextResponse("");
+                        script = _queuedSse.Count > 0 ? _queuedSse.Dequeue() : new SseScript([TextResponse("")]);
                     }
 
                     const string placeholder = "\"prompt_tokens\":-1";
-                    if (sse.Contains(placeholder, StringComparison.Ordinal))
+                    var payloads = new byte[script.Chunks.Length][];
+                    var totalLength = 0;
+                    for (var i = 0; i < script.Chunks.Length; i++)
                     {
-                        // Approximate real provider usage from the request body (ascii ≈ 4 chars/token).
-                        var approx = Math.Max(1, body.Length / 4);
-                        sse = sse.Replace(placeholder, $"\"prompt_tokens\":{approx}", StringComparison.Ordinal);
+                        var chunk = script.Chunks[i];
+                        if (chunk.Contains(placeholder, StringComparison.Ordinal))
+                        {
+                            // Approximate real provider usage from the request body (ascii ≈ 4 chars/token).
+                            var approx = Math.Max(1, body.Length / 4);
+                            chunk = chunk.Replace(placeholder, $"\"prompt_tokens\":{approx}", StringComparison.Ordinal);
+                        }
+
+                        payloads[i] = Encoding.UTF8.GetBytes(chunk);
+                        totalLength += payloads[i].Length;
                     }
 
-                    var payload = Encoding.UTF8.GetBytes(sse);
                     var header = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {totalLength}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(header).ConfigureAwait(false);
-                    await stream.WriteAsync(payload).ConfigureAwait(false);
-                    await stream.FlushAsync().ConfigureAwait(false);
+                    for (var i = 0; i < payloads.Length; i++)
+                    {
+                        await stream.WriteAsync(payloads[i]).ConfigureAwait(false);
+                        await stream.FlushAsync().ConfigureAwait(false);
+                        script.AfterChunk?.Invoke(i);
+                    }
                 }
                 else
                 {

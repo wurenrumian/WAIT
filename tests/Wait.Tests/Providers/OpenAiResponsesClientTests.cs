@@ -161,7 +161,7 @@ public sealed class OpenAiResponsesClientTests
     [Fact]
     public async Task UserImages_AreSentAsInputImageArray()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-responses"));
         using var router = new ModelRouter(handler);
         var request = ProviderFixtures.Request(
             "openai-responses",
@@ -176,6 +176,22 @@ public sealed class OpenAiResponsesClientTests
         Assert.Equal("input_text", content[0].GetProperty("type").GetString());
         Assert.Equal("input_image", content[1].GetProperty("type").GetString());
         Assert.Equal("data:image/png;base64,AQID", content[1].GetProperty("image_url").GetString());
+    }
+
+    [Fact]
+    public async Task StreamWithoutCompletedEvent_ThrowsInsteadOfCompleting()
+    {
+        var sse = TestHttp.SseData("{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "openai-responses",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("openai-responses", auth: null, apiKey: "sk-test"));
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(
+            async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
+        Assert.Contains("response.completed", ex.Message);
     }
 
     [Fact]
@@ -226,7 +242,7 @@ public sealed class OpenAiResponsesClientTests
     [Fact]
     public async Task ToolResult_ErrorAndImages_AreSentInFunctionCallOutput()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-responses"));
         using var router = new ModelRouter(handler);
         var messages = new List<ChatMessage>
         {

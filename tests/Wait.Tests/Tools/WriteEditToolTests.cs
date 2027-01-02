@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using Wait.Cli.Tools;
 using Xunit;
 
 namespace Wait.Tests.Tools;
@@ -220,6 +222,153 @@ public sealed class WriteEditToolTests
 
         Assert.False(result.IsError);
         Assert.Equal("keep\nbar\nbar\n", await File.ReadAllTextAsync(full));
+    }
+
+    private static ToolInvocation PlannedInvocation(ToolHarness h, JsonElement args, IToolPlan plan) => new()
+    {
+        CallId = "call-plan",
+        Arguments = args,
+        SessionId = "session-1",
+        Cwd = h.Cwd,
+        LogsDirectory = h.LogsDirectory,
+        Plan = plan,
+    };
+
+    [Fact]
+    public async Task Edit_PreservesEncodingBomAndNewlineConventions()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("encoded.txt");
+
+        // UTF-8 without BOM, CRLF, no trailing newline.
+        await File.WriteAllBytesAsync(full, Encoding.UTF8.GetBytes("line1\r\nfoo"));
+        var utf8 = await h.RunAsync("edit", h.Args(("path", "encoded.txt"), ("oldString", "foo"), ("newString", "bar")));
+        Assert.False(utf8.IsError, utf8.Output);
+        Assert.Equal(Encoding.UTF8.GetBytes("line1\r\nbar"), await File.ReadAllBytesAsync(full));
+
+        // UTF-8 with BOM keeps the BOM.
+        var bom = new byte[] { 0xEF, 0xBB, 0xBF };
+        await File.WriteAllBytesAsync(full, bom.Concat(Encoding.UTF8.GetBytes("a\r\nfoo\r\n")).ToArray());
+        var withBom = await h.RunAsync("edit", h.Args(("path", "encoded.txt"), ("oldString", "foo"), ("newString", "bar")));
+        Assert.False(withBom.IsError, withBom.Output);
+        Assert.Equal(
+            bom.Concat(Encoding.UTF8.GetBytes("a\r\nbar\r\n")).ToArray(),
+            await File.ReadAllBytesAsync(full));
+
+        // UTF-16 LE with BOM keeps encoding, BOM and line endings.
+        var utf16Bom = new byte[] { 0xFF, 0xFE };
+        await File.WriteAllBytesAsync(full, utf16Bom.Concat(Encoding.Unicode.GetBytes("x=foo\r\ny")).ToArray());
+        var utf16 = await h.RunAsync("edit", h.Args(("path", "encoded.txt"), ("oldString", "foo"), ("newString", "bar")));
+        Assert.False(utf16.IsError, utf16.Output);
+        Assert.Equal(
+            utf16Bom.Concat(Encoding.Unicode.GetBytes("x=bar\r\ny")).ToArray(),
+            await File.ReadAllBytesAsync(full));
+    }
+
+    [Fact]
+    public async Task Edit_InvalidUtf8_IsRejectedWithoutChangingBytes()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("binary.txt");
+        var invalid = new byte[] { 0x66, 0x6F, 0xFF, 0x6F };
+        await File.WriteAllBytesAsync(full, invalid);
+
+        var result = await h.RunAsync("edit", h.Args(
+            ("path", "binary.txt"),
+            ("oldString", "o"),
+            ("newString", "x")));
+
+        Assert.True(result.IsError);
+        Assert.Contains("not valid UTF-8", result.Output);
+        Assert.Equal(invalid, await File.ReadAllBytesAsync(full));
+    }
+
+    [Fact]
+    public async Task Edit_FileChangedAfterPreview_ReturnsFileChangedAndPreservesNewContent()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("race.txt");
+        await File.WriteAllTextAsync(full, "alpha\nfoo\n");
+        Assert.True(h.Registry.TryGet("edit", out var tool));
+        var planned = Assert.IsAssignableFrom<IPlannedTool>(tool);
+        var args = JsonDocument.Parse("""{"path":"race.txt","oldString":"foo","newString":"bar"}""").RootElement.Clone();
+
+        var plan = planned.PreparePlan(args, h.Cwd);
+        Assert.NotNull(plan);
+        Assert.Single(plan!.Diffs!);
+        Assert.Equal("alpha\nbar\n", plan.Diffs![0].NewText);
+
+        // Same-length external modification after the preview.
+        await File.WriteAllTextAsync(full, "alpha\nFOO\n");
+        var result = await tool.ExecuteAsync(PlannedInvocation(h, args, plan), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Contains("file_changed", result.Output);
+        Assert.Equal("alpha\nFOO\n", await File.ReadAllTextAsync(full));
+    }
+
+    [Fact]
+    public async Task Edit_DeletedAndRecreatedAfterPreview_ReturnsFileChanged()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("recreated.txt");
+        await File.WriteAllTextAsync(full, "one\n");
+        Assert.True(h.Registry.TryGet("edit", out var tool));
+        var planned = Assert.IsAssignableFrom<IPlannedTool>(tool);
+        var args = JsonDocument.Parse("""{"path":"recreated.txt","oldString":"one","newString":"two"}""").RootElement.Clone();
+        var plan = planned.PreparePlan(args, h.Cwd);
+        Assert.NotNull(plan);
+
+        File.Delete(full);
+        await File.WriteAllTextAsync(full, "three\n");
+        var result = await tool.ExecuteAsync(PlannedInvocation(h, args, plan!), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Contains("file_changed", result.Output);
+        Assert.Equal("three\n", await File.ReadAllTextAsync(full));
+    }
+
+    [Fact]
+    public async Task Write_NewFileCreatedAfterPreview_ReturnsFileChanged()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("created-later.txt");
+        Assert.True(h.Registry.TryGet("write", out var tool));
+        var planned = Assert.IsAssignableFrom<IPlannedTool>(tool);
+        var args = JsonDocument.Parse("""{"path":"created-later.txt","content":"planned"}""").RootElement.Clone();
+        var plan = planned.PreparePlan(args, h.Cwd);
+        Assert.NotNull(plan);
+
+        await File.WriteAllTextAsync(full, "someone else");
+        var result = await tool.ExecuteAsync(PlannedInvocation(h, args, plan!), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Contains("file_changed", result.Output);
+        Assert.Equal("someone else", await File.ReadAllTextAsync(full));
+    }
+
+    [Fact]
+    public async Task TwoPreviewsOfSameFile_FirstCommitWinsSecondReturnsFileChanged()
+    {
+        using var h = new ToolHarness();
+        var full = h.PathInCwd("shared.txt");
+        await File.WriteAllTextAsync(full, "alpha\nshared\n");
+        Assert.True(h.Registry.TryGet("edit", out var tool));
+        var planned = Assert.IsAssignableFrom<IPlannedTool>(tool);
+        var argsA = JsonDocument.Parse("""{"path":"shared.txt","oldString":"shared","newString":"first"}""").RootElement.Clone();
+        var argsB = JsonDocument.Parse("""{"path":"shared.txt","oldString":"shared","newString":"second"}""").RootElement.Clone();
+        var planA = planned.PreparePlan(argsA, h.Cwd);
+        var planB = planned.PreparePlan(argsB, h.Cwd);
+        Assert.NotNull(planA);
+        Assert.NotNull(planB);
+
+        var first = await tool.ExecuteAsync(PlannedInvocation(h, argsA, planA!), CancellationToken.None);
+        Assert.False(first.IsError, first.Output);
+
+        var second = await tool.ExecuteAsync(PlannedInvocation(h, argsB, planB!), CancellationToken.None);
+        Assert.True(second.IsError);
+        Assert.Contains("file_changed", second.Output);
+        Assert.Equal("alpha\nfirst\n", await File.ReadAllTextAsync(full));
     }
 
     [Fact]

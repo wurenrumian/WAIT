@@ -229,9 +229,23 @@ internal sealed class McpServerRuntime : IAsyncDisposable
             try
             {
                 connection = await EnsureConnectionAsync(ct).ConfigureAwait(false);
-                var result = await connection.CallToolAsync(toolName, arguments, ct).ConfigureAwait(false);
-                Touch();
-                return result;
+                try
+                {
+                    var result = await connection.CallToolAsync(toolName, arguments, ct).ConfigureAwait(false);
+                    Touch();
+                    return result;
+                }
+                catch (McpTransportException ex) when (ex.RequestSent)
+                {
+                    // The tool request already reached the transport: replaying it could
+                    // duplicate a non-idempotent side effect. Reconnect for later calls only.
+                    await InvalidateAsync(connection).ConfigureAwait(false);
+                    return new ToolResult(
+                        $"MCP tool '{Spec.Name}/{toolName}' failed: result_unknown — the request was sent " +
+                        $"but no response was received, so the operation may have completed; verify the " +
+                        $"outcome before retrying ({ex.Message}).",
+                        IsError: true);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -247,7 +261,8 @@ internal sealed class McpServerRuntime : IAsyncDisposable
             }
             catch (McpTransportException ex)
             {
-                // Only transport failures are retried once against a fresh connection.
+                // Either connection setup failed or the request provably never left the client:
+                // reconnecting and retrying once cannot duplicate an executed call.
                 lastError = ex;
                 if (connection is not null)
                 {
@@ -270,8 +285,10 @@ internal sealed class McpServerRuntime : IAsyncDisposable
             }
         }
 
+        var timedOut = lastError is TimeoutException;
         return new ToolResult(
-            $"MCP tool '{Spec.Name}/{toolName}' failed: {lastError?.Message ?? "unknown error"}",
+            $"MCP tool '{Spec.Name}/{toolName}' failed: {lastError?.Message ?? "unknown error"}" +
+            (timedOut ? " (the request was sent; the operation may have completed — verify before retrying)" : string.Empty),
             IsError: true);
     }
 

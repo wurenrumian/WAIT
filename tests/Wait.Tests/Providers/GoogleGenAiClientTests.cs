@@ -51,7 +51,7 @@ public sealed class GoogleGenAiClientTests
     [Fact]
     public async Task Request_MapsSystem_Contents_Tools_AndGenerationConfig()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("google-generative-ai"));
         using var router = new ModelRouter(handler);
         var messages = new List<ChatMessage>
         {
@@ -122,6 +122,22 @@ public sealed class GoogleGenAiClientTests
         var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
 
         Assert.Equal([new TextDeltaEvent("cut"), new CompletedEvent("max_tokens")], events);
+    }
+
+    [Fact]
+    public async Task StreamWithoutFinishReason_ThrowsInsteadOfCompleting()
+    {
+        var sse = TestHttp.SseData("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "google-generative-ai",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("google-generative-ai", baseUrl: "https://api.test/v1beta", auth: null, apiKey: "gemini-key"));
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(
+            async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
+        Assert.Contains("finishReason", ex.Message);
     }
 
     [Fact]
@@ -199,7 +215,7 @@ public sealed class GoogleGenAiClientTests
     [Fact]
     public async Task ThinkingBudget_IsCappedByMaxOutputTokens()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("google-generative-ai"));
         using var router = new ModelRouter(handler);
         var request = ProviderFixtures.Request(
             "google-generative-ai",

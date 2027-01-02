@@ -48,29 +48,42 @@ public sealed class HttpMcpClient : IMcpTransport
 
         var id = Interlocked.Increment(ref _nextId);
         var body = BuildBody(id, method, parameters);
-        using var request = CreateRequest(body);
-        using var response = await SendAsync(request, ct).ConfigureAwait(false);
-
-        var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
-        if (mediaType.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
-        {
-            return await ReadSseResponseAsync(response, id, ct).ConfigureAwait(false);
-        }
-
-        var text = await ReadBodyCappedAsync(response.Content, MaxResponseBytes, ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            throw new McpTransportException($"MCP HTTP response for '{method}' had an empty body.");
-        }
-
         try
         {
-            using var doc = JsonDocument.Parse(text);
-            return InterpretResponse(doc.RootElement);
+            using var request = CreateRequest(body);
+            using var response = await SendAsync(request, ct).ConfigureAwait(false);
+
+            var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+            if (mediaType.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                return await ReadSseResponseAsync(response, id, ct).ConfigureAwait(false);
+            }
+
+            var text = await ReadBodyCappedAsync(response.Content, MaxResponseBytes, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                throw new McpTransportException($"MCP HTTP response for '{method}' had an empty body.");
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                return InterpretResponse(doc.RootElement);
+            }
+            catch (JsonException ex)
+            {
+                throw new McpTransportException($"MCP HTTP response for '{method}' was not valid JSON: {ex.Message}", ex);
+            }
         }
-        catch (JsonException ex)
+        catch (OperationCanceledException)
         {
-            throw new McpTransportException($"MCP HTTP response for '{method}' was not valid JSON: {ex.Message}", ex);
+            throw;
+        }
+        catch (McpTransportException ex) when (!ex.RequestSent)
+        {
+            // Once the request is handed to the HTTP stack, a transport failure cannot prove
+            // that the server did not execute the call.
+            throw new McpTransportException(ex.Message, ex.InnerException, requestSent: true);
         }
     }
 

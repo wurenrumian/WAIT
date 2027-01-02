@@ -172,6 +172,25 @@ public sealed class AcpModesTests
         var bothRes = await h.ReadPromptResultAsync(6);
         Assert.Equal("end_turn", bothRes.StopReason);
         Assert.Equal("Both ran.", bothRes.Text);
+        Assert.False(File.Exists(h.ApprovalsPath));
+
+        // A new session in ask mode must prompt again: mode-forced approvals are session-scoped.
+        await h.SendAsync($$$"""{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":{{{JsonSerializer.Serialize(h.WorkDirectory)}}},"mcpServers":[]}}""");
+        using var newResp = await h.ReadUntilIdAsync(7);
+        var sid2 = newResp.RootElement.GetProperty("result").GetProperty("sessionId").GetString()!;
+        await SetModeAsync(h, 8, sid2, "ask");
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_s3", "shell", JsonSerializer.Serialize(new { command = "echo three" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("Second session ran."));
+        await h.SendAsync(PromptJson(9, sid2, "run again"));
+        using (var perm2 = await h.ReadUntilMethodAsync("session/request_permission"))
+        {
+            await h.SendAsync(PermissionResponse(perm2.RootElement.GetProperty("id").GetRawText(), "allow_once"));
+        }
+
+        var secondSessionRes = await h.ReadPromptResultAsync(9);
+        Assert.Equal("end_turn", secondSessionRes.StopReason);
+        Assert.False(File.Exists(h.ApprovalsPath));
     }
 
     [Fact]

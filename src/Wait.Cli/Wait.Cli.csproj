@@ -30,6 +30,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Session\Prompts\*.md" LogicalName="Wait.Prompts.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\config.schema.json" LogicalName="Wait.Config.config.schema.json" />
   </ItemGroup>
 
   <!--

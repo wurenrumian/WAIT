@@ -63,9 +63,41 @@ public sealed class AnthropicMessagesClientTests
     }
 
     [Fact]
+    public async Task CacheUsage_NormalizesInputTotal_WithoutDoubleCountingCacheTokens()
+    {
+        var builder = new StringBuilder();
+        builder.Append(SseEvent(
+            "message_start",
+            "{\"type\":\"message_start\",\"message\":{\"id\":\"m_1\",\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2}}}"));
+        builder.Append(SseEvent(
+            "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}"));
+        builder.Append(SseEvent(
+            "message_delta",
+            "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}"));
+        builder.Append(SseEvent("message_stop", "{\"type\":\"message_stop\"}"));
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(builder.ToString()));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "anthropic-messages",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("anthropic-messages", auth: null, apiKey: "sk-ant"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        var usage = Assert.Single(events.OfType<UsageEvent>());
+        Assert.Equal(new UsageEvent(12, 5, 3, 2), usage);
+        var sessionUsage = Wait.Cli.Session.SessionUsage.From(usage);
+        Assert.Equal(12, sessionUsage.Input);
+        Assert.Equal(17, sessionUsage.TotalTokens);
+        Assert.Equal(3, sessionUsage.CacheRead);
+        Assert.Equal(2, sessionUsage.CacheWrite);
+    }
+
+    [Fact]
     public async Task Request_MergesConsecutiveRoles_AndMapsBlocksToAnthropicShape()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("anthropic-messages"));
         using var router = new ModelRouter(handler);
         var messages = new List<ChatMessage>
         {
@@ -141,7 +173,7 @@ public sealed class AnthropicMessagesClientTests
     [Fact]
     public async Task Request_ToolResultWithImagesAndError_AndDefaultsWithoutEffort()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("anthropic-messages"));
         using var router = new ModelRouter(handler);
         var messages = new List<ChatMessage>
         {
@@ -177,6 +209,24 @@ public sealed class AnthropicMessagesClientTests
     }
 
     [Fact]
+    public async Task StreamWithoutMessageStop_ThrowsInsteadOfCompleting()
+    {
+        var sse = SseEvent(
+            "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "anthropic-messages",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("anthropic-messages", auth: null, apiKey: "sk-ant"));
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(
+            async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
+        Assert.Contains("message_stop", ex.Message);
+    }
+
+    [Fact]
     public async Task ErrorEvent_ThrowsProviderRequestException()
     {
         var sse = SseEvent("error", "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
@@ -197,7 +247,7 @@ public sealed class AnthropicMessagesClientTests
     [Fact]
     public async Task AuthNone_OmitsApiKeyHeader_AndHttp401MapsAuthFailure()
     {
-        var noneHandler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var noneHandler = new FakeHttpHandler(_ => TestHttp.ValidSse("anthropic-messages"));
         using (var router = new ModelRouter(noneHandler))
         {
             var request = ProviderFixtures.Request(
@@ -229,7 +279,7 @@ public sealed class AnthropicMessagesClientTests
     [Fact]
     public async Task RedactedThinking_IsReplayedOnNextTurn()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("anthropic-messages"));
         using var router = new ModelRouter(handler);
         const string redacted = "{\"type\":\"redacted_thinking\",\"data\":\"ENCRYPTED_BLOB\"}";
         var messages = new List<ChatMessage>

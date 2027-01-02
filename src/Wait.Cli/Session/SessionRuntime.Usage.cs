@@ -41,26 +41,32 @@ public sealed partial class SessionRuntime
         _ => model is not null ? "end_turn" : "end_turn",
     };
 
+    private const long DefaultContextWindowTokens = 200_000;
+
+    /// <summary>Minimum interval between streamed usage estimates while a model step is generating.</summary>
+    private static readonly TimeSpan StreamingUsageUpdateInterval = TimeSpan.FromSeconds(5);
+
     /// <summary>Push the current context usage estimate (used by session/new and session/load snapshots).</summary>
     public Task SendUsageSnapshotAsync(CancellationToken ct) =>
         SendUsageUpdateAsync(ct, useEstimate: true);
 
-    private async Task SendUsageUpdateAsync(CancellationToken ct, bool useEstimate = false)
+    private Task SendUsageUpdateAsync(CancellationToken ct, bool useEstimate = false)
     {
-        var window = _model?.ContextWindow ?? 200_000;
-        var hasReportedUsage = _lastInputTokens > 0 || _lastOutputTokens > 0 || _lastCacheReadTokens > 0 || _lastCacheWriteTokens > 0;
-        long used;
-        if (!useEstimate && hasReportedUsage)
-        {
-            used = _lastInputTokens + _lastOutputTokens + _lastCacheReadTokens + _lastCacheWriteTokens;
-        }
-        else
-        {
-            used = EstimateCurrentContextTokens();
-        }
+        var hasReportedUsage = _lastInputTokens > 0 || _lastOutputTokens > 0;
+        var used = !useEstimate && hasReportedUsage
+            ? _lastInputTokens + _lastOutputTokens
+            : EstimateCurrentContextTokens();
+        return SendUsageEstimateAsync(used, ct);
+    }
 
+    /// <summary>
+    /// Sends an explicit <c>usage_update</c> (provider totals, an estimate, or a mid-stream estimate);
+    /// snapshots identical to the last sent one are suppressed.
+    /// </summary>
+    private async Task SendUsageEstimateAsync(long used, CancellationToken ct)
+    {
         used = Math.Max(0, used);
-        var size = Math.Max(1, window);
+        var size = Math.Max(1, _model?.ContextWindow ?? DefaultContextWindowTokens);
         if (!_context.TryMarkUsageSent(used, size))
         {
             return;

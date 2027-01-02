@@ -12,13 +12,33 @@ public sealed class ShellToolTests
     private static string SlowCommand()
     {
         var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
-        return plan.Kind == "git-bash" ? "sleep 10" : "ping -n 20 127.0.0.1 >nul";
+        return plan.Kind switch
+        {
+            "git-bash" => "sleep 10",
+            "pwsh" or "powershell" => "Start-Sleep -Seconds 10",
+            _ => "ping -n 20 127.0.0.1 >nul",
+        };
     }
 
     private static string PrintCwdCommand()
     {
         var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
-        return plan.Kind == "git-bash" ? "pwd" : "cd";
+        return plan.Kind switch
+        {
+            "git-bash" => "pwd",
+            "pwsh" or "powershell" => "(Get-Location).Path",
+            _ => "cd",
+        };
+    }
+
+    private static string StderrCommand()
+    {
+        var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
+        return plan.Kind switch
+        {
+            "pwsh" or "powershell" => "[Console]::Error.WriteLine('oops')",
+            _ => "echo oops 1>&2",
+        };
     }
 
     [Fact]
@@ -59,7 +79,7 @@ public sealed class ShellToolTests
     {
         using var h = new ToolHarness();
 
-        var result = await h.RunAsync("shell", h.Args(("command", "echo oops 1>&2")));
+        var result = await h.RunAsync("shell", h.Args(("command", StderrCommand())));
 
         Assert.False(result.IsError);
         Assert.Contains("[stderr]", result.Output);

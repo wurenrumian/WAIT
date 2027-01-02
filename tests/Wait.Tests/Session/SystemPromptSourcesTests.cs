@@ -108,6 +108,28 @@ public sealed class SystemPromptSourcesTests : IDisposable
     }
 
     [Fact]
+    public void Discover_UntrustedProject_SkipsProjectInstructionsAndOverrides_ButKeepsUser()
+    {
+        var configDir = Path.Combine(_home, ".config", "wait");
+        Directory.CreateDirectory(configDir);
+        Directory.CreateDirectory(Path.Combine(_cwd, ".wait"));
+        File.WriteAllText(Path.Combine(configDir, "AGENTS.md"), "User global rule");
+        File.WriteAllText(Path.Combine(_cwd, "AGENTS.md"), "Project rule");
+        File.WriteAllText(Path.Combine(_cwd, ".wait", "SYSTEM.md"), "Project literal");
+
+        var sources = SystemPromptSources.Discover(
+            new WaitConfig(),
+            _cwd,
+            _home,
+            untrustedProject: true);
+
+        var file = Assert.Single(sources.ContextFiles);
+        Assert.Contains("User global rule", file.Content);
+        Assert.Null(sources.LiteralSystemPrompt);
+        Assert.Null(sources.AppendPrompt);
+    }
+
+    [Fact]
     public void Discover_OverridePrecedenceIsProjectLiteralThenProjectTemplateThenUser()
     {
         var configDir = Path.Combine(_home, ".config", "wait");

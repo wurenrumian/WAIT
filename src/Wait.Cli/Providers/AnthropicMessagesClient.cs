@@ -207,7 +207,7 @@ internal sealed class AnthropicMessagesClient(HttpClient http, TimeProvider time
                         events.Add(endEvent);
                     }
 
-                    events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
+                    events.Add(BuildUsageEvent());
                     events.Add(new CompletedEvent(rawStopReason is null
                         ? _hasToolUse ? "tool_use" : "end_turn"
                         : MapStopReason(rawStopReason)));
@@ -224,7 +224,7 @@ internal sealed class AnthropicMessagesClient(HttpClient http, TimeProvider time
 
                     if (!_completed)
                     {
-                        events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
+                        events.Add(BuildUsageEvent());
                         events.Add(new CompletedEvent(_hasToolUse ? "tool_use" : "end_turn"));
                         _completed = true;
                     }
@@ -243,19 +243,25 @@ internal sealed class AnthropicMessagesClient(HttpClient http, TimeProvider time
             }
         }
 
-        public void Complete(List<ModelStreamEvent> events)
+        public void Complete(List<ModelStreamEvent> events, bool sawDoneMarker)
         {
-            foreach (var endEvent in CloseToolBlocks(_toolBlocks))
-            {
-                events.Add(endEvent);
-            }
-
             if (!_completed)
             {
-                events.Add(new UsageEvent(_inputTokens, _outputTokens, _cacheRead, _cacheWrite));
-                events.Add(new CompletedEvent(_hasToolUse ? "tool_use" : "end_turn"));
+                throw new ProviderRequestException(
+                    "Anthropic stream ended before message_stop or a stop_reason was received",
+                    retryable: true);
             }
         }
+
+        /// <summary>
+        /// Anthropic reports non-cached input separately from cache read/write tokens; normalize
+        /// InputTokens to the total input while keeping cache values as a breakdown.
+        /// </summary>
+        private UsageEvent BuildUsageEvent() => new(
+            _inputTokens + (_cacheRead ?? 0) + (_cacheWrite ?? 0),
+            _outputTokens,
+            _cacheRead,
+            _cacheWrite);
     }
 
     private static List<ModelStreamEvent> CloseToolBlocks(HashSet<int> toolBlocks)
@@ -328,6 +334,12 @@ internal sealed class AnthropicMessagesClient(HttpClient http, TimeProvider time
             writer.WriteString("type", "enabled");
             writer.WriteNumber("budget_tokens", budget);
             writer.WriteEndObject();
+        }
+
+        // Extended thinking requires temperature 1; only send the configured value without thinking.
+        if (thinkingBudget is null && request.Temperature is { } temperature)
+        {
+            writer.WriteNumber("temperature", temperature);
         }
 
         writer.WriteEndObject();

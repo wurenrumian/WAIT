@@ -148,9 +148,14 @@ public static partial class SessionAdmin
             }
         }
 
-        // 5. trash retention: permanently remove old .trash entries.
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var trashRoot = Path.Combine(root, TrashDirectoryName);
         var trashDays = Math.Max(1, options.TrashRetentionDays);
+        var retainedTrashRefs = new Dictionary<string, List<string>>(pathComparer);
+        var trashScanIncomplete = false;
+
+        // 5. trash retention: permanently remove old .trash entries; retained trash logs keep
+        // referencing their attachment directory (resolved from meta.json originalPath).
         if (Directory.Exists(trashRoot))
         {
             try
@@ -161,36 +166,110 @@ public static partial class SessionAdmin
                     if (now - deletedAt > TimeSpan.FromDays(trashDays))
                     {
                         actions.Add(new SessionPruneAction("trash", Path.GetFileName(dir), "trashRetention", GetDirectorySize(dir), dir));
+                        continue;
                     }
+
+                    string[] trashLogs;
+                    try
+                    {
+                        trashLogs = Directory.GetFiles(dir, "*.jsonl", SearchOption.TopDirectoryOnly);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        trashScanIncomplete = true;
+                        warnings.Add($"trash scan failed in {dir}: {ex.Message}");
+                        continue;
+                    }
+
+                    if (trashLogs.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    var originalPath = ReadTrashOriginalPath(dir);
+                    var originalDirectory = string.IsNullOrWhiteSpace(originalPath)
+                        ? null
+                        : SafeFullPath(Path.GetDirectoryName(originalPath));
+                    if (originalDirectory is null)
+                    {
+                        trashScanIncomplete = true;
+                        warnings.Add($"trash entry has no usable originalPath in {dir}; attachment cleanup skipped");
+                        continue;
+                    }
+
+                    if (!retainedTrashRefs.TryGetValue(originalDirectory, out var files))
+                    {
+                        files = [];
+                        retainedTrashRefs[originalDirectory] = files;
+                    }
+
+                    files.AddRange(trashLogs);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                trashScanIncomplete = true;
                 warnings.Add($"trash scan failed: {ex.Message}");
             }
         }
 
-        // 6. orphan blobs and logs (age > 1 day; not referenced by any remaining session).
-        try
+        // 6. orphan blobs and logs (age > 1 day; not referenced by any remaining or retained-trash
+        // session, nor by sessions scheduled for soft deletion in this run).
+        if (trashScanIncomplete)
         {
-            foreach (var dir in Directory.EnumerateDirectories(root))
-            {
-                if (Path.GetFileName(dir).StartsWith('.'))
-                {
-                    continue;
-                }
-
-                CollectOrphans(dir, markedByPath, now, actions, warnings);
-            }
+            warnings.Add("skipped attachment cleanup: trash reference scan incomplete");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        else
         {
-            warnings.Add($"orphan scan failed: {ex.Message}");
+            try
+            {
+                foreach (var dir in Directory.EnumerateDirectories(root))
+                {
+                    if (Path.GetFileName(dir).StartsWith('.'))
+                    {
+                        continue;
+                    }
+
+                    var fullDir = SafeFullPath(dir);
+                    if (fullDir is null)
+                    {
+                        warnings.Add($"skipped attachment cleanup: invalid session directory {dir}");
+                        continue;
+                    }
+
+                    var markedInDir = new List<string>();
+                    foreach (var info in sessions)
+                    {
+                        if (!markedByPath.ContainsKey(info.FilePath))
+                        {
+                            continue;
+                        }
+
+                        var infoDir = SafeFullPath(Path.GetDirectoryName(info.FilePath));
+                        if (infoDir is not null && pathComparer.Equals(infoDir, fullDir))
+                        {
+                            markedInDir.Add(info.FilePath);
+                        }
+                    }
+
+                    retainedTrashRefs.TryGetValue(fullDir, out var trashFiles);
+                    CollectOrphans(dir, markedInDir, trashFiles, now, actions, warnings);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"orphan scan failed: {ex.Message}");
+            }
         }
 
         if (options.DryRun)
         {
-            return new SessionPruneResult(true, 0, null, actions.Sum(a => a.SizeBytes), actions, warnings);
+            var plannedFreed = actions.Where(static a => a.Kind != "session").Sum(static a => a.SizeBytes);
+            var plannedTrashed = actions.Where(static a => a.Kind == "session").Sum(static a => a.SizeBytes);
+            return new SessionPruneResult(true, 0, null, plannedFreed, actions, warnings)
+            {
+                TrashedBytes = plannedTrashed,
+            };
         }
 
         if (actions.Count == 0)
@@ -218,6 +297,7 @@ public static partial class SessionAdmin
         }
 
         long freed = 0;
+        long trashed = 0;
         var executed = new List<SessionPruneAction>(actions.Count);
         foreach (var action in actions)
         {
@@ -247,7 +327,7 @@ public static partial class SessionAdmin
 
                             MoveToTrash(root, action.Path, action.Target, action.SizeBytes, now);
                             executed.Add(action);
-                            freed += action.SizeBytes;
+                            trashed += action.SizeBytes;
                         }
                         finally
                         {
@@ -270,12 +350,28 @@ public static partial class SessionAdmin
                     case "blob":
                     case "log":
                     {
-                        if (File.Exists(action.Path))
+                        if (!File.Exists(action.Path))
                         {
-                            File.Delete(action.Path);
-                            executed.Add(action);
-                            freed += action.SizeBytes;
+                            break;
                         }
+
+                        // Re-check at execution time: a session may have been moved to trash,
+                        // resumed, or written a new reference since the plan was built.
+                        if (IsReferencedAtExecution(
+                                root,
+                                action.Path,
+                                action.Kind,
+                                action.Target,
+                                pathComparer,
+                                warnings))
+                        {
+                            warnings.Add($"skipped deleting {action.Kind} {action.Target}: still referenced or scan incomplete");
+                            break;
+                        }
+
+                        File.Delete(action.Path);
+                        executed.Add(action);
+                        freed += action.SizeBytes;
 
                         break;
                     }
@@ -287,28 +383,63 @@ public static partial class SessionAdmin
             }
         }
 
-        return new SessionPruneResult(false, 0, null, freed, executed, warnings);
+        return new SessionPruneResult(false, 0, null, freed, executed, warnings)
+        {
+            TrashedBytes = trashed,
+        };
     }
 
     private static void CollectOrphans(
         string sessionDirectory,
-        Dictionary<string, string> markedByPath,
+        IReadOnlyList<string> markedFiles,
+        IReadOnlyList<string>? trashFiles,
         DateTimeOffset now,
         List<SessionPruneAction> actions,
         List<string> warnings)
     {
-        var remainingFiles = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(sessionDirectory, "*.jsonl", SearchOption.TopDirectoryOnly))
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var scanFiles = new List<string>();
+        var seen = new HashSet<string>(pathComparer);
+
+        void AddScanFile(string path)
         {
-            if (!markedByPath.ContainsKey(file))
+            var full = SafeFullPath(path);
+            if (full is not null && seen.Add(full))
             {
-                remainingFiles.Add(file);
+                scanFiles.Add(full);
+            }
+        }
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(sessionDirectory, "*.jsonl", SearchOption.TopDirectoryOnly))
+            {
+                AddScanFile(file);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            warnings.Add($"skipped attachment cleanup in {sessionDirectory}: session enumeration failed ({ex.Message})");
+            return;
+        }
+
+        foreach (var file in markedFiles)
+        {
+            AddScanFile(file);
+        }
+
+        if (trashFiles is not null)
+        {
+            foreach (var file in trashFiles)
+            {
+                AddScanFile(file);
             }
         }
 
         var referencedBlobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var referencedLogs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in remainingFiles)
+        var scanIncomplete = false;
+        foreach (var file in scanFiles)
         {
             try
             {
@@ -316,8 +447,15 @@ public static partial class SessionAdmin
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                scanIncomplete = true;
                 warnings.Add($"failed to scan {file}: {ex.Message}");
             }
+        }
+
+        if (scanIncomplete)
+        {
+            warnings.Add($"skipped attachment cleanup in {sessionDirectory}: reference scan incomplete");
+            return;
         }
 
         var blobsDir = Path.Combine(sessionDirectory, "blobs");
@@ -392,6 +530,116 @@ public static partial class SessionAdmin
             {
                 warnings.Add($"log scan failed in {logsDir}: {ex.Message}");
             }
+        }
+    }
+
+    private static bool IsReferencedAtExecution(
+        string root,
+        string actionPath,
+        string kind,
+        string target,
+        StringComparer pathComparer,
+        List<string> warnings)
+    {
+        var attachmentDirectory = SafeFullPath(Path.GetDirectoryName(Path.GetDirectoryName(actionPath) ?? string.Empty));
+        if (attachmentDirectory is null)
+        {
+            return true;
+        }
+
+        var scanFiles = new List<string>();
+        var seen = new HashSet<string>(pathComparer);
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(attachmentDirectory, "*.jsonl", SearchOption.TopDirectoryOnly))
+            {
+                var full = SafeFullPath(file);
+                if (full is not null && seen.Add(full))
+                {
+                    scanFiles.Add(full);
+                }
+            }
+
+            var trashRoot = Path.Combine(root, TrashDirectoryName);
+            if (Directory.Exists(trashRoot))
+            {
+                foreach (var trashDir in Directory.EnumerateDirectories(trashRoot))
+                {
+                    var logs = Directory.GetFiles(trashDir, "*.jsonl", SearchOption.TopDirectoryOnly);
+                    if (logs.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    var originalPath = ReadTrashOriginalPath(trashDir);
+                    var originalDirectory = string.IsNullOrWhiteSpace(originalPath)
+                        ? null
+                        : SafeFullPath(Path.GetDirectoryName(originalPath));
+                    if (originalDirectory is null)
+                    {
+                        warnings.Add($"cannot verify attachments: trash entry missing originalPath in {trashDir}");
+                        return true;
+                    }
+
+                    if (!pathComparer.Equals(originalDirectory, attachmentDirectory))
+                    {
+                        continue;
+                    }
+
+                    foreach (var file in logs)
+                    {
+                        var full = SafeFullPath(file);
+                        if (full is not null && seen.Add(full))
+                        {
+                            scanFiles.Add(full);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            warnings.Add($"cannot verify attachments in {attachmentDirectory}: {ex.Message}");
+            return true;
+        }
+
+        var referencedBlobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var referencedLogs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in scanFiles)
+        {
+            try
+            {
+                SessionFileScan.ScanReferences(file, referencedBlobs, referencedLogs);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"cannot verify attachments: failed to scan {file}: {ex.Message}");
+                return true;
+            }
+        }
+
+        return kind == "blob" ? referencedBlobs.Contains(target) : referencedLogs.Contains(target);
+    }
+
+    private static string? ReadTrashOriginalPath(string trashDir)
+    {
+        var metaPath = Path.Combine(trashDir, MetaFileName);
+        try
+        {
+            if (!File.Exists(metaPath))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(metaPath, Encoding.UTF8));
+            return doc.RootElement.TryGetProperty("originalPath", out var prop)
+                   && prop.ValueKind == JsonValueKind.String
+                ? prop.GetString()
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
         }
     }
 

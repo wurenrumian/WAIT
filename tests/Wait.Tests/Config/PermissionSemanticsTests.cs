@@ -130,4 +130,110 @@ public sealed class PermissionSemanticsTests
         // Our own overflow logs are not filesystem paths.
         Assert.Equal(PermissionEffect.Allow, denyEngine.CheckExternalDirectory("local://3.log", cwd));
     }
+
+    [Fact]
+    public void ShellCompound_AllowRuleCannotApproveAcrossControlOperators()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "*", PermissionEffect.Ask),
+            new("shell", "git status *", PermissionEffect.Allow),
+        });
+
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "git status"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "git status && rm -rf /"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "git status | Out-String"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "git status; rm -rf /"));
+    }
+
+    [Fact]
+    public void ShellCompound_DenyRuleSeesEverySegment()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "rm -rf *", PermissionEffect.Deny),
+        });
+
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "cd /tmp && rm -rf build"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "echo hi; rm -rf build"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "echo hi & rm -rf build"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "cd /tmp\nrm -rf build"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo \"a && b\""));
+    }
+
+    [Fact]
+    public void ShellCompound_AllSegmentsMustAllow()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "*", PermissionEffect.Ask),
+            new("shell", "npm *", PermissionEffect.Allow),
+        });
+
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "npm test && npm run build"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "npm test && curl https://example.com"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "cd repo && npm test"));
+    }
+
+    [Fact]
+    public void ShellSubstitution_ContentIsEvaluatedAsItsOwnCommand()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "*", PermissionEffect.Ask),
+            new("shell", "echo *", PermissionEffect.Allow),
+        });
+
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "echo $(rm -rf /)"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "echo $(rm -rf /) && echo done"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "echo \"$(date)\""));
+    }
+
+    [Fact]
+    public void ShellSubstitution_BasePolicyStillAllows()
+    {
+        var engine = new PermissionEngine(PermissionEngine.BasePolicy);
+
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo $(date)"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo hi 2>&1"));
+    }
+
+    [Fact]
+    public void ShellUncertainInput_IsNeverAutoAllowed()
+    {
+        var engine = new PermissionEngine(PermissionEngine.BasePolicy);
+
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "echo \"unterminated"));
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "echo `date"));
+    }
+
+    [Fact]
+    public void ShellLeadingAssignments_AreVisibleToDenyAndAskRules()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "*", PermissionEffect.Ask),
+            new("shell", "rm -rf *", PermissionEffect.Deny),
+            new("shell", "npm *", PermissionEffect.Allow),
+        });
+
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "FOO=1 rm -rf build"));
+        Assert.Equal(PermissionEffect.Deny, engine.Evaluate("shell", "cd x && FOO=1 rm -rf build"));
+        // Stripping assignments never widens an allow.
+        Assert.Equal(PermissionEffect.Ask, engine.Evaluate("shell", "FOO=1 npm test"));
+    }
+
+    [Fact]
+    public void ShellQuotedOperators_AndRedirections_DoNotSplit()
+    {
+        var engine = new PermissionEngine(new List<PermissionRule>(PermissionEngine.BasePolicy)
+        {
+            new("shell", "*", PermissionEffect.Ask),
+            new("shell", "echo *", PermissionEffect.Allow),
+        });
+
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo \"a && b; c | d\""));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo hi > out.txt"));
+        Assert.Equal(PermissionEffect.Allow, engine.Evaluate("shell", "echo hi 2>&1"));
+    }
 }

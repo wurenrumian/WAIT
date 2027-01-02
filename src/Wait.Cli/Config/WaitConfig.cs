@@ -14,6 +14,8 @@ public sealed class WaitConfig
     [JsonPropertyName("default_agent")] public string? DefaultAgent { get; set; }
     public Dictionary<string, AgentConfig>? Agents { get; set; }
     public List<PermissionRuleConfig>? Permissions { get; set; }
+    /// <summary>OpenCode v2 hard-deny policies: ordered binary statements evaluated after permissions and saved approvals.</summary>
+    public List<PolicyRuleConfig>? Policies { get; set; }
     public McpConfig? Mcp { get; set; }
     public CompactionConfig? Compaction { get; set; }
     public List<string>? Instructions { get; set; }
@@ -94,7 +96,7 @@ public sealed class PermissionRuleConfig
 
     public PermissionRule ToRule()
     {
-        var effect = Effect.Trim().ToLowerInvariant() switch
+        var effect = (Effect ?? string.Empty).Trim().ToLowerInvariant() switch
         {
             "allow" => PermissionEffect.Allow,
             "deny" => PermissionEffect.Deny,
@@ -104,6 +106,28 @@ public sealed class PermissionRuleConfig
     }
 
     public static PermissionRuleConfig FromRule(PermissionRule rule) => new()
+    {
+        Action = rule.Action,
+        Resource = rule.Resource,
+        Effect = rule.Effect.ToString().ToLowerInvariant(),
+    };
+}
+
+public sealed class PolicyRuleConfig
+{
+    public string Action { get; set; } = "";
+    public string Resource { get; set; } = "";
+    public string Effect { get; set; } = "";
+
+    public PolicyRule ToRule()
+    {
+        var effect = (Effect ?? string.Empty).Trim().Equals("allow", StringComparison.OrdinalIgnoreCase)
+            ? PolicyEffect.Allow
+            : PolicyEffect.Deny;
+        return new PolicyRule(Action, Resource, effect);
+    }
+
+    public static PolicyRuleConfig FromRule(PolicyRule rule) => new()
     {
         Action = rule.Action,
         Resource = rule.Resource,
@@ -764,7 +788,7 @@ public sealed record ResolvedModel(
     string Name,
     long ContextWindow,
     long MaxOutput,
-    bool Vision,
+    bool? Vision,
     bool Reasoning,
     IReadOnlyList<string> ThinkingEfforts,
     bool ToolCall = true,
@@ -812,7 +836,8 @@ public sealed record ConfigLoadOptions(
     string? OverlayPath = null,
     string? OmpAgentDir = null,
     IReadOnlyDictionary<string, string>? Env = null,
-    string? ManagedPath = null);
+    string? ManagedPath = null,
+    bool UntrustedProject = false);
 
 public sealed record ConfigSource(string Layer, string Path);
 

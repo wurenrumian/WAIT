@@ -170,6 +170,7 @@ public sealed class ConfigLoaderTests
             {
               // line comment
               "model": "magpie/p1",
+              "models": { "magpie/p1": {} },
               /* block comment */
               "compaction": {
                 "auto": false,
@@ -291,7 +292,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(200000, model.ContextWindow);
         Assert.Equal(8192, model.MaxOutput);
         Assert.False(model.Reasoning);
-        Assert.False(model.Vision);
+        Assert.Null(model.Vision);
         Assert.Empty(model.ThinkingEfforts);
     }
 

@@ -17,7 +17,8 @@ public sealed record SessionInfo(
     long SizeBytes,
     bool Locked,
     string FilePath,
-    string Directory);
+    string Directory,
+    ToolCallStats ToolCalls);
 
 public sealed record SessionOperationResult(bool Success, int ExitCode, string Message);
 
@@ -27,7 +28,8 @@ public sealed record SessionShowData(
     long SizeBytes,
     bool Locked,
     IReadOnlyList<string> Warnings,
-    IReadOnlyList<SessionLogEntry> Entries);
+    IReadOnlyList<SessionLogEntry> Entries,
+    ToolCallStats ToolCalls);
 
 public sealed record SessionExportData(
     SessionHeader Header,
@@ -55,7 +57,11 @@ public sealed record SessionPruneResult(
     string? Error,
     long FreedBytes,
     IReadOnlyList<SessionPruneAction> Actions,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    /// <summary>Logical bytes moved into .trash (not physically freed yet).</summary>
+    public long TrashedBytes { get; init; }
+}
 
 public sealed record SessionCheckIssue(string SessionId, string File, int? Line, string Message);
 
@@ -200,7 +206,41 @@ public static partial class SessionAdmin
             size,
             locked,
             [.. store.LoadWarnings],
-            [.. entries]);
+            [.. entries],
+            CountToolCalls(store.Entries));
+    }
+
+    /// <summary>
+    /// Counts model-issued tool calls (assistant <c>toolCall</c> content parts) across the given
+    /// entries, aggregated by tool name and by ACP kind.
+    /// </summary>
+    public static ToolCallStats CountToolCalls(IReadOnlyList<SessionLogEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        Dictionary<string, int>? counts = null;
+        foreach (var entry in entries)
+        {
+            if (entry.Type != SessionEventTypes.Message
+                || entry.Content is null
+                || !string.Equals(entry.Role, "assistant", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (var part in entry.Content)
+            {
+                if (!string.Equals(part.Type, "toolCall", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var name = string.IsNullOrEmpty(part.Name) ? ToolCallStats.UnknownToolName : part.Name;
+                counts ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                counts[name] = counts.TryGetValue(name, out var count) ? count + 1 : 1;
+            }
+        }
+
+        return counts is null ? ToolCallStats.Empty : ToolCallStats.FromToolCounts(counts);
     }
 
     public static SessionExportData CreateExportData(SessionStore store)
@@ -324,6 +364,18 @@ public static partial class SessionAdmin
 
         sb.Append('\n');
         sb.Append("Entries: ").Append(store.Entries.Count.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        var toolCalls = CountToolCalls(store.Entries);
+        sb.Append("ToolCalls: ").Append(toolCalls.Total.ToString(CultureInfo.InvariantCulture));
+        if (toolCalls.Total > 0)
+        {
+            sb.Append(" (").Append(FormatToolCallCounts(toolCalls.ByTool)).Append(')');
+        }
+
+        sb.Append('\n');
+        if (toolCalls.ByKind.Count > 0)
+        {
+            sb.Append("ToolKinds: ").Append(FormatToolCallCounts(toolCalls.ByKind)).Append('\n');
+        }
         if (store.LoadWarnings.Count > 0)
         {
             sb.Append("Warnings: ").Append(store.LoadWarnings.Count.ToString(CultureInfo.InvariantCulture)).Append('\n');
@@ -334,6 +386,22 @@ public static partial class SessionAdmin
         }
 
         SessionSelector.RenderEntries(sb, selected);
+        return sb.ToString();
+    }
+
+    private static string FormatToolCallCounts(IReadOnlyList<ToolCallCount> counts)
+    {
+        var sb = new StringBuilder(counts.Count * 12);
+        for (var i = 0; i < counts.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            sb.Append(counts[i].Name).Append(' ').Append(counts[i].Count.ToString(CultureInfo.InvariantCulture));
+        }
+
         return sb.ToString();
     }
 
@@ -696,7 +764,8 @@ public static partial class SessionAdmin
             size,
             SessionLock.IsLocked(root, id),
             file,
-            directory);
+            directory,
+            summary.ToolCalls ?? ToolCallStats.Empty);
     }
 
     private static (string TrashFile, string TrashDir) MoveToTrash(
@@ -779,7 +848,7 @@ public static partial class SessionAdmin
         File.WriteAllBytes(path, buffer.WrittenSpan.ToArray());
     }
 
-    private static string? SafeFullPath(string path)
+    private static string? SafeFullPath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
         {

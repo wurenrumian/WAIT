@@ -42,25 +42,10 @@ public sealed partial class SessionRuntime
         IReadOnlyList<ImagePart>? images) =>
         _store.AppendToolResult(callId, toolName, output, isError, images);
 
-    int IToolExecutionSession.SnapshotEntryCount() => _store.SnapshotEntries().Length;
+    int IToolExecutionSession.SnapshotEntryCount() => _store.EntryCount;
 
-    IReadOnlyList<string> IToolExecutionSession.GetWrittenToolResultCallIds(int entriesBefore)
-    {
-        var entries = _store.SnapshotEntries();
-        var written = new List<string>();
-        for (var i = entriesBefore; i < entries.Length; i++)
-        {
-            var entry = entries[i];
-            if (entry.Type == SessionEventTypes.Message
-                && string.Equals(entry.Role, "toolResult", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrEmpty(entry.ToolCallId))
-            {
-                written.Add(entry.ToolCallId);
-            }
-        }
-
-        return written;
-    }
+    IReadOnlyList<string> IToolExecutionSession.GetWrittenToolResultCallIds(int entriesBefore) =>
+        _store.ToolResultCallIdsSince(entriesBefore);
 
     Task IToolExecutionSession.SendUsageUpdateAsync(bool useEstimate, CancellationToken ct) =>
         SendUsageUpdateAsync(ct, useEstimate);

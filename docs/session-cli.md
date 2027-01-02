@@ -14,8 +14,9 @@ w8 session export <id> [--format json|markdown] [--output <file>] [--root <dir>]
 w8 session search <query> [--json] [--root <dir>] [--limit N] [--cwd <path>]
 ```
 
-- `list`：按 `updatedAt` 降序；列 `id/title/cwd/createdAt/updatedAt/model/messageCount/sizeBytes/locked`。`--json` 输出 `{ root, sessions: [...] }`。
-- `show`：人读摘要（header、消息/usage/stopReason、thinking、toolCall、工具结果、compaction、reduction，不打印图片 base64）；`--limit` 只显示最后 N 条消息；`--raw` 打印原 JSONL；`--json` 输出 `{ header, messageCount, sizeBytes, locked, warnings, entries }`。
+- `list`：按 `updatedAt` 降序；列 `id/title/cwd/createdAt/updatedAt/model/messageCount/toolCalls.total/sizeBytes/locked`（TSV 表头 `MSGS\tTOOLS\tBYTES`）。`--json` 输出 `{ root, sessions: [...] }`，每项含 `toolCalls` 统计。
+- `show`：人读摘要（header、消息/usage/stopReason/thinking/toolCall/工具结果/compaction/reduction，不打印图片 base64；`ToolCalls`/`ToolKinds` 行汇总工具调用次数）；`--limit` 只显示最后 N 条消息（工具统计始终覆盖整个会话）；`--raw` 打印原 JSONL；`--json` 输出 `{ header, messageCount, sizeBytes, locked, warnings, entries, toolCalls }`。
+- 工具调用统计 `toolCalls`：`{ total, byTool: [{ name, count }], byKind: [{ name, count }] }`，按次数降序、同次数按名称序号排序；统计模型发出的工具调用（assistant `toolCall` 内容部件；legacy v1 `toolCalls` 数组同样计入），`byKind` 用与 ACP `tool_call.kind` 一致的五类 `read/edit/execute/search/fetch/other`（`write` 归 `edit`，`glob/grep/websearch` 归 `search`，MCP 与未知工具归 `other`）。
 - `export`：只读；`--format json`（默认，`{ header, messages, compactions, reductions, warnings }`）或 `markdown`；`--output` 写文件，否则 stdout。
 - `search`：在 title + 文本消息/tool 结果文本中大小写不敏感子串搜索（不搜 thinking/base64）；坏行产生 warning 不崩。
 - 坏 JSONL 行不会导致失败：`SessionStore.Open` 的 `LoadWarnings` 出现在 `show`/`export` 的 warnings 与 `search` 的 `warnings` 中。
@@ -45,8 +46,8 @@ w8 session check [--fix] [--json] [--root <dir>]
   - `retentionDays`：超过 N 天（按文件 `updatedAt`）的会话软删到 `.trash/`。
   - `maxPerDirectory`：按 `header.cwd` 分组，最多保留 N 个最新会话（活跃锁会话占名额但不会被删）。
   - `maxTotalMB`：会话文件总字节超过 N MB 时从最旧开始软删直到达标。
-  - `.trash/` 超过 `trashRetentionDays` 的条目永久删除；孤儿 blob（无会话引用且 age > 1 天）、孤儿 log（无 `local://N.log` 引用且 age > 1 天）删除。
-  - `--dry-run` 只输出计划（`--json` 字段 `dryRun/freedBytes/actions/warnings`）；非 `--dry-run` 非交互需 `--yes`。
+  - `.trash/` 超过 `trashRetentionDays` 的条目永久删除；孤儿 blob（无会话引用且 age > 1 天）、孤儿 log（无 `local://N.log` 引用且 age > 1 天）删除。回收站保留期内的日志按 `meta.json.originalPath` 归属原目录并继续计入引用；本次计划软删的会话在移入回收站前也计入引用。任一引用扫描不完整时跳过该目录附件清理并 warning；执行阶段重新扫描引用后才删除 blob/log（锁失败/会话变化/未完成移动不会沿用旧计划）。
+  - `--dry-run` 只输出计划（`--json` 字段 `dryRun/freedBytes/trashedBytes/actions/warnings`）；`freedBytes` 是实际释放的磁盘字节（过期回收站/孤儿附件），`trashedBytes` 是移入回收站的逻辑会话字节。非 `--dry-run` 非交互需 `--yes`。
   - `sessions.pruneOnStart=true` 且任一 limit 开启时，`w8 acp` 进入协议前自动执行一次 prune（无需 `--yes`，失败仅 trace）。
 - `check`：逐行校验 v2 JSONL（JSON 可解析、首行 header 且 version=2、header id 与文件名一致、条目 id/parentId 链、message role/content、compaction summary）。`--json` 输出 `{ ok, sessions, issues: [{ sessionId, file, line, message }] }`；退出码 0 全好 / 1 有问题。`--fix` 将损坏会话 `.jsonl` 移入 `<root>/.corrupt/<id>-<timestamp>/`（附 `meta.json`），健康会话不动。
 - 退出码：0 成功；1 运行错误/not found/busy/check 有问题；2 用法错误/需要确认。

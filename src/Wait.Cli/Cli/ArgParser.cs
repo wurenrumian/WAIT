@@ -18,7 +18,9 @@ public sealed record ParsedCli(
     string? TraceFile,
     bool TraceStderr,
     bool MemoryJson = false,
-    string? Error = null);
+    string? Error = null,
+    string? ConfigPath = null,
+    bool UntrustedProject = false);
 
 public static class ArgParser
 {
@@ -27,6 +29,8 @@ public static class ArgParser
         string? traceFile = Environment.GetEnvironmentVariable("WAIT_TRACE_FILE");
         var traceStderr = false;
         var memoryJson = false;
+        string? configPath = null;
+        var untrustedProject = false;
 
         if (args.Length == 0)
         {
@@ -106,9 +110,32 @@ public static class ArgParser
                 continue;
             }
 
+            if (CliOptionParser.TryConsumeValue(args, ref i, "--config", out var cfg))
+            {
+                if (string.IsNullOrWhiteSpace(cfg))
+                {
+                    return new ParsedCli(
+                        kind,
+                        new SessionLaunchContext(args),
+                        traceFile,
+                        traceStderr,
+                        memoryJson,
+                        "Option --config requires a value.");
+                }
+
+                configPath = cfg;
+                continue;
+            }
+
             if (arg == "--json" && kind == CliCommandKind.Memory)
             {
                 memoryJson = true;
+                continue;
+            }
+
+            if (arg == "--untrusted-project")
+            {
+                untrustedProject = true;
                 continue;
             }
 
@@ -120,6 +147,9 @@ public static class ArgParser
             new SessionLaunchContext(args),
             traceFile,
             traceStderr,
-            memoryJson);
+            memoryJson,
+            Error: error,
+            ConfigPath: configPath,
+            UntrustedProject: untrustedProject);
     }
 }

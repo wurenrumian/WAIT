@@ -57,7 +57,8 @@ public sealed record ModelRequest(
     IReadOnlyList<ToolSpec> Tools,
     string? SessionId = null,
     string? Effort = null,
-    long? MaxOutputTokens = null);
+    long? MaxOutputTokens = null,
+    double? Temperature = null);
 
 public abstract record ModelStreamEvent;
 
@@ -73,6 +74,10 @@ public sealed record ToolCallArgsDeltaEvent(int Index, string ArgumentsDelta) : 
 
 public sealed record ToolCallEndEvent(int Index) : ModelStreamEvent;
 
+/// <summary>
+/// Normalized usage. <paramref name="InputTokens"/> is the protocol-normalized total input
+/// (cached tokens are a breakdown, never additive). Total tokens = input + output.
+/// </summary>
 public sealed record UsageEvent(
     long InputTokens,
     long OutputTokens,

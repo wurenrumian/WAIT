@@ -82,6 +82,7 @@ public static partial class ConfigLoader
         NormalizeSkills(tree, path, warnings);
         NormalizeCommands(tree, path, warnings);
         NormalizeInstructions(tree, path, warnings);
+        ValidateKnownKeys(tree, path, warnings);
     }
 
     private static readonly string[] SessionNumericKeys =
@@ -581,7 +582,13 @@ public static partial class ConfigLoader
             return;
         }
 
-        dict[actualKey] = Math.Clamp(value, min, max);
+        var clamped = Math.Clamp(value, min, max);
+        if (clamped != value)
+        {
+            AddWarning(warnings, $"{label} {value} out of range ({min}..{max}) in {path}: clamped to {clamped}");
+        }
+
+        dict[actualKey] = clamped;
     }
 
     private static void NormalizeRangedDouble(
@@ -606,7 +613,20 @@ public static partial class ConfigLoader
         }
 
         var value = Convert.ToDouble(dict[actualKey], CultureInfo.InvariantCulture);
-        dict[actualKey] = double.IsNaN(value) ? min : Math.Clamp(value, min, max);
+        if (double.IsNaN(value))
+        {
+            AddWarning(warnings, $"invalid {label} in {path}: NaN (clamped to {min})");
+            dict[actualKey] = min;
+            return;
+        }
+
+        var clamped = Math.Clamp(value, min, max);
+        if (clamped != value)
+        {
+            AddWarning(warnings, $"{label} {value} out of range ({min}..{max}) in {path}: clamped to {clamped}");
+        }
+
+        dict[actualKey] = clamped;
     }
 
 }

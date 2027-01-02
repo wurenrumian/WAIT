@@ -29,6 +29,9 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
         ? maxEventBytes
         : throw new ArgumentOutOfRangeException(nameof(maxEventBytes));
 
+    /// <summary>True when the stream ended on an explicit <c>data: [DONE]</c> marker.</summary>
+    public bool SawDoneMarker { get; private set; }
+
     public async IAsyncEnumerable<SseEvent> ReadEventsAsync([EnumeratorCancellation] CancellationToken ct = default)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(4096);
@@ -116,6 +119,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
 
                     if (result.Kind == SseLineKind.Done)
                     {
+                        SawDoneMarker = true;
                         yield break;
                     }
 
@@ -132,6 +136,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                 line.Clear();
                 if (finalLine.Kind == SseLineKind.Done)
                 {
+                    SawDoneMarker = true;
                     yield break;
                 }
 

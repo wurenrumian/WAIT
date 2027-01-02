@@ -1,6 +1,6 @@
 # 配置规格（OpenCode v2 形状）
 
-- 文件（JSONC：允许注释与尾逗号；`$schema` 指向我们自己的 schema 供编辑器补全/校验）：
+- 文件（JSONC：允许注释与尾逗号；`$schema` 指向本仓库的 schema 供编辑器补全/校验：`"$schema": "https://raw.githubusercontent.com/wurenrumian/WAIT/main/config.schema.json"`，或 `w8 config schema > config.schema.json` 后引用本地副本）：
   - 用户级：`~/.config/wait/config.jsonc`
   - 项目级（从 cwd 向上查找每一级目录）：
     - 直接文件：`wait.jsonc`、`wait.json`（同级 `.jsonc` 优先）
@@ -15,8 +15,14 @@
   5. overlay（`--config` / `WAIT_CONFIG`）
   6. managed（`WAIT_MANAGED_CONFIG` / `ConfigLoadOptions.ManagedPath`）
   - 对象深合并；普通数组由高层替换；`permissions` 数组按低 → 高追加（见下）。
-  - `w8 config dump [--json]` 打印最终合并结果、来源（高 → 低）与 warning；`w8 config schema` 打印 JSON Schema。
-- 未知顶层键：忽略并 warning（不再静默丢弃；`lsp`/`theme`/`policies` 等 OpenCode 键也会得到 `unknown top-level key` warning，方便直接复制 opencode 配置）。
+  - `w8 config dump [--json] [--config <file>] [--cwd <dir>]` 打印最终合并结果、来源（高 → 低）与 warning；`w8 config schema` 打印 JSON Schema（二进制内嵌自仓库根 `config.schema.json`）。
+  - dump 已脱敏：`provider.<id>.apiKey`、`websearch.apiKey`，以及 `providers.*.headers` / `mcp.servers.*.{headers,environment}` 中命名含 `auth`/`token`/`secret`/`password`/`apikey`/`access-key`/`private-key`/`cookie` 的值一律打印为 `***`（`{env:...}` 已在加载时解析，故必须脱敏）。
+  - `w8 doctor` 打印 `config_warnings: N` 后逐条列出 `config_warning: <text>`。
+- 未知键：顶层 `unknown top-level key: <k>`；嵌套节 `unknown key: <dotted> (in <path>)`（覆盖 `compaction.*`、`runtime.*`、`retry.*`、`context.reduction.*`、`models.<id>.*`、`provider.<id>.*`、`agent.<name>.*`、`mcp.servers.<n>.*`、`command.<n>.*`、`tool_output`、`images`、`codeMode`、`websearch`、`sessions`、`shell`、`permissions[i]`、`policies[i]` 等；`models.<id>.options` 内容不校验）。未知键忽略并 warning（`lsp`/`theme` 等 OpenCode 键也会得到顶层 warning，方便直接复制 opencode 配置）。
+- 数值越界：钳制到文档范围并 warning（`<label> <value> out of range (min..max) in <path>: clamped to <c>`）；非法类型 warning 并以低层/默认值生效。`NaN` 按下限处理并 warning。
+- 权限规则校验：`effect` 非 `allow|ask|deny` → warning（仍按 `ask` 处理）；`action` 为空 → warning；`action` 既非 `*` 通配、也非内置动作（`read|edit|glob|grep|shell|webfetch|websearch|execute|mcp|compact|external_directory`）、也不含 `_`（MCP `<server>_<tool>`）→ warning（该规则不会匹配，基础策略 `*/* allow` 仍生效）。
+- 解析失败 warning：`model`（或 agent 的 `model`、omp 默认模型）匹配不到任何已配置模型 → warning；`default_agent` 指向不存在/hidden/disabled 的 agent → warning；`permissions` 不是数组 → warning。
+- 加载时机：配置在每个 w8 进程启动时读取一次（`w8 acp` 与各 CLI 命令各自加载），修改后需重启 w8（新会话）生效。`w8 acp --config <file>` 与 `WAIT_CONFIG` 均作为 overlay 层；`w8 acp --untrusted-project` 单次忽略项目提供的配置、指令、技能、命令与 MCP（用户配置/overlay/managed 仍加载）；未识别的 flag 仍静默忽略（前向兼容）。
 - 环境变量覆盖：`WAIT_CONFIG`（overlay 路径）、`WAIT_MANAGED_CONFIG`（managed 路径）、`WAIT_MODEL`（默认模型）；字符串值支持 `{env:NAME}` 插值（未设置会 warning 并替换为空串）。
 
 ## v0 顶层键
@@ -28,13 +34,14 @@
 | `default_agent` | string | 默认 agent 名（`agent`/`agents` 的键；缺省用 `build`） |
 | `agent` | map | OpenCode agent 表（旧别名 `agents` 对象/数组，warning），见下 |
 | `permissions` | array | 有序规则：`{ action, resource, effect }`（last-match-wins，见下） |
+| `policies` | array | OpenCode v2 硬拒绝策略（最小子集：`tool.use`）：`{ action, resource, effect: allow\|deny }`，在权限规则与保存批准之后求值，只能收紧（见 permissions 节） |
 | `mcp` | object | `mcp.servers`（map）+ `mcp.timeout`（对象或旧数字）；兼容直接挂 `mcp.<name>` |
 | `compaction` | object | 见下（OpenCode 新键 + 旧 omp 扁平键别名） |
 | `instructions` | string[] | 额外指令文件/glob 路径（相对 cwd；支持 `*`/`**`、`{env:VAR}`、`~/`；在自动发现的 `AGENTS.md`/`WAIT.md` 之后追加；缺失/无匹配忽略并 trace warning） |
 | `skills` | object/array | OpenCode `{ paths?, disable?, enabled? }` 或旧目录数组；per-skill map 条目与顶层 `skill.<name>.disable` 别名 |
 | `command` | map | OpenCode 自定义命令：`command.<name>.{ template, description?, agent?, model?, subtask? }`（模板优先于目录文件） |
 | `commands` | array | 旧 wait 自定义命令 markdown 目录（可选，warning） |
-| `shell` | string/object | `"auto"`（默认）\| `"cmd"` \| `"powershell"` \| `"pwsh"` \| `"git-bash"` \| 路径；对象可带 `{ path, args, timeoutMs }` |
+| `shell` | string/object | `"auto"`（默认，Windows：`pwsh`→`git-bash`→`powershell`→`cmd`）\| `"cmd"` \| `"powershell"` \| `"pwsh"` \| `"git-bash"` \| 路径；对象可带 `{ path, args, timeoutMs }` |
 | `tool_output` | object | `max_lines` / `max_bytes`（OpenCode）+ wait 扩展键，见下 |
 | `images` | object | `{ noAutoResize: false, maxDimension: 1568, maxBytes: 524288, evictionStep: 0.25, blockImages: false }` |
 | `codeMode` | object | `{ enabled: null, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000, maxDirectToolsPerServer: 12, maxDirectSchemaTokens: 8000 }`；`enabled` 三态：`null`/省略=auto（仅当有 MCP server 被延迟时才注册 `mcp_search`+`code_execute`）、`true`=总是、`false`=从不（MCP 工具一律直接注册） |
@@ -58,7 +65,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
     "model": "magpie/auto/deepseek-v4.1-flash",
     "prompt": "custom system prompt…", // 替换基础 system prompt 模板（skills/MCP/commands 仍附带）；旧别名 system（warning）
     "temperature": 0.2,
-    "tools": { "bash": false, "read": true }, // 旧别名：字符串数组
+    "tools": { "bash": false, "read": true }, // 开关（bash=shell）；旧别名：字符串数组（allow-list）
     "permission": [ { "action": "edit", "resource": "*", "effect": "ask" } ], // 旧别名 permissions；也接受 { "edit": "ask" } 简写
     "hidden": false,                   // true：不进入可用 agent 列表（AvailableAgents）
     "disable": false,                  // true：不进入可用 agent 列表，也不能被 default_agent 选中
@@ -69,7 +76,8 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 
 - `agent.<name>.permission` 规则进入权限合并的 agent 层（project 之上、managed 之下，见下）。
 - `hidden`/`disable` 的 agent 保留在 `WaitConfig.Agents`（供 dump），`WaitConfig.AvailableAgents()` 过滤掉；ACP 目前没有 agent 列表接口。
-- `tools` map 归一化为 `agent.<name>.toolSwitches`；旧字符串数组保留为 `tools`。
+- `tools`：map 归一化为 `agent.<name>.toolSwitches`（`bash` 归一化为 `shell`）；值为 `false` 的工具从会话工具注册表移除——既不出现在模型工具列表，也不能被顶层调用或经 `code_execute` 以 `<server>/<tool>` 调起；未出现的工具默认启用。旧字符串数组 `tools: [...]` 保留为 allow-list（仅列出的工具可用，MCP 工具名用 `<server>/<tool>`）。
+- `temperature`：作为请求 `temperature` 发给 provider（OpenAI Completions / OpenAI Responses / Anthropic / Google）；Anthropic 在 thinking 启用时按 API 约束省略。`mode` 仅解析（v0 无 subagent 分发）。
 - `variant` 选中默认模型上同名且启用的 variant（形如 `<model>:<variant>`，见 providers/models）；不存在或被禁用时忽略，回退到默认模型本身。
 
 ### commands
@@ -154,9 +162,11 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - 旧 wait 扁平字段：`providers.<id>.{ api, baseUrl/baseURL, auth, apiKeyEnv, apiKey, promptCacheSessionHeader, headers }` 与 `models.<id>.{ provider, contextWindow, maxOutput, vision, thinking }` 继续工作（静默，避免旧配置 warning 噪音）。
 - `options.apiKey` 支持 `{env:VAR}`（缺失时 warning 并替换为空串，同其它字段）。
 - `ResolvedProvider` 新增 `Npm`、`DisplayName`、`TimeoutMs`；`ResolvedModel` 新增 `ToolCall`、`Variants`（`IReadOnlyDictionary<string, ModelVariantConfig>`）、`Compatibility`、`Options`。
-- `models.<id>.variants`：启用的变体若含 `effort` 或 `reasoningEffort`，会在 ACP `models.availableModels` 中以额外条目 `<modelId>:<variant>`（名称 `<model> (<variant>)`）暴露，`session/set_model`、`/model` 与 `agent.variant` 均可选择；选中时把该 effort 作为模型请求的 reasoning effort，切回基础模型会清除。`disabled: true` 的变体不暴露；仅含 `verbosity`/`textVerbosity`/`thinkingBudget` 的变体暂不暴露。`compatibility` / model `options` 仍仅解析并暴露，不改变协议请求行为。
-- 会话 `session/load` 会恢复 header 中保存的模型（含 `<model>:<variant>`）；若该变体/模型已从配置移除，回退到基础模型或默认模型。
-- `thinking.efforts`（`ResolvedModel.ThinkingEfforts`）非空时，ACP `session/new`/`session/load` 响应带 `configOptions`：一个 `category:"thought_level"`、`id:"effort"`、`type:"select"` 配置项，选项来自 efforts（名称首字母大写，`xhigh`→Extra high），当前值取会话 effort，否则默认优先 `medium` → `high` → `low` → 中间项。Orca effort 滑块读写该配置项：`session/set_config_option { sessionId, configId:"effort", value }` 更新会话 effort 并写 `model_change`（load 恢复）、发 `config_option_update` 并返回更新后的 `configOptions`；非法值/未知 configId 回 `-32602`。切换模型（`session/set_model`）后也发 `config_option_update`。
+- `models.<id>.vision` 为三态：省略 = 未声明（允许按原样发送图片）；`true` = 明确支持；`false` = 明确不支持——只在发送请求视图里把图片投影为 `[image omitted: model does not support images]`，不删除会话存储中的原始附件，也不触发图片逐出。omp compat 只贡献正向探测到的 `vision: true`，不再把未知模型硬降级为 false。
+- `models.<id>.toolCall`：`false` 时该模型请求不发送 tools schema、系统提示不列工具、工具 token 估算为 0；模型若仍返回 tool call 会被忽略。切换模型时相关缓存（system prompt / tools 估算）重建。
+- `models.<id>.variants`：启用的变体若含 `effort` 或 `reasoningEffort`，会在 ACP `models.availableModels` 中以额外条目 `<modelId>:<variant>`（名称 `<model> (<variant>)`）暴露，`session/set_model`、`/model` 与 `agent.variant` 均可选择；选中时把该 effort 作为模型请求的 reasoning effort。切到其它模型或变体时按该选择重建 effort；重复选择同一模型/变体保留用户已选 effort。`disabled: true` 的变体不暴露；仅含 `verbosity`/`textVerbosity`/`thinkingBudget` 的变体暂不暴露。`compatibility` / model `options` 仍仅解析并暴露，不改变协议请求行为。
+- 会话 `session/load` 会恢复 header 中保存的模型（含 `<model>:<variant>`）；若该变体/模型已从配置移除，回退到基础模型或默认模型，保存的 effort 若不在回退模型的 `thinking.efforts` 中则重置为供应商默认（有 `model_change` 记录时以记录为准，显式重置写 `null`）。
+- `thinking.efforts`（`ResolvedModel.ThinkingEfforts`）非空时，ACP `session/new`/`session/load` 响应带 `configOptions`：一个 `category:"thought_level"`、`id:"effort"`、`type:"select"` 配置项，选项为 `default`（`Provider default`）+ efforts（名称首字母大写，`xhigh`→Extra high）；当前值取会话 effort，未指定时为 `default`（请求不发送 reasoning effort，交给供应商默认，界面与请求一致）。Orca effort 滑块读写该配置项：`session/set_config_option { sessionId, configId:"effort", value }` 更新会话 effort（`default` 清空并写 `model_change.effort: null`）、发 `config_option_update` 并返回更新后的 `configOptions`；非法值/未知 configId 回 `-32602`。切换模型（`session/set_model`）后也发 `config_option_update`。
 - `ModelCatalog` 的列出/解析与 `DefaultModelId`（`model` → active agent `model` → omp compat 默认模型）逻辑不变。
 
 ### instructions
@@ -183,7 +193,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 
 - 规则合并为**低优先级在先、高优先级在后追加**：
   `base policy → user → project(远→近，直接文件→.wait) → overlay → agent（当前 activeAgent.permissions） → managed`
-  - OpenCode 中 managed 通过独立 policies 强制生效；v0 简化为放在规则列表最高优先级（最后），文档注明差异。
+  - OpenCode 中 managed 通过独立 policies 强制生效；WAIT 保留 managed 在规则列表最高优先级（最后），并实现 `policies` 最小子集（`tool.use`），见下节。
 - 求值：**last-match-wins**（从规则列表末尾往前找第一条匹配）；无任何匹配 → `Ask`。
 - 多资源操作：`PermissionEngine.EvaluateMany(action, resources)` — 任一 `deny` → `deny`；否则任一 `ask` → `ask`；否则 `allow`（空集合 → `allow`）。
 - 虚拟路径例外：当前会话自身的溢出日志 `local://<N>.log` 由 `read` 内置沙箱校验（仅 `^\d+\.log$`），放行且不弹窗；非法 `local://` 直接 deny。
@@ -208,10 +218,11 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 - `shell` 规则 resource 以 ` *` 结尾时也匹配无参数命令：`git status *` 匹配 `git status`。
 - `resource` 在 `read` / `edit` / `external_directory` 开头为 `~`、`~/`、`$HOME`、`$HOME/` 时在加载时展开为用户目录一次。
 - 独立工具函数：`PermissionEngine.WildcardMatch(pattern, text)`；旧的 `PermissionEngine.GlobMatch`（支持 `**` 路径段）保留为通用路径工具。
-- v0 简化：shell 整串匹配（不拆复合命令）。
-- `allow_always` 持久化：按 (action, tool) 键写入会话 cwd 下的 `.wait/always-allow.json`（project 作用域，格式 `{ "version": 1, "entries": [{ "action": "...", "tool": "..." }] }`）；新会话自动加载，多次写入按磁盘现有条目合并；读写失败只记 trace 不阻断放行；删除该文件即撤销持久授权。`reject_always` 不持久化（仅会话内存缓存）。
-- `external_directory`：路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow）；已接入 `read`/`edit` 工具前置检查（`wait://`、`local://` 不算外部目录）。
-- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch`/`compact` 保持自动放行；显式 `deny` 规则始终优先；会话级与持久化的 `allow_always` 缓存仍生效。
+- **shell 复合命令按段求值**：未加引号的 `&&` `||` `;` `|` `&` 换行与括号切段（引号内不切；`>`/`<` 重定向与 `2>&1` 不算分隔）；每段各自走 last-match-wins，取最严（任一段或整串 Deny → Deny，否则任一 Ask → Ask，全部 Allow 才 Allow）。**allow 规则不能靠跨控制运算符的通配整串放行**（`git status *` allow 不放行 `git status && rm -rf /`；`git status` 段 itself 仍按规则放行）。命令替换 `$(...)` / `@(...)` / `<(...)` / `>(...)` / 反引号内的命令作为独立段同样求值；反引号按不透明替换处理。deny/ask 规则另外检查去掉前导 `NAME=value` 赋值后的命令（`FOO=1 rm -rf x` 命中 `rm -rf *` deny；allow 不放宽，`FOO=1 npm test` 不因 `npm *` allow 自动放行）。无法可靠切分（未闭合引号/替换、嵌套超限）时结果不高于 `Ask`。
+- `allow_always` 持久化（用户侧）：full 模式配置规则求值为 `ask` 时选择 `allow_always`，按规范化工作区 + (action, tool) 写入用户目录 `~/.config/wait/always-allow.json`（格式 `{ "version": 2, "entries": [{ "workspace": "...", "action": "...", "tool": "..." }] }`）；新会话自动加载同工作区条目，多次写入按磁盘现有条目合并（保留其它工作区）；读写失败只记 trace 不阻断放行；删除条目或该文件即撤销持久授权。仓库内旧的 `.wait/always-allow.json` 不再读取（不自动生效，可保留供参考）。`reject_always` 不持久化（仅会话内存缓存）。
+- **审批模式（ACP modes）**：`full`（默认）按规则求值；`ask` 模式对非只读动作（`edit`/`shell`/`execute`/MCP `<server>_<tool>`/`external_directory` 等）**强制 `Ask`**，即使规则为 `allow`；`read`/`glob`/`grep`/`mcp_search`/`webfetch`/`websearch`/`compact` 保持自动放行；显式 `deny` 规则与 `policies` 硬拒绝始终优先。`ask` 模式的强制审批不认跨会话持久批准，也不认 full 模式产生的会话批准；该模式下的 `allow_always` 只缓存到当前会话（选项名显示 `Always allow (this session)`）。
+- **`policies`（硬拒绝，OpenCode v2 最小子集）**：仅支持 `action: "tool.use"`，`resource` 为 `<权限 action>:<资源>`（如 `shell:git push *`、`edit:*.env`、`external_directory:*`、`*`；匹配权限相同的整值通配，shell 末尾 ` *` 也匹配无参数命令）。求值在权限规则与保存批准之后、只能收紧：`deny` 将 `allow`/`ask` 变成拒绝，`allow` 仅用于抬升同层/更早的策略 `deny`，不直接授权。层序与普通配置相反（更宽/更高权威在后）：`project（近→远 .wait、近→远直接文件）→ user → overlay → managed`，同层内后出现者胜出；managed 与 user 的 `deny` 不能被项目配置或批准放宽。shell 复合命令逐段、剥离前导 `NAME=value` 后同样检查策略。不支持的 policy action/缺失字段/非法 effect 产生 warning 并忽略该条。
+- `external_directory`：路径在 cwd/worktree 内直接 `Allow`，否则按 `external_directory` 规则评估（base policy 默认 allow；`policies` 仍可硬拒绝）；已接入 `read`/`edit` 工具前置检查（`wait://`、`local://` 不算外部目录）。
 
 ### 动作与工具对应
 
@@ -221,7 +232,7 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 | `write` / `edit` | `edit` | 文件路径（`write`/`edit` 共用 `edit`） |
 | `glob` | `glob` | glob pattern |
 | `grep` | `grep` | pattern |
-| `shell` | `shell` | 整条命令 |
+| `shell` | `shell` | 整条命令（复合命令按段求值，见匹配算法） |
 | MCP 工具 `<server>/<tool>` | `<server>_<tool>`（非 `[A-Za-z0-9_-]` 字符替换为 `_`，保留 `-`） | `*` |
 | `mcp_search`（CodeMode） | `read` | `query` |
 | `code_execute`（CodeMode 外层） | `execute` | `*` |
@@ -356,6 +367,10 @@ OpenCode v2 新键（推荐）：
 "shell": "auto"   // 或 "cmd" | "powershell" | "pwsh" | "git-bash" | "/bin/sh" 或 { "path": "…", "args": ["-c"], "timeoutMs": 120000 }
 ```
 
+- `auto`（默认，Windows）：PATH 中或 `%ProgramFiles%\PowerShell\7\pwsh.exe` 的 `pwsh` → Git Bash → PATH 中或 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 的 `powershell` → `cmd`（ComSpec）。
+- Git Bash（auto 探测或显式 `git-bash`）：固定探测 `C:\Program Files\Git\bin\bash.exe`、`C:\Program Files\Git\usr\bin\bash.exe`、`C:\Program Files (x86)\Git\bin\bash.exe`（`bash --version` 含 `msys`/`cygwin`，排除 `C:\Windows\System32\bash.exe` WSL 启动器），并设 `MSYS_NO_PATHCONV=1`、`MSYS2_ARG_CONV_EXCL=*`；显式 `git-bash` 找不到时报错要求设 `shell.path`。
+- `pwsh` / `powershell` 参数 `-NoProfile -NonInteractive -Command`；`cmd` 参数 `/d /s /c`；`timeoutMs` 默认 120000。
+
 ## sessions
 
 ```jsonc
@@ -465,7 +480,7 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
 
 ## 与 OpenCode 的字段对照（已核对 `https://opencode.ai/config.json` v2）
 
-- 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
-- OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`policies`、`tail_turns`、`prune`（`provider` 现已支持）。
+- 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`policies`（仅 `tool.use` 子集）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
+- OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`tail_turns`、`prune`（`provider` 现已支持）。`policies` 中 `tool.use` 之外的 action（`provider.use`/`mcp.use`/`skill.use` 等）仅解析并 warning 忽略。
 - wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions` 与 `compaction.{agentCompactMinRatio,cooldownSteps,idle,summaryMaxTokens}`、`context.reduction.*`、`runtime.*`、`retry.*`、`mcp.idleTimeoutMs`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
-- 已知差异：managed 层以最高优先级合并（OpenCode 用独立 policies 强制）；shell 不拆复合命令（整串匹配）；`allow_always` 持久化到项目 `.wait/always-allow.json` 而不是写回 `config.jsonc` 规则；`models.variants` 仅 `effort`/`reasoningEffort` 生效（`verbosity`/`textVerbosity`/`thinkingBudget` 与 `compatibility`/`options` 仍仅解析保存/暴露）；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。
+- 已知差异：managed 层同时作为 permissions 最高优先级与 policies 最高层；`policies` 仅实现 `tool.use` 子集（无 Console/system 配置源、无 provider/mcp/skill/plugin 策略）；shell 权限规则与 `tool.use` 策略在复合命令上按段保守求值（OpenCode 的 permissions 无分段语义；policies 逐段检查为 wait 的保守补充）；`allow_always` 写入用户目录 `~/.config/wait/always-allow.json`（按工作区绑定）而不是写回 `config.jsonc` 规则，且 `ask` 模式不读取持久批准；`models.variants` 仅 `effort`/`reasoningEffort` 生效（`verbosity`/`textVerbosity`/`thinkingBudget` 与 `compatibility`/`options` 仍仅解析保存/暴露）；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

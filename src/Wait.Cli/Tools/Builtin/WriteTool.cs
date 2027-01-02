@@ -4,25 +4,14 @@ using Wait.Cli.Platform;
 
 namespace Wait.Cli.Tools.Builtin;
 
-public sealed class WriteTool : ITool, IToolDiffPreview
+public sealed class WriteTool : IPlannedTool
 {
     private readonly IAtomicFileStore _fileStore;
-    private CachedWritePreview? _cachedPreview;
 
     public WriteTool(IAtomicFileStore fileStore)
     {
         _fileStore = fileStore;
     }
-
-    private readonly record struct FileStamp(long Length, DateTime LastWriteUtc);
-
-    private sealed record CachedWritePreview(
-        string RawPath,
-        string FullPath,
-        string Content,
-        string? OldContent,
-        bool CanDiff,
-        FileStamp Stamp);
 
     public string Name => "write";
 
@@ -38,78 +27,71 @@ public sealed class WriteTool : ITool, IToolDiffPreview
 
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
-        var args = invocation.Arguments;
-        if (!TryParse(args, invocation.Cwd, out var rawPath, out var fullPath, out var content, out var error))
+        if (invocation.Plan is IToolPlan planned)
+        {
+            return planned.ExecuteAsync(invocation, ct);
+        }
+
+        if (!TryPrepare(invocation.Arguments, invocation.Cwd, out var plan, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        string? oldContent;
-        bool canDiff;
-        var cached = _cachedPreview;
-        if (cached is not null &&
-            string.Equals(cached.RawPath, rawPath, StringComparison.Ordinal) &&
-            string.Equals(cached.FullPath, fullPath, StringComparison.Ordinal) &&
-            string.Equals(cached.Content, content, StringComparison.Ordinal) &&
-            cached.Stamp == GetStamp(fullPath))
+        return plan.ExecuteAsync(invocation, ct);
+    }
+
+    public IToolPlan? PreparePlan(JsonElement arguments, string cwd) =>
+        TryPrepare(arguments, cwd, out var plan, out _) ? plan : null;
+
+    private bool TryPrepare(JsonElement args, string cwd, out FileMutationPlan plan, out string error)
+    {
+        plan = null!;
+        if (!TryParse(args, cwd, out var rawPath, out var fullPath, out var content, out error))
         {
-            oldContent = cached.OldContent;
-            canDiff = cached.CanDiff;
-        }
-        else
-        {
-            oldContent = TryReadOldContent(fullPath, out canDiff);
+            return false;
         }
 
-        _cachedPreview = null;
+        FileSnapshot baseline;
         try
         {
-            _fileStore.WriteAllText(fullPath, content);
+            baseline = FileSnapshot.Read(fullPath);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return Task.FromResult(ToolArguments.Error($"Failed to write '{rawPath}': {ex.Message}"));
+            error = $"Failed to read '{rawPath}': {ex.Message}";
+            return false;
         }
 
-        var bytes = Encoding.UTF8.GetByteCount(content);
+        string? oldContent = null;
+        var canDiff = true;
+        var encoding = TextFileEncoding.Utf8;
+        if (baseline.Exists)
+        {
+            if (TextFileCodec.TryDecode(baseline.Bytes, out var decoded, out var detected, out _))
+            {
+                oldContent = decoded;
+                encoding = detected;
+            }
+            else
+            {
+                canDiff = false;
+                encoding = TextFileCodec.DetectEncoding(baseline.Bytes);
+            }
+        }
+
+        var contentBytes = TextFileCodec.Encode(content, encoding);
         var diffs = canDiff && !string.Equals(oldContent, content, StringComparison.Ordinal)
             ? new[] { new ToolDiff(fullPath, oldContent, content) }
             : null;
-        return Task.FromResult(new ToolResult(
-            $"Wrote {bytes} bytes to {rawPath}",
+        var success = new ToolResult(
+            $"Wrote {contentBytes.Length} bytes to {rawPath}",
             IsError: false,
             Kind: "edit",
             Locations: new[] { new ToolLocation(fullPath) },
-            Diffs: diffs));
-    }
-
-    public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
-    {
-        if (!TryParse(arguments, cwd, out var rawPath, out var fullPath, out var content, out _))
-        {
-            _cachedPreview = null;
-            return null;
-        }
-
-        var stamp = GetStamp(fullPath);
-        var oldContent = TryReadOldContent(fullPath, out var canDiff);
-        _cachedPreview = new CachedWritePreview(rawPath, fullPath, content, oldContent, canDiff, stamp);
-        return canDiff && !string.Equals(oldContent, content, StringComparison.Ordinal)
-            ? [new ToolDiff(fullPath, oldContent, content)]
-            : null;
-    }
-
-    private static FileStamp GetStamp(string fullPath)
-    {
-        try
-        {
-            var info = new FileInfo(fullPath);
-            return info.Exists ? new FileStamp(info.Length, info.LastWriteTimeUtc) : default;
-        }
-        catch
-        {
-            return default;
-        }
+            Diffs: diffs);
+        plan = new FileMutationPlan(_fileStore, rawPath, fullPath, baseline, contentBytes, success, diffs);
+        error = string.Empty;
+        return true;
     }
 
     private static bool TryParse(
@@ -146,19 +128,5 @@ public sealed class WriteTool : ITool, IToolDiffPreview
         }
 
         return ToolArguments.TryResolvePath(cwd, rawPath, out fullPath, out error);
-    }
-
-    private string? TryReadOldContent(string fullPath, out bool canDiff)
-    {
-        try
-        {
-            canDiff = true;
-            return _fileStore.ReadAllTextOrNull(fullPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            canDiff = false;
-            return null;
-        }
     }
 }

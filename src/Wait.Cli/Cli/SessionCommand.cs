@@ -18,6 +18,7 @@ public sealed class SessionListJsonItem
     public int MessageCount { get; init; }
     public long SizeBytes { get; init; }
     public bool Locked { get; init; }
+    public ToolCallStats ToolCalls { get; init; } = ToolCallStats.Empty;
 }
 
 public sealed class SessionListReportDto
@@ -71,6 +72,7 @@ public sealed class SessionPruneReportDto
 {
     public bool DryRun { get; init; }
     public long FreedBytes { get; init; }
+    public long TrashedBytes { get; init; }
     public IReadOnlyList<SessionPruneActionDto> Actions { get; init; } = [];
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }
@@ -243,13 +245,14 @@ public static class SessionCommand
                     MessageCount = s.MessageCount,
                     SizeBytes = s.SizeBytes,
                     Locked = s.Locked,
+                    ToolCalls = s.ToolCalls,
                 }).ToList(),
             };
             stdout.WriteLine(JsonSerializer.Serialize(report, SessionCliJsonContext.Default.SessionListReportDto));
             return 0;
         }
 
-        stdout.WriteLine("ID\tTITLE\tCWD\tCREATED\tUPDATED\tMODEL\tMSGS\tBYTES\tLOCKED");
+        stdout.WriteLine("ID\tTITLE\tCWD\tCREATED\tUPDATED\tMODEL\tMSGS\tTOOLS\tBYTES\tLOCKED");
         if (items.Count == 0)
         {
             stdout.WriteLine("(no sessions)");
@@ -266,6 +269,7 @@ public static class SessionCommand
                 FormatIso(s.UpdatedAt),
                 s.Model ?? "",
                 s.MessageCount.ToString(CultureInfo.InvariantCulture),
+                s.ToolCalls.Total.ToString(CultureInfo.InvariantCulture),
                 s.SizeBytes.ToString(CultureInfo.InvariantCulture),
                 s.Locked ? "true" : "false"));
         }
@@ -901,6 +905,7 @@ public static class SessionCommand
                 {
                     DryRun = result.DryRun,
                     FreedBytes = result.FreedBytes,
+                    TrashedBytes = result.TrashedBytes,
                     Actions = result.Actions.Select(static a => new SessionPruneActionDto
                     {
                         Kind = a.Kind,
@@ -931,11 +936,11 @@ public static class SessionCommand
                 }
                 else if (result.DryRun)
                 {
-                    stdout.WriteLine($"Dry run: {result.Actions.Count} item(s), {result.FreedBytes} bytes.");
+                    stdout.WriteLine($"Dry run: {result.Actions.Count} item(s), {result.FreedBytes} bytes freed, {result.TrashedBytes} bytes moved to trash.");
                 }
                 else
                 {
-                    stdout.WriteLine($"Pruned {result.Actions.Count} item(s), freed {result.FreedBytes} bytes.");
+                    stdout.WriteLine($"Pruned {result.Actions.Count} item(s), freed {result.FreedBytes} bytes, moved {result.TrashedBytes} bytes to trash.");
                 }
             }
         }

@@ -108,16 +108,29 @@ public sealed class ContextTokenEstimatorTests
     }
 
     [Fact]
-    public void TryCreateAnchor_SumsInputCacheReadAndCacheWrite_AndSkipsZeroInput()
+    public void SessionUsage_From_UsesNormalizedInputAndAddsOutputOnly()
     {
-        var anchor = ContextTokenEstimator.TryCreateAnchor(100, 20, 30, "m1", 2, 4, 50);
+        var includedCache = Wait.Cli.Session.SessionUsage.From(new UsageEvent(10, 5, CacheReadTokens: 3));
+        Assert.Equal(10, includedCache.Input);
+        Assert.Equal(15, includedCache.TotalTokens);
+        Assert.Equal(3, includedCache.CacheRead);
+
+        var separateCache = Wait.Cli.Session.SessionUsage.From(new UsageEvent(12, 5, CacheReadTokens: 3, CacheWriteTokens: 2));
+        Assert.Equal(12, separateCache.Input);
+        Assert.Equal(17, separateCache.TotalTokens);
+    }
+
+    [Fact]
+    public void TryCreateAnchor_UsesNormalizedInputOnly_AndSkipsZeroInput()
+    {
+        var anchor = ContextTokenEstimator.TryCreateAnchor(120, "m1", 2, 4, 50);
 
         Assert.NotNull(anchor);
-        Assert.Equal(150, anchor!.PromptTokens);
+        Assert.Equal(120, anchor!.PromptTokens);
         Assert.Equal("m1", anchor.LastMessageId);
         Assert.Equal(2, anchor.ViewCount);
         Assert.Equal(4, anchor.ContextEpoch);
         Assert.Equal(50, anchor.SystemAndToolsTokens);
-        Assert.Null(ContextTokenEstimator.TryCreateAnchor(0, 0, 0, "m1", 2, 0, 0));
+        Assert.Null(ContextTokenEstimator.TryCreateAnchor(0, "m1", 2, 0, 0));
     }
 }

@@ -66,10 +66,15 @@ public sealed class OverflowStore
                         _nextNumber = number + 1;
                         return LocalUriFor(number);
                     }
-                    catch (IOException)
+                    catch (IOException) when (File.Exists(path))
                     {
+                        // Only a confirmed occupied log index justifies trying the next number.
                         _nextNumber = number + 1;
                         continue;
+                    }
+                    catch (IOException ex)
+                    {
+                        throw new IOException($"Failed to write overflow log '{path}': {ex.Message}", ex);
                     }
                 }
                 finally

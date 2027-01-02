@@ -7,7 +7,7 @@
 - `w8 acp`：作为 ACP server 在 stdio 上跑 JSON-RPC 2.0（NDJSON：一行一条 UTF-8）。由 Orca 通过「自定义 ACP agent」注册拉起（通用 ACP 方言）。
 - 其它子命令：`w8 doctor`（shell/依赖探测）、`w8 config dump|schema`、`w8 memory`（打印工作集/私有字节/GC/JS 堆，供内存门禁）、`w8 bench`（四场景内存基准）、`w8 session <list|show|export|search|rename|rm|prune|check>`、`--version`（打印版本号）。
 - 进程模型：一个会话一个子进程（Orca 启动）。stdin/stdout **只走 ACP 帧**，诊断日志只能去 stderr 或文件；stdout 污染 = 协议损坏。协议层采用**全双工异步消息环**（独立 reader loop + pending request map + cancellation），避免 `session/request_permission` 等待审批期间阻塞 `session/cancel` 导致死锁。
-- 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。
+- 退出/取消：`session/cancel` 中断在途 HTTP 流与等待中的权限/工具任务；子进程（shell、MCP）经 Job Object 随父进程退出。请求处理器在 reader loop 内**同步启动**（`session/prompt` 先登记 turn 再异步等待），随后才处理下一帧 `session/cancel`，避免取消先于回合登记的竞态。
 - 优雅退出：stdin EOF、stdout 断管（EPIPE 写失败）或 Ctrl+C/SIGTERM 均走同一有界关闭路径 —— `JsonRpcPeer` 先标记 closed 并取消在飞请求/处理回调，`SessionManager.ShutdownAsync(3s)` 拒绝新帧、取消活动 turn（含 probe）、限时等待 prompt 处理收敛，再并发 dispose 各 `SessionRuntime`（取消 pre-summary/idle、写一次 `session_exit` 并 flush、释放会话锁、释放 MCP），`w8 acp` 以退出码 0 结束；stdout 写失败不抛未处理异常。
 - 后台服务场景：stdin 未 EOF 时进程保持服务（空转 ticker 只做 idle flush/compaction/锁心跳，不主动退出），进行中的 turn 与挂起的 `session/request_permission` 保持等待，供 Orca 后台服务/relay 重连后补发回复。
 
@@ -43,8 +43,9 @@
 
 ## Shell 策略
 
-- `shell: "auto"` 默认：Windows 上探测到 Git Bash（`C:\Program Files\Git\bin\bash.exe` 等；`bash --version` 含 `msys` 或 `cygwin`；注意 `C:\Windows\System32\bash.exe` 是 WSL 启动器，不算）就用它，需设 `MSYS_NO_PATHCONV=1`；没有则 `cmd /c`。Linux/macOS 用 `/bin/sh -c`。
-- 显式配置可指定 `cmd` / `powershell` / `pwsh` / `git-bash` / 绝对路径；`pwsh` 仅在显式配置时使用。
+- `shell: "auto"` 默认（Windows）：`pwsh`（PATH 中或 `%ProgramFiles%\PowerShell\7\pwsh.exe`）→ Git Bash（固定探测 3 个 Git 路径，`bash --version` 含 `msys`/`cygwin`，排除 `System32\bash.exe` WSL 启动器；设 `MSYS_NO_PATHCONV=1`、`MSYS2_ARG_CONV_EXCL=*`）→ `powershell.exe`（PATH 中或 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`）→ `cmd`（ComSpec）。Linux/macOS `DetectAutoShell` 返回 `/bin/sh -c`（v0 `Resolve` 仍仅支持 Windows）。
+- 显式配置可指定 `cmd` / `powershell` / `pwsh` / `git-bash` / 绝对路径（`git-bash` 用同一套 3 路径探测，找不到报错要求设 `shell.path`）。
+- shell 权限规则对复合命令按段求值（见 [config-spec](./config-spec.md) 匹配算法）：在引号外切 `&&` `||` `;` `|` `&` 换行与括号，命令替换 `$(...)`/`@(...)`/`<(...)`/`>(...)`/反引号内的命令也单独求值；取最严（deny > ask > allow），allow 规则不能跨控制运算符整串放行；前导 `NAME=value` 赋值对 deny/ask 规则可见，但不会放宽 allow；无法可靠切分（未闭合引号/替换等）则降级 `Ask`。
 - 工具名 `shell`（不叫 bash）；system prompt 里声明当前 shell 种类，模型按对应语法写命令。
 - 无 PTY：管道执行一次性命令；PTY 留作以后需要交互式工具时再评估（C++ 核心接 ConPTY）。
 
@@ -75,18 +76,24 @@
 - 透传 provider 级兼容选项：无鉴权模式（`auth: "none"`）、`promptCacheSessionHeader`（如 Magpie 的 `x-session-affinity`，保证网关路由与 prompt cache 亲和）、`thinking.effort` 映射；需要密钥时走环境变量。
 - 模型列表与 Orca：Orca 通过 ACP `session/new` 返回的 `models` 字段获取模型列表；运行时**只读导入** `~/.omp/agent/models.yml` 与 `config.yml`（Magpie 维护）作为兼容输入源，不再覆写 `models.yml`（见 [Orca 兼容](./orca-compat.md)）。
 
+## 工作区与展示边界
+
+- **工作区快照**：`AcpHost` 按 session cwd 为每个 `session/new`/`session/load` 构建独立配置快照（配置层、catalog、permissions、shell 计划、skills、commands、内置工具注册表）；共享传输、HTTP 连接池、原子文件与进程原语。`SessionServices` 由 `SessionManager` 的 workspace factory 按规范化 cwd 提供；第一版不缓存快照。`session/load` 请求的 `cwd` 与会话 header 的 `cwd` 不一致时返回 `-32602` 诊断，不混用两者。
+- **工具展示预算**：模型视图、会话存储与宿主展示分离。ACP `tool_call_update` 与 `session/request_permission` 在发送前按最终 JSON 帧字节预算（`ToolDisplayBudget`，12 MiB，留出 16 MiB 传输硬上限余量）检查；超限时依次省略图片、`rawOutput`、截断文本/diff，最后只剩身份/状态/摘要并 trace `display`。权限预览缺省时保留明确截断提示，不伪装完整预览。顶层与 Code Mode 子调用共用 `ImagePipeline.Prepare`（`blockImages`/缩放一致）。
+
 ## MCP 客户端
 
 - 传输：v0 同时支持 **stdio 子进程** 与 **Streamable HTTP**（覆盖 Magpie 本地 hub `http://127.0.0.1:3425/mcp/magpie/hub/omp`）。
 - 能力声明：`initialize` 返回 `agentCapabilities.mcpCapabilities: { http: true }`，避免 Orca 过滤掉 HTTP MCP。
-- 生命周期：stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。
+- 生命周期：**MCP 延迟到首个真实模型回合才连接**（`session/new`、本地 slash 命令、Orca 的临时探测会话不启动 MCP 子进程）；stdio server lazy 启动 + 空闲回收 + Job Object 托管；HTTP server 按需建连与超时控制；合并来源详见 [配置规格](./config-spec.md)。懒初始化后重建可见工具、`mcp_search`/`code_execute`、system prompt 与 token 估算；发现失败按 server 隔离，取消/关闭可终止等待，trace 记录连接耗时/工具数。`session/new`/`load` trace 记录 `elapsedMs`。
 - 工具暴露：小 server 直接注册 `<server>/<tool>`；工具数 > 12 或累计 schema token 预算 > 8000 的 server 经 `ToolRegistry.RegisterDeferred` 延迟，只通过 `mcp_search` + `code_execute` 使用（T-0046，见下节 code-mode）。
+- 结构化结果：`tools/call` 的 `structuredContent` 保留在 `ToolResult.RawOutput`；纯结构化响应另生成受 16 KiB 上限的文本回退（超限带省略提示），现有字符串返回契约不变。
 
 ## 对标基线（每个维度只认一个权威源）
 
 | 维度 | 权威源 | 说明 |
 |---|---|---|
-| 配置格式/键名/合并、权限规则与审批语义 | **OpenCode v2**（`https://opencode.ai/config.json`） | JSONC + `$schema`；`permissions` last-match-wins、`*`/`?`、基础 allow 策略；`mcp.servers`（local/remote、`disabled`、timeout 对象）；`compaction.buffer/keep.tokens`；`providers` package+settings 形状 |
+| 配置格式/键名/合并、权限规则与审批语义 | **OpenCode v2**（`https://opencode.ai/config.json`） | JSONC + `$schema`；`permissions` last-match-wins、`*`/`?`、基础 allow 策略；`policies` 最小子集（`tool.use` 硬拒绝，broader/user/managed 优先）；审批缓存用户侧按工作区保存；`--untrusted-project` 单次忽略项目输入；`mcp.servers`（local/remote、`disabled`、timeout 对象）；`compaction.buffer/keep.tokens`；`providers` package+settings 形状 |
 | 工具名/参数/分页与截断口径 | **OpenCode v2**（docs/tools） | read/write/edit/glob/grep/shell/execute；edit 用 camelCase；read 2000 行/50 KiB；权限 action 与工具对应 |
 | 指令/技能/命令发现 | **OpenCode v2**（系统提示模板/覆盖文件对标 omp） | `AGENTS.md`/`WAIT.md` 逐层发现、`instructions`、`skills`（SKILL.md）、`commands`（config map + 文件）；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 与 `@path` 引入 |
 | 上下文管理/压缩/剪枝/恢复 | **omp**（见 [`docs/context-policy.md`](./context-policy.md) 与移植计划） | 只搬机制，不搬 omp 的额外工具/路由 |

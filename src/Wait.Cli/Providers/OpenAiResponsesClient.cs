@@ -257,31 +257,13 @@ internal sealed class OpenAiResponsesClient(HttpClient http, TimeProvider timePr
             }
         }
 
-        public void Complete(List<ModelStreamEvent> events)
+        public void Complete(List<ModelStreamEvent> events, bool sawDoneMarker)
         {
             if (!_state.Completed)
             {
-                foreach (var tool in _state.Tools.Values)
-                {
-                    if (!tool.Started)
-                    {
-                        tool.Started = true;
-                        events.Add(new ToolCallStartEvent(tool.Index, tool.CallId, tool.Name));
-                        var pending = TakePendingArgs(tool);
-                        if (pending is not null)
-                        {
-                            events.Add(new ToolCallArgsDeltaEvent(tool.Index, pending));
-                        }
-                    }
-
-                    if (!tool.Ended)
-                    {
-                        tool.Ended = true;
-                        events.Add(new ToolCallEndEvent(tool.Index));
-                    }
-                }
-
-                events.Add(new CompletedEvent(_state.HasToolCall ? "tool_use" : "end_turn"));
+                throw new ProviderRequestException(
+                    "Responses stream ended before response.completed or response.incomplete was received",
+                    retryable: true);
             }
         }
     }
@@ -532,6 +514,11 @@ internal sealed class OpenAiResponsesClient(HttpClient http, TimeProvider timePr
             writer.WriteStartObject("reasoning");
             writer.WriteString("effort", effort);
             writer.WriteEndObject();
+        }
+
+        if (request.Temperature is { } temperature)
+        {
+            writer.WriteNumber("temperature", temperature);
         }
 
         writer.WriteEndObject();

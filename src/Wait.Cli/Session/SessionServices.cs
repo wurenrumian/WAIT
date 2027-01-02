@@ -3,6 +3,7 @@ using Wait.Cli.Dialect;
 using Wait.Cli.Platform;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.Commands;
+using Wait.Cli.Tools.Mcp;
 using Wait.Cli.Tools.Skills;
 using Wait.Cli.Transport;
 using Wait.Cli.Providers;
@@ -29,6 +30,15 @@ public sealed class SessionServices
     public required IReadOnlyList<SkillInfo> Skills { get; init; }
     public required IReadOnlyList<CommandInfo> Commands { get; init; }
     public string? SessionRootOverride { get; init; }
+
+    /// <summary>Overrides the user-side always-allow approvals file (defaults to ~/.config/wait/always-allow.json; tests inject temp).</summary>
+    public string? ApprovalsPath { get; init; }
+
+    /// <summary>--untrusted-project: ignore project-supplied config, skills, commands, instructions and prompts.</summary>
+    public bool UntrustedProject { get; init; }
+
+    /// <summary>Optional MCP manager options (tests inject HTTP handlers/clocks; production uses defaults).</summary>
+    public McpManagerOptions? McpOptions { get; init; }
 
     /// <summary>Clock used for cache TTLs, idle flush/compaction and usage anchoring (tests inject a fake).</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;

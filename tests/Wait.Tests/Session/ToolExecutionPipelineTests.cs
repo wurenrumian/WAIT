@@ -54,16 +54,23 @@ public sealed class ToolExecutionPipelineTests : IDisposable
             return ValueTask.CompletedTask;
         }
 
-        public Task<RequestPermissionResponse> RequestPermissionAsync(RequestPermissionParams request, CancellationToken ct)
+        public Func<Task>? OnPermission { get; set; }
+
+        public async Task<RequestPermissionResponse> RequestPermissionAsync(RequestPermissionParams request, CancellationToken ct)
         {
             PermissionRequests.Add(request);
+            if (OnPermission is not null)
+            {
+                await OnPermission().ConfigureAwait(false);
+            }
+
             var outcome = PermissionOutcome switch
             {
                 PermissionOutcomeKind.Allow => new AcpPermissionOutcome("selected", "allow_once"),
                 PermissionOutcomeKind.Deny => new AcpPermissionOutcome("selected", "reject_once"),
                 _ => new AcpPermissionOutcome("cancelled"),
             };
-            return Task.FromResult(new RequestPermissionResponse(outcome));
+            return new RequestPermissionResponse(outcome);
         }
     }
 
@@ -306,6 +313,78 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         Assert.Contains("Tool 'read' failed: boom", outcome.Output, StringComparison.Ordinal);
         Assert.True(Assert.Single(session.Results).IsError);
         Assert.Equal("failed", host.ToolUpdates[^1].Status);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_FileChangedWhileApprovalPending_ReturnsFileChangedAndKeepsExternalContent()
+    {
+        var registry = new ToolRegistry();
+        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.Windows.Win32AtomicFileStore()));
+        var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
+        var host = new TestHost();
+        var path = Path.Combine(_tempRoot, "planned.txt");
+        await File.WriteAllTextAsync(path, "old");
+        host.OnPermission = async () => await File.WriteAllTextAsync(path, "new");
+
+        var session = new TestSession { Cwd = _tempRoot, LogsDirectory = overflow.LogsDirectory };
+        var pipeline = new ToolExecutionPipeline(
+            registry,
+            new PermissionCoordinator(new PermissionEngine([new PermissionRule("edit", "**", PermissionEffect.Ask)])),
+            new ToolOutputTruncator(new ToolOutputConfig(), overflow),
+            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec()),
+            host,
+            session,
+            new TraceLogger(null));
+
+        var outcome = await pipeline.ExecuteAsync(
+            new SessionToolCall
+            {
+                CallId = "c-plan-1",
+                Name = "edit",
+                ArgumentsJson = """{"path":"planned.txt","oldString":"old","newString":"changed"}""",
+            },
+            CancellationToken.None);
+
+        Assert.True(outcome.IsError);
+        Assert.Contains("file_changed", outcome.Output);
+        Assert.Equal("new", await File.ReadAllTextAsync(path));
+        var perm = Assert.Single(host.PermissionRequests);
+        var diff = Assert.Single(perm.ToolCall.Content!, item => item.Type == "diff");
+        Assert.Equal("old", diff.OldText);
+        Assert.Equal("changed", diff.NewText);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PlannedEditCancelledAtApproval_DoesNotWrite()
+    {
+        var registry = new ToolRegistry();
+        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.Windows.Win32AtomicFileStore()));
+        var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
+        var host = new TestHost { PermissionOutcome = PermissionOutcomeKind.Cancelled };
+        var path = Path.Combine(_tempRoot, "cancelled-plan.txt");
+        await File.WriteAllTextAsync(path, "old");
+
+        var session = new TestSession { Cwd = _tempRoot, LogsDirectory = overflow.LogsDirectory };
+        var pipeline = new ToolExecutionPipeline(
+            registry,
+            new PermissionCoordinator(new PermissionEngine([new PermissionRule("edit", "**", PermissionEffect.Ask)])),
+            new ToolOutputTruncator(new ToolOutputConfig(), overflow),
+            new ImagePipeline(new ImagesConfig { NoAutoResize = true }, new FakeImageCodec()),
+            host,
+            session,
+            new TraceLogger(null));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(
+            new SessionToolCall
+            {
+                CallId = "c-plan-2",
+                Name = "edit",
+                ArgumentsJson = """{"path":"cancelled-plan.txt","oldString":"old","newString":"changed"}""",
+            },
+            CancellationToken.None));
+
+        Assert.Equal("old", await File.ReadAllTextAsync(path));
+        Assert.Equal("[Permission request cancelled]", Assert.Single(session.Results).Output);
     }
 
     [Fact]

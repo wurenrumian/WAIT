@@ -67,13 +67,62 @@ public static class AcpHost
                 }
                 else
                 {
-                    var configResult = ConfigLoader.Load(new ConfigLoadOptions(Cwd: Directory.GetCurrentDirectory()));
-                    foreach (var warning in configResult.Warnings)
+                    var startCwd = Directory.GetCurrentDirectory();
+                    var processRunner = new Win32JobProcessRunner();
+                    var fileStore = new Win32AtomicFileStore();
+                    var imageCodec = new Win32WicImageCodec();
+                    var searchEngine = new ManagedSearchEngine();
+                    var sharedRouter = new ModelRouter();
+                    router = sharedRouter;
+
+                    SessionServices BuildWorkspaceServices(string cwd)
                     {
-                        trace.Log("config", warning);
+                        var configResult = ConfigLoader.Load(new ConfigLoadOptions(
+                            Cwd: cwd,
+                            OverlayPath: parsed.ConfigPath,
+                            UntrustedProject: parsed.UntrustedProject));
+                        foreach (var warning in configResult.Warnings)
+                        {
+                            trace.Log("config", warning);
+                        }
+
+                        var config = configResult.Config;
+                        var registry = new ToolRegistry();
+                        BuiltinTools.RegisterAll(
+                            registry,
+                            config,
+                            processRunner,
+                            fileStore,
+                            imageCodec,
+                            searchEngine,
+                            SessionStore.ResolveRoot(null));
+
+                        trace.Log(
+                            "config",
+                            $"cwd={cwd} layers=[{string.Join(", ", configResult.Sources.Select(s => $"{s.Layer}:{s.Path}"))}] models={configResult.Catalog.Models.Count} defaultModel={configResult.Catalog.DefaultModelId ?? "(none)"} warnings={configResult.Warnings.Count}");
+
+                        return new SessionServices
+                        {
+                            Dialect = dialect,
+                            Config = config,
+                            Catalog = configResult.Catalog,
+                            Compat = compat,
+                            Trace = trace,
+                            Router = sharedRouter,
+                            BuiltinTools = registry,
+                            ProcessRunner = processRunner,
+                            ImageCodec = imageCodec,
+                            FileStore = fileStore,
+                            Permissions = configResult.Permissions,
+                            Shell = ShellResolver.Resolve(config.Shell ?? new ShellConfig()),
+                            Skills = SkillLoader.DiscoverFromConfig(config),
+                            Commands = CommandLoader.DiscoverFromConfig(config),
+                            UntrustedProject = parsed.UntrustedProject,
+                        };
                     }
 
-                    var config = configResult.Config;
+                    var services = BuildWorkspaceServices(startCwd);
+                    var config = services.Config;
                     shutdownTimeout = TimeSpan.FromMilliseconds(config.Runtime?.ShutdownTimeoutMs ?? RuntimeConfig.DefaultShutdownTimeoutMs);
 
                     if (config.Sessions is { PruneOnStart: true } sessionsConfig && SessionAdmin.HasPruneLimits(sessionsConfig))
@@ -88,49 +137,7 @@ public static class AcpHost
                             TrashRetentionDays: sessionsConfig.TrashRetentionDays);
                     }
 
-                    var processRunner = new Win32JobProcessRunner();
-                    var fileStore = new Win32AtomicFileStore();
-                    var imageCodec = new Win32WicImageCodec();
-                    var searchEngine = new ManagedSearchEngine();
-                    var shell = ShellResolver.Resolve(config.Shell ?? new ShellConfig());
-
-                    var registry = new ToolRegistry();
-                    BuiltinTools.RegisterAll(
-                        registry,
-                        config,
-                        processRunner,
-                        fileStore,
-                        imageCodec,
-                        searchEngine,
-                        SessionStore.ResolveRoot(null));
-
-                    var skills = SkillLoader.DiscoverFromConfig(config);
-                    var commands = CommandLoader.DiscoverFromConfig(config);
-
-                    router = new ModelRouter();
-                    var services = new SessionServices
-                    {
-                        Dialect = dialect,
-                        Config = config,
-                        Catalog = configResult.Catalog,
-                        Compat = compat,
-                        Trace = trace,
-                        Router = router,
-                        BuiltinTools = registry,
-                        ProcessRunner = processRunner,
-                        ImageCodec = imageCodec,
-                        FileStore = fileStore,
-                        Permissions = configResult.Permissions,
-                        Shell = shell,
-                        Skills = skills,
-                        Commands = commands,
-                    };
-
-                    trace.Log(
-                        "config",
-                        $"layers=[{string.Join(", ", configResult.Sources.Select(s => $"{s.Layer}:{s.Path}"))}] models={configResult.Catalog.Models.Count} defaultModel={configResult.Catalog.DefaultModelId ?? "(none)"} warnings={configResult.Warnings.Count}");
-
-                    sessions = new SessionManager(services);
+                    sessions = new SessionManager(services, BuildWorkspaceServices);
                     peer = new JsonRpcPeer(transport, trace, sessions.HandleRequestAsync, sessions.HandleNotification);
                     sessions.AttachPeer(peer);
                 }

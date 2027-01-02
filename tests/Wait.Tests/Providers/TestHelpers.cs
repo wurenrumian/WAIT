@@ -79,6 +79,20 @@ internal static class TestHttp
 
         return builder.ToString();
     }
+
+    /// <summary>A minimal protocol-valid terminating stream for request-shape tests.</summary>
+    public static string ValidSsePayload(string api) => api switch
+    {
+        "openai-responses" =>
+            SseData("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}"),
+        "anthropic-messages" =>
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        "google-generative-ai" =>
+            SseData("{\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}"),
+        _ => SseData("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}", "[DONE]"),
+    };
+
+    public static HttpResponseMessage ValidSse(string api) => Sse(ValidSsePayload(api));
 }
 
 internal static class ProviderFixtures
@@ -141,6 +155,145 @@ internal static class ProviderFixtures
         }
 
         return events;
+    }
+}
+
+/// <summary>Deterministic clock whose timers fire when <see cref="Advance"/> crosses their due time.</summary>
+internal sealed class FiringTimeProvider : TimeProvider
+{
+    private readonly Lock _gate = new();
+    private readonly List<FakeTimer> _timers = [];
+    private DateTimeOffset _now;
+
+    public FiringTimeProvider(DateTimeOffset start) => _now = start;
+
+    public override DateTimeOffset GetUtcNow()
+    {
+        lock (_gate)
+        {
+            return _now;
+        }
+    }
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new FakeTimer(this, callback, state);
+        lock (_gate)
+        {
+            timer.Schedule(_now, dueTime, period);
+            _timers.Add(timer);
+        }
+
+        return timer;
+    }
+
+    public void Advance(TimeSpan delta)
+    {
+        List<FakeTimer> due = [];
+        lock (_gate)
+        {
+            _now += delta;
+            foreach (var timer in _timers)
+            {
+                if (timer.IsDue(_now))
+                {
+                    due.Add(timer);
+                }
+            }
+        }
+
+        foreach (var timer in due)
+        {
+            timer.Fire();
+        }
+    }
+
+    private void Remove(FakeTimer timer)
+    {
+        lock (_gate)
+        {
+            _timers.Remove(timer);
+        }
+    }
+
+    private sealed class FakeTimer : ITimer
+    {
+        private readonly FiringTimeProvider _owner;
+        private readonly TimerCallback _callback;
+        private readonly object? _state;
+        private DateTimeOffset _dueAt;
+        private TimeSpan _period;
+        private bool _enabled;
+        private bool _disposed;
+
+        public FakeTimer(FiringTimeProvider owner, TimerCallback callback, object? state)
+        {
+            _owner = owner;
+            _callback = callback;
+            _state = state;
+        }
+
+        public void Schedule(DateTimeOffset now, TimeSpan dueTime, TimeSpan period)
+        {
+            _period = period;
+            if (dueTime == Timeout.InfiniteTimeSpan)
+            {
+                _enabled = false;
+                return;
+            }
+
+            _enabled = true;
+            _dueAt = now + (dueTime < TimeSpan.Zero ? TimeSpan.Zero : dueTime);
+        }
+
+        public bool IsDue(DateTimeOffset now) => !_disposed && _enabled && _dueAt <= now;
+
+        public void Fire()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_period > TimeSpan.Zero && _period != Timeout.InfiniteTimeSpan)
+            {
+                _dueAt += _period;
+            }
+            else
+            {
+                _enabled = false;
+            }
+
+            _callback(_state);
+        }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            lock (_owner._gate)
+            {
+                Schedule(_owner._now, dueTime, period);
+            }
+
+            return true;
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            _enabled = false;
+            _owner.Remove(this);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
     }
 }
 

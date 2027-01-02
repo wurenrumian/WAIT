@@ -137,6 +137,23 @@ public sealed class DoctorCommandTests
     }
 
     [Fact]
+    public void Doctor_ListsConfigWarningText()
+    {
+        using var t = new TempEnv();
+        File.WriteAllText(Path.Combine(t.Cwd, ".wait", "config.jsonc"), """
+            { "runtime": { "maxToolStep": 5 }, "shell": "cmd" }
+            """);
+
+        var sw = new StringWriter();
+        var exit = DoctorCommand.Run(sw, t.Options());
+
+        Assert.Equal(0, exit);
+        var text = sw.ToString();
+        Assert.Contains("config_warnings: 1", text);
+        Assert.Contains("config_warning: unknown key: runtime.maxToolStep", text);
+    }
+
+    [Fact]
     public void Doctor_NoLocalProvider_ProbeSkipped()
     {
         using var t = new TempEnv();

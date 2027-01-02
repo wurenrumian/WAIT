@@ -9,7 +9,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
 
     Write-Host '== dotnet publish (NativeAOT win-x64)'
-    $publishLog = & dotnet publish src/Wait.Cli/Wait.Cli.csproj -c Release -r win-x64 -o out/win-x64 --nologo 2>&1
+    # Publish to a verification-only directory so the smoke run never overwrites the exe in use
+    # (out/win-x64 is the user's installed build, often locked by a running w8 session).
+    $publishDir = 'out/verify/win-x64'
+    $publishLog = & dotnet publish src/Wait.Cli/Wait.Cli.csproj -c Release -r win-x64 -o $publishDir --nologo 2>&1
     $publishExit = $LASTEXITCODE
     $publishLog | ForEach-Object { $_ | Write-Host }
     if ($publishExit -ne 0) { throw "dotnet publish failed ($publishExit)" }
@@ -22,7 +25,7 @@ try {
     if ($blockingIl) { throw "NativeAOT/trimming warnings found:`n$($blockingIl -join "`n")" }
     if ($ilWarnings) { Write-Host "allowed Jint-internal IL warnings: $($ilWarnings.Count)" }
 
-    $exe = Join-Path $repo 'out/win-x64/w8.exe'
+    $exe = Join-Path $repo (Join-Path $publishDir 'w8.exe')
     if (-not (Test-Path $exe)) { throw "missing $exe" }
 
     Write-Host '== smoke: --version'

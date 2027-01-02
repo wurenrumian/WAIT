@@ -1,4 +1,6 @@
 using System.Text.Json;
+using Wait.Cli.Session;
+using Wait.Tests.Platform;
 using Wait.Tests.Support;
 using Xunit;
 
@@ -57,6 +59,26 @@ public sealed class ToolLoopIntegrationTests
     }
 
     [Fact]
+    public async Task AgentToolSwitches_HideDisabledTool_AndTemperatureReachesRequest()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"build\": { \"model\": \"fake/test\" }",
+            "\"build\": { \"model\": \"fake/test\", \"tools\": { \"write\": false }, \"temperature\": 0.35 }",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
+        await h.SendAsync(PromptJson(3, sid, "hi"));
+        await h.ReadPromptResultAsync(3);
+
+        var body = Assert.Single(h.ModelServer.Requests).Body;
+        Assert.Contains("\"temperature\":0.35", body);
+        Assert.DoesNotContain("\"name\":\"write\"", body);
+        Assert.Contains("\"name\":\"read\"", body);
+    }
+
+    [Fact]
     public async Task ToolLoop_Shell_AskPermissionAllowOnce_ExecutesThenFinishes()
     {
         await using var h = await RealAcpHarness.StartAsync();
@@ -83,6 +105,66 @@ public sealed class ToolLoopIntegrationTests
         Assert.True(h.ModelServer.Requests.Count >= 2, "model should be called again with the tool result");
         Assert.Contains("call_1", h.ModelServer.Requests[1].Body);
         Assert.Contains("hello-from-tool", h.ModelServer.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task ToolLoop_RepeatedIdenticalToolResult_AddsEphemeralStrategyHint()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        await File.WriteAllTextAsync(Path.Combine(h.WorkDirectory, "same.txt"), "constant\n");
+
+        for (var i = 1; i <= 3; i++)
+        {
+            h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+                $"call_repeat_{i}", "read", JsonSerializer.Serialize(new { path = "same.txt" })));
+        }
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("stopped repeating"));
+        await h.SendAsync(PromptJson(3, sid, "read repeatedly"));
+        var result = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("end_turn", result.StopReason);
+        Assert.Equal(4, h.ModelServer.Requests.Count);
+        Assert.DoesNotContain("tool-loop-hint", h.ModelServer.Requests[0].Body, StringComparison.Ordinal);
+        Assert.Contains("tool-loop-hint", h.ModelServer.Requests[3].Body, StringComparison.Ordinal);
+        // The hint is ephemeral: never persisted in the session log.
+        var log = Directory.GetFiles(h.SessionRoot, "*.jsonl", SearchOption.AllDirectories).Single();
+        Assert.DoesNotContain("tool-loop-hint", SessionTestFile.ReadAllText(log), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ToolLoop_ReadImage_EmitsAcpImageContentBlock()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        var bytes = PngTestImage.CreateRgb(4, 4);
+        await File.WriteAllBytesAsync(Path.Combine(h.WorkDirectory, "shot.png"), bytes);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_img", "read", JsonSerializer.Serialize(new { path = "shot.png" })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("seen"));
+
+        await h.SendAsync(PromptJson(3, sid, "look at the image"));
+        var res = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("seen", res.Text);
+        var completed = Assert.Single(res.Updates, u =>
+            u.GetProperty("sessionUpdate").GetString() == "tool_call_update" &&
+            u.TryGetProperty("status", out var status) && status.GetString() == "completed");
+        var content = completed.GetProperty("content").EnumerateArray().ToList();
+        var imageItem = Assert.Single(
+            content,
+            item => item.GetProperty("type").GetString() == "content" &&
+                    item.GetProperty("content").GetProperty("type").GetString() == "image").GetProperty("content");
+
+        Assert.Equal("image/png", imageItem.GetProperty("mimeType").GetString());
+        Assert.Equal(bytes, Convert.FromBase64String(imageItem.GetProperty("data").GetString()!));
+        // Text summary stays alongside the image block.
+        Assert.Contains(content, item =>
+            item.GetProperty("type").GetString() == "content" &&
+            item.GetProperty("content").GetProperty("type").GetString() == "text" &&
+            item.GetProperty("content").GetProperty("text").GetString()!.Contains("shot.png", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -125,6 +207,63 @@ public sealed class ToolLoopIntegrationTests
         {
             Assert.True(entry.Update.GetProperty("used").GetInt64() > 0);
             Assert.True(entry.Update.GetProperty("size").GetInt64() > 0);
+        }
+    }
+
+    private static string SseTextDelta(string text) => "data: " + JsonSerializer.Serialize(new
+    {
+        id = "chatcmpl-test",
+        @object = "chat.completion.chunk",
+        choices = new[] { new { index = 0, delta = new { content = text }, finish_reason = (string?)null } },
+    }) + "\n\n";
+
+    [Fact]
+    public async Task StreamingTurn_EmitsThrottledUsageEstimateBeforeStepCompletes()
+    {
+        var time = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        await using var h = await RealAcpHarness.StartAsync(timeProvider: time);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var finish = "data: " + JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = new[] { new { index = 0, delta = new { }, finish_reason = "stop" } },
+        }) + "\n\n";
+        var usage = "data: " + JsonSerializer.Serialize(new
+        {
+            id = "chatcmpl-test",
+            choices = Array.Empty<object>(),
+            usage = new { prompt_tokens = 50000, completion_tokens = 12 },
+        }) + "\n\ndata: [DONE]\n\n";
+
+        h.ModelServer.EnqueueSseChunks(
+            [SseTextDelta("first chunk "), SseTextDelta("second chunk"), finish, usage],
+            afterChunk: _ => time.Advance(TimeSpan.FromSeconds(6)));
+
+        await h.SendAsync(PromptJson(9, sid, "stream slowly"));
+        var res = await h.ReadPromptResultAsync(9);
+
+        Assert.Equal("first chunk second chunk", res.Text);
+        var updates = res.Updates.ToList();
+        var firstChunkIndex = updates.FindIndex(u =>
+            u.GetProperty("sessionUpdate").GetString() == "agent_message_chunk");
+        var stepEndUsageIndex = updates.FindLastIndex(u =>
+            u.GetProperty("sessionUpdate").GetString() == "usage_update" &&
+            u.GetProperty("used").GetInt64() == 50012);
+        Assert.True(firstChunkIndex >= 0);
+        Assert.True(stepEndUsageIndex > firstChunkIndex, $"step-end usage index {stepEndUsageIndex} must follow the first chunk {firstChunkIndex}");
+
+        var midStream = updates
+            .Select((u, i) => (Update: u, Index: i))
+            .Where(x => x.Index > firstChunkIndex
+                && x.Index < stepEndUsageIndex
+                && x.Update.GetProperty("sessionUpdate").GetString() == "usage_update")
+            .Select(x => x.Update.GetProperty("used").GetInt64())
+            .ToList();
+        Assert.NotEmpty(midStream);
+        for (var i = 1; i < midStream.Count; i++)
+        {
+            Assert.True(midStream[i] >= midStream[i - 1], $"streamed usage estimates must not decrease: {string.Join(", ", midStream)}");
         }
     }
 
@@ -419,6 +558,185 @@ public sealed class ToolLoopIntegrationTests
         Assert.Contains("maximum tool steps reached", res.Text, StringComparison.Ordinal);
         Assert.Equal(2, h.ModelServer.Requests.Count);
         Assert.True(File.Exists(Path.Combine(h.WorkDirectory, "b.txt")));
+    }
+
+    [Fact]
+    public async Task ToolLoop_IncompleteToolArguments_AreNotExecuted()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var delta = JsonSerializer.Serialize(new
+        {
+            choices = new object[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new
+                    {
+                        tool_calls = new object[]
+                        {
+                            new
+                            {
+                                index = 0,
+                                id = "call_bad",
+                                type = "function",
+                                function = new { name = "write", arguments = "{\"path\":\"marker.txt\",\"content\":\"ex" },
+                            },
+                        },
+                    },
+                    finish_reason = (string?)null,
+                },
+            },
+        });
+        var finish = JsonSerializer.Serialize(new
+        {
+            choices = new object[] { new { index = 0, delta = new { }, finish_reason = "tool_calls" } },
+        });
+        h.ModelServer.EnqueueSse(FakeModelServer.Sse(delta, finish));
+
+        await h.SendAsync(PromptJson(3, sid, "write marker"));
+        using var response = await h.ReadUntilIdAsync(3);
+
+        Assert.True(response.RootElement.TryGetProperty("error", out _));
+        Assert.Single(h.ModelServer.Requests);
+        Assert.False(File.Exists(Path.Combine(h.WorkDirectory, "marker.txt")));
+        var lines = SessionTestFile.ReadAllLines(SessionStore.FindSessionFile(h.SessionRoot, sid)!);
+        Assert.DoesNotContain(lines, line => line.Contains("toolResult", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ToolLoop_TruncatedStream_MarksPartialTextAbortedAndDoesNotExecuteTools()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var textDelta = JsonSerializer.Serialize(new
+        {
+            choices = new object[] { new { index = 0, delta = new { content = "partial " } } },
+        });
+        var toolDelta = JsonSerializer.Serialize(new
+        {
+            choices = new object[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new
+                    {
+                        tool_calls = new object[]
+                        {
+                            new
+                            {
+                                index = 0,
+                                id = "call_truncated",
+                                type = "function",
+                                function = new { name = "write", arguments = "{\"path\":\"marker.txt\",\"content\":\"x\"}" },
+                            },
+                        },
+                    },
+                },
+            },
+        });
+        // No finish_reason and no [DONE]: the connection closes mid-response.
+        h.ModelServer.EnqueueSse($"data: {textDelta}\n\ndata: {toolDelta}\n\n");
+
+        await h.SendAsync(PromptJson(3, sid, "write marker"));
+        using var response = await h.ReadUntilIdAsync(3);
+
+        Assert.True(response.RootElement.TryGetProperty("error", out _));
+        Assert.Single(h.ModelServer.Requests);
+        Assert.False(File.Exists(Path.Combine(h.WorkDirectory, "marker.txt")));
+        var path = SessionStore.FindSessionFile(h.SessionRoot, sid)!;
+        var lines = SessionTestFile.ReadAllLines(path);
+        Assert.DoesNotContain(lines, line => line.Contains("toolResult", StringComparison.Ordinal));
+        using var assistant = JsonDocument.Parse(Assert.Single(
+            lines.Skip(1),
+            line => line.Contains("\"role\":\"assistant\"", StringComparison.Ordinal)));
+        Assert.Equal("aborted", assistant.RootElement.GetProperty("stopReason").GetString());
+        Assert.Contains("partial ", lines.Single(line => line.Contains("\"role\":\"assistant\"", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ToolLoop_LengthFinishWithToolCall_DoesNotExecuteTools()
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        var delta = JsonSerializer.Serialize(new
+        {
+            choices = new object[]
+            {
+                new
+                {
+                    index = 0,
+                    delta = new
+                    {
+                        tool_calls = new object[]
+                        {
+                            new
+                            {
+                                index = 0,
+                                id = "call_len",
+                                type = "function",
+                                function = new { name = "write", arguments = "{\"path\":\"marker.txt\",\"content\":\"x\"}" },
+                            },
+                        },
+                    },
+                },
+            },
+        });
+        var finish = JsonSerializer.Serialize(new
+        {
+            choices = new object[] { new { index = 0, delta = new { }, finish_reason = "length" } },
+        });
+        h.ModelServer.EnqueueSse(FakeModelServer.Sse(delta, finish));
+
+        await h.SendAsync(PromptJson(3, sid, "write marker"));
+        var res = await h.ReadPromptResultAsync(3);
+
+        Assert.Equal("max_tokens", res.StopReason);
+        Assert.Single(h.ModelServer.Requests);
+        Assert.False(File.Exists(Path.Combine(h.WorkDirectory, "marker.txt")));
+        var lines = SessionTestFile.ReadAllLines(SessionStore.FindSessionFile(h.SessionRoot, sid)!);
+        Assert.DoesNotContain(lines, line => line.Contains("toolResult", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.Contains("\"stopReason\":\"length\"", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ModelWithoutToolCall_SendsNoToolSchemas_AndSwitchingBackRestoresThem()
+    {
+        var config = RealAcpHarness.DefaultConfig.Replace(
+            "\"models\": {",
+            "\"models\": {\n        \"fake/notools\": { \"provider\": \"fake\", \"api\": \"openai-completions\", \"name\": \"No Tools\", \"contextWindow\": 200000, \"maxOutput\": 4096, \"toolCall\": false },",
+            StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
+        var sid = await h.InitializeAndNewSessionAsync();
+
+        await h.SendAsync(PromptJson(3, sid, "/model fake/notools"));
+        Assert.Contains("Model set to fake/notools", (await h.ReadPromptResultAsync(3)).Text);
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("no tools answer"));
+        await h.SendAsync(PromptJson(4, sid, "hi"));
+        Assert.Equal("no tools answer", (await h.ReadPromptResultAsync(4)).Text);
+        Assert.Single(h.ModelServer.Requests);
+        Assert.DoesNotContain("\"tools\":", h.ModelServer.Requests[0].Body, StringComparison.Ordinal);
+
+        await h.SendAsync(PromptJson(5, sid, "/model fake/test"));
+        await h.ReadPromptResultAsync(5);
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("with tools answer"));
+        await h.SendAsync(PromptJson(6, sid, "hi again"));
+        Assert.Equal("with tools answer", (await h.ReadPromptResultAsync(6)).Text);
+        Assert.Contains("\"tools\":", h.ModelServer.Requests[1].Body, StringComparison.Ordinal);
+
+        // Back to the tool-less model: the capability-dependent system prompt/tool cache rebuilt.
+        await h.SendAsync(PromptJson(7, sid, "/model fake/notools"));
+        await h.ReadPromptResultAsync(7);
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("no tools again"));
+        await h.SendAsync(PromptJson(8, sid, "hi third"));
+        await h.ReadPromptResultAsync(8);
+        Assert.DoesNotContain("\"tools\":", h.ModelServer.Requests[2].Body, StringComparison.Ordinal);
     }
 
     [Fact]

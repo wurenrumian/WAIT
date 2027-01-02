@@ -282,7 +282,8 @@ public sealed class OpenCodeShapeProvidersAgentsTests
         Assert.Equal("Builder", build.Description);
         Assert.Equal(0.3, build.Temperature);
         Assert.Null(build.Tools);
-        Assert.False(build.ToolSwitches!["bash"]);
+        // OpenCode's bash tool switch is normalized to WAIT's shell tool name.
+        Assert.False(build.ToolSwitches!["shell"]);
         Assert.True(build.ToolSwitches["read"]);
         Assert.Equal("echo *", Assert.Single(build.Permissions!).Resource);
 

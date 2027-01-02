@@ -33,13 +33,18 @@ public sealed partial class PermissionEngine
 
     private readonly PermissionRule[] _rules;
     private readonly string? _home;
+    private readonly PolicyEngine? _policies;
 
-    public PermissionEngine(IReadOnlyList<PermissionRule> orderedRulesLowToHigh, string? home = null)
+    public PermissionEngine(
+        IReadOnlyList<PermissionRule> orderedRulesLowToHigh,
+        string? home = null,
+        PolicyEngine? policies = null)
     {
         ArgumentNullException.ThrowIfNull(orderedRulesLowToHigh);
         _home = string.IsNullOrEmpty(home)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : home;
+        _policies = policies;
 
         _rules = new PermissionRule[orderedRulesLowToHigh.Count];
         for (var i = 0; i < orderedRulesLowToHigh.Count; i++)
@@ -119,6 +124,13 @@ public sealed partial class PermissionEngine
         action ??= string.Empty;
         resource ??= string.Empty;
 
+        // Hard-deny policies run after permissions and saved approvals: they can turn an allow
+        // or ask into deny, and can never grant access on their own.
+        if (_policies is not null && _policies.IsDenied(action, resource))
+        {
+            return PermissionEffect.Deny;
+        }
+
         // Virtual URI validation applies to every action; malformed URIs are rejected
         // outright so traversal cannot slip through non-read actions.
         if (resource.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
@@ -148,6 +160,14 @@ public sealed partial class PermissionEngine
 
         var normalizedAction = NormalizeSlashes(action);
         var normalizedResource = NormalizeSlashes(resource);
+
+        return IsAction(normalizedAction, "shell")
+            ? EvaluateShell(normalizedAction, normalizedResource)
+            : EvaluateRulesOnly(normalizedAction, normalizedResource);
+    }
+
+    private PermissionEffect EvaluateRulesOnly(string normalizedAction, string normalizedResource)
+    {
         var ignoreCase = OperatingSystem.IsWindows();
 
         // last-match-wins: scan from the highest priority rule down.
@@ -167,6 +187,73 @@ public sealed partial class PermissionEngine
 
         // Fail-safe default when no rule matches.
         return PermissionEffect.Ask;
+    }
+
+    /// <summary>
+    /// Shell rules are evaluated per command: a compound command is split at unquoted control
+    /// operators and command substitutions, every piece is evaluated, and the strictest effect
+    /// wins (deny &gt; ask &gt; allow). An allow rule cannot approve a command by wildcard-matching
+    /// across a control operator; deny/ask rules also see leading NAME=value assignments stripped.
+    /// Input that cannot be tokenized never auto-allows.
+    /// </summary>
+    private PermissionEffect EvaluateShell(string normalizedAction, string command)
+    {
+        var parsed = ShellCommandPolicy.Parse(command);
+        var whole = EvaluateRulesOnly(normalizedAction, command);
+
+        if (!parsed.HasControlSyntax)
+        {
+            var simple = ApplyStrippedRestrictions(normalizedAction, command, whole);
+            return parsed.Uncertain && simple == PermissionEffect.Allow
+                ? PermissionEffect.Ask
+                : simple;
+        }
+
+        // The whole-string verdict still contributes deny/ask rules that match the full command,
+        // but an allow that matched across control operators is not trusted on its own.
+        var combined = whole;
+
+        if (parsed.Candidates.Count == 0)
+        {
+            combined = Strictest(combined, PermissionEffect.Ask);
+        }
+
+        foreach (var candidate in parsed.Candidates)
+        {
+            combined = Strictest(combined, EvaluateRulesOnly(normalizedAction, candidate));
+            combined = ApplyStrippedRestrictions(normalizedAction, candidate, combined);
+        }
+
+        if (parsed.Uncertain && combined == PermissionEffect.Allow)
+        {
+            combined = PermissionEffect.Ask;
+        }
+
+        return combined;
+    }
+
+    private PermissionEffect ApplyStrippedRestrictions(string normalizedAction, string command, PermissionEffect current)
+    {
+        var stripped = ShellCommandPolicy.StripLeadingAssignments(command);
+        if (stripped is null)
+        {
+            return current;
+        }
+
+        var effect = EvaluateRulesOnly(normalizedAction, stripped);
+        return effect == PermissionEffect.Allow ? current : Strictest(current, effect);
+    }
+
+    private static PermissionEffect Strictest(PermissionEffect left, PermissionEffect right)
+    {
+        if (left == PermissionEffect.Deny || right == PermissionEffect.Deny)
+        {
+            return PermissionEffect.Deny;
+        }
+
+        return left == PermissionEffect.Ask || right == PermissionEffect.Ask
+            ? PermissionEffect.Ask
+            : PermissionEffect.Allow;
     }
 
     /// <summary>

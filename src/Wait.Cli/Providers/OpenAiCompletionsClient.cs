@@ -152,10 +152,23 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
             }
         }
 
-        public void Complete(List<ModelStreamEvent> events)
+        public void Complete(List<ModelStreamEvent> events, bool sawDoneMarker)
         {
+            if (_finishReason is null)
+            {
+                throw new ProviderRequestException(
+                    "OpenAI-compatible stream ended before finish_reason was received",
+                    retryable: true);
+            }
+
             foreach (var state in _toolStates.Values)
             {
+                if (state.Name.Length == 0)
+                {
+                    // An incomplete tool call without a name must not become an executable request.
+                    continue;
+                }
+
                 if (!state.Started)
                 {
                     state.Started = true;
@@ -171,10 +184,7 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
                 events.Add(new ToolCallEndEvent(state.Index));
             }
 
-            var stopReason = _finishReason is null
-                ? _toolStates.Count > 0 ? "tool_use" : "end_turn"
-                : MapFinishReason(_finishReason);
-            events.Add(new CompletedEvent(stopReason));
+            events.Add(new CompletedEvent(MapFinishReason(_finishReason)));
         }
     }
 
@@ -270,6 +280,11 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
         if (TryGetReasoningEffort(request, out var effort))
         {
             writer.WriteString("reasoning_effort", effort);
+        }
+
+        if (request.Temperature is { } temperature)
+        {
+            writer.WriteNumber("temperature", temperature);
         }
 
         writer.WriteEndObject();

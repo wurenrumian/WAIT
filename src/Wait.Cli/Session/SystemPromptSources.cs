@@ -52,7 +52,8 @@ public static class SystemPromptSources
         WaitConfig config,
         string cwd,
         string? userHome,
-        Action<string>? onWarning = null)
+        Action<string>? onWarning = null,
+        bool untrustedProject = false)
     {
         ArgumentNullException.ThrowIfNull(config);
         var home = string.IsNullOrWhiteSpace(userHome) ? ResolveUserHome() : userHome!.Trim();
@@ -88,24 +89,28 @@ public static class SystemPromptSources
         }
 
         // 2. Project ancestors, farthest first: AGENTS.md, WAIT.md, .wait/AGENTS.md.
-        var ancestors = AncestorDirectories(fullCwd, home);
-        foreach (var dir in ancestors)
+        // --untrusted-project skips every file supplied by the project.
+        if (!untrustedProject)
         {
-            foreach (var candidate in new[]
-                     {
-                         Path.Combine(dir, "AGENTS.md"),
-                         Path.Combine(dir, "WAIT.md"),
-                         Path.Combine(dir, ".wait", "AGENTS.md"),
-                     })
+            var ancestors = AncestorDirectories(fullCwd, home);
+            foreach (var dir in ancestors)
             {
-                if (!File.Exists(candidate))
+                foreach (var candidate in new[]
+                         {
+                             Path.Combine(dir, "AGENTS.md"),
+                             Path.Combine(dir, "WAIT.md"),
+                             Path.Combine(dir, ".wait", "AGENTS.md"),
+                         })
                 {
-                    continue;
-                }
+                    if (!File.Exists(candidate))
+                    {
+                        continue;
+                    }
 
-                if (TryReadText(candidate) is { } content && content.Trim().Length > 0)
-                {
-                    AddFile(candidate, FormatPromptPath(fullCwd, candidate), content);
+                    if (TryReadText(candidate) is { } content && content.Trim().Length > 0)
+                    {
+                        AddFile(candidate, FormatPromptPath(fullCwd, candidate), content);
+                    }
                 }
             }
         }
@@ -144,11 +149,13 @@ public static class SystemPromptSources
         // 4. SYSTEM.md / SYSTEM_TEMPLATE.md override: project beats user; within a scope literal beats template.
         string? literal = null;
         string? template = null;
-        var projectConfigDirs = AncestorDirectories(fullCwd, home)
-            .Select(dir => Path.Combine(dir, ".wait"))
-            .Reverse() // nearest first
-            .Where(Directory.Exists)
-            .ToList();
+        List<string> projectConfigDirs = untrustedProject
+            ? []
+            : AncestorDirectories(fullCwd, home)
+                .Select(dir => Path.Combine(dir, ".wait"))
+                .Reverse() // nearest first
+                .Where(Directory.Exists)
+                .ToList();
 
         var projectLiteralPath = FindFirst(projectConfigDirs.Select(dir => Path.Combine(dir, "SYSTEM.md")));
         var projectTemplatePath = projectLiteralPath is null

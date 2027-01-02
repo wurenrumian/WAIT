@@ -215,8 +215,10 @@ public static class ReductionReplayer
 
     private static ChatMessage ApplyToMessage(ChatMessage message, List<ReductionEntry> reductions)
     {
-        List<ContentPart>? parts = null;
-        var changed = false;
+        // Per-attachment image drops are resolved against the original raw message's attachment
+        // order, so duplicate blobs are distinct and later reductions never renumber attachments.
+        List<ContentPart>? parts = ApplyIndexedImageDrops(message, reductions);
+        var changed = parts is not null;
         var isTool = message.Role == ChatRole.Tool;
 
         foreach (var reduction in reductions)
@@ -327,6 +329,100 @@ public static class ReductionReplayer
             TextPart when ContainsKind(dropKinds, "text") => true,
             _ => false,
         };
+    }
+
+    private static List<ContentPart>? ApplyIndexedImageDrops(ChatMessage message, List<ReductionEntry> reductions)
+    {
+        SortedSet<int>? dropIndexes = null;
+        foreach (var reduction in reductions)
+        {
+            if (reduction.DropPartKinds is not { Count: > 0 } drops)
+            {
+                continue;
+            }
+
+            foreach (var drop in drops)
+            {
+                if (drop.StartsWith(ReductionPlanner.ImageDropIndexPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(
+                        drop.AsSpan(ReductionPlanner.ImageDropIndexPrefix.Length),
+                        System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out var index))
+                {
+                    dropIndexes ??= [];
+                    dropIndexes.Add(index);
+                }
+            }
+        }
+
+        if (dropIndexes is null || dropIndexes.Count == 0)
+        {
+            return null;
+        }
+
+        var parts = new List<ContentPart>(message.Parts.Count);
+        var attachment = 0;
+        var dropped = false;
+        foreach (var part in message.Parts)
+        {
+            if (part is ImagePart)
+            {
+                if (dropIndexes.Contains(attachment))
+                {
+                    dropped = true;
+                }
+                else
+                {
+                    parts.Add(part);
+                }
+
+                attachment++;
+            }
+            else if (part is ToolResultPart { Images: { Count: > 0 } images } result)
+            {
+                List<ImagePart>? remaining = null;
+                for (var i = 0; i < images.Count; i++)
+                {
+                    if (dropIndexes.Contains(attachment + i))
+                    {
+                        dropped = true;
+                        if (remaining is null)
+                        {
+                            remaining = new List<ImagePart>(images.Count - 1);
+                            for (var k = 0; k < i; k++)
+                            {
+                                remaining.Add(images[k]);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        remaining?.Add(images[i]);
+                    }
+                }
+
+                attachment += images.Count;
+                if (remaining is null)
+                {
+                    parts.Add(part);
+                }
+                else if (remaining.Count == 0)
+                {
+                    parts.Add(new ToolResultPart(result.CallId, result.Content, result.IsError, Images: null));
+                }
+                else
+                {
+                    parts.Add(new ToolResultPart(result.CallId, result.Content, result.IsError, remaining));
+                }
+            }
+            else
+            {
+                parts.Add(part);
+            }
+        }
+
+        return dropped ? parts : null;
     }
 
     private static bool ContainsKind(IReadOnlyList<string> kinds, string kind)

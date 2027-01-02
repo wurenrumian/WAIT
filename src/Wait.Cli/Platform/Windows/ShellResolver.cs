@@ -13,8 +13,18 @@ public static class ShellResolver
         DetectAutoShellCore,
         LazyThreadSafetyMode.ExecutionAndPublication);
 
-    /// <summary>Process-wide cached auto shell detection (<c>git-bash</c> when installed, else <c>cmd</c>).</summary>
+    /// <summary>
+    /// Process-wide cached auto shell detection on Windows: <c>pwsh</c>, else Git Bash (MSYS/Cygwin),
+    /// else <c>powershell</c>, else <c>cmd</c>.
+    /// </summary>
     public static (string Kind, string Path) DetectAutoShell() => AutoShell.Value;
+
+    private static readonly string[] GitBashCandidates =
+    [
+        @"C:\Program Files\Git\bin\bash.exe",
+        @"C:\Program Files\Git\usr\bin\bash.exe",
+        @"C:\Program Files (x86)\Git\bin\bash.exe",
+    ];
 
     /// <summary>Returns true only for a real MSYS/Cygwin bash (excludes the WSL launcher under System32).</summary>
     public static bool IsMsysGitBash(string path)
@@ -116,12 +126,14 @@ public static class ShellResolver
             case "auto":
             {
                 var (detectedKind, detectedPath) = DetectAutoShell();
-                if (string.Equals(detectedKind, "git-bash", StringComparison.OrdinalIgnoreCase))
+                var path = config.Path ?? detectedPath;
+                return detectedKind switch
                 {
-                    return BuildGitBash(config.Path ?? detectedPath, config.Args, timeoutMs);
-                }
-
-                return BuildCmd(config.Path ?? detectedPath, config.Args, timeoutMs);
+                    "pwsh" => BuildPwsh(path, config.Args, timeoutMs),
+                    "git-bash" => BuildGitBash(path, config.Args, timeoutMs),
+                    "powershell" => BuildPowerShell(path, config.Args, timeoutMs),
+                    _ => BuildCmd(path, config.Args, timeoutMs),
+                };
             }
             case "git-bash":
             {
@@ -137,20 +149,12 @@ public static class ShellResolver
             case "powershell":
             {
                 var path = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : "powershell.exe";
-                return new ShellPlan(
-                    "powershell",
-                    path,
-                    AsArgs(config.Args, "-NoProfile", "-NonInteractive", "-Command"),
-                    timeoutMs);
+                return BuildPowerShell(path, config.Args, timeoutMs);
             }
             case "pwsh":
             {
                 var path = !string.IsNullOrWhiteSpace(config.Path) ? config.Path : "pwsh.exe";
-                return new ShellPlan(
-                    "pwsh",
-                    path,
-                    AsArgs(config.Args, "-NoProfile", "-NonInteractive", "-Command"),
-                    timeoutMs);
+                return BuildPwsh(path, config.Args, timeoutMs);
             }
             default:
             {
@@ -172,28 +176,99 @@ public static class ShellResolver
             return ("sh", "/bin/sh");
         }
 
-        var candidates = new[]
-        {
-            @"C:\Program Files\Git\bin\bash.exe",
-            @"C:\Program Files\Git\usr\bin\bash.exe",
-            @"C:\Program Files (x86)\Git\bin\bash.exe",
-        };
+        var pathDirs = SplitPath(Environment.GetEnvironmentVariable("PATH"));
+        return DetectAutoShellCore(
+            pathDirs,
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetEnvironmentVariable("ComSpec"),
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+    }
 
-        foreach (var candidate in candidates)
+    /// <summary>
+    /// Platform-agnostic auto detection: pwsh on PATH or under Program Files\PowerShell\7, else
+    /// Git Bash (MSYS/Cygwin) when installed, else powershell.exe on PATH or in
+    /// System32\WindowsPowerShell\v1.0, else cmd.exe.
+    /// </summary>
+    internal static (string Kind, string Path) DetectAutoShellCore(
+        IReadOnlyList<string> pathDirs,
+        string? programFiles,
+        string? comspec,
+        string? windowsDir,
+        Func<string, bool>? isGitBash = null)
+    {
+        var pwsh = FindOnPath(pathDirs, "pwsh.exe");
+        if (pwsh is null && !string.IsNullOrWhiteSpace(programFiles))
         {
-            if (IsMsysGitBash(candidate))
+            var installed = Path.Combine(programFiles, "PowerShell", "7", "pwsh.exe");
+            if (File.Exists(installed))
+            {
+                pwsh = installed;
+            }
+        }
+
+        if (pwsh is not null)
+        {
+            return ("pwsh", pwsh);
+        }
+
+        var gitCheck = isGitBash ?? IsMsysGitBash;
+        foreach (var candidate in GitBashCandidates)
+        {
+            if (gitCheck(candidate))
             {
                 return ("git-bash", candidate);
             }
         }
 
-        var comspec = Environment.GetEnvironmentVariable("ComSpec");
-        if (string.IsNullOrWhiteSpace(comspec))
+        var powershell = FindOnPath(pathDirs, "powershell.exe");
+        if (powershell is null && !string.IsNullOrWhiteSpace(windowsDir))
         {
-            comspec = @"C:\Windows\System32\cmd.exe";
+            var installed = Path.Combine(windowsDir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (File.Exists(installed))
+            {
+                powershell = installed;
+            }
         }
 
-        return ("cmd", comspec);
+        if (powershell is not null)
+        {
+            return ("powershell", powershell);
+        }
+
+        var cmd = string.IsNullOrWhiteSpace(comspec) ? @"C:\Windows\System32\cmd.exe" : comspec;
+        return ("cmd", cmd);
+    }
+
+    private static string? FindOnPath(IReadOnlyList<string> pathDirs, string fileName)
+    {
+        foreach (var dir in pathDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                continue;
+            }
+
+            var candidate = Path.Combine(dir, fileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static string[] SplitPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return [];
+        }
+
+        return path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(static entry => entry.Trim('"'))
+            .Where(static entry => entry.Length > 0)
+            .ToArray();
     }
 
     private static IReadOnlyList<string> AsArgs(List<string>? args, params string[] fallback)
@@ -217,12 +292,24 @@ public static class ShellResolver
         return new ShellPlan("cmd", path, AsArgs(args, "/d", "/s", "/c"), timeoutMs);
     }
 
+    private static ShellPlan BuildPwsh(string path, List<string>? args, int timeoutMs)
+    {
+        return new ShellPlan("pwsh", path, AsArgs(args, "-NoProfile", "-NonInteractive", "-Command"), timeoutMs);
+    }
+
+    private static ShellPlan BuildPowerShell(string path, List<string>? args, int timeoutMs)
+    {
+        return new ShellPlan("powershell", path, AsArgs(args, "-NoProfile", "-NonInteractive", "-Command"), timeoutMs);
+    }
+
     private static string FindGitBash()
     {
-        var (kind, path) = DetectAutoShell();
-        if (string.Equals(kind, "git-bash", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+        foreach (var candidate in GitBashCandidates)
         {
-            return path;
+            if (IsMsysGitBash(candidate))
+            {
+                return candidate;
+            }
         }
 
         throw new InvalidOperationException("Git Bash was not found. Set shell.path explicitly.");

@@ -22,22 +22,23 @@ public sealed record UsageAnchor(
 /// </summary>
 public static class ContextTokenEstimator
 {
+    /// <summary>
+    /// Builds an anchor from the normalized total input (cache tokens are already included). The
+    /// anchor only covers the input side; output tokens are counted as appended messages.
+    /// </summary>
     public static UsageAnchor? TryCreateAnchor(
-        long inputTokens,
-        long cacheReadTokens,
-        long cacheWriteTokens,
+        long normalizedInputTokens,
         string? lastMessageId,
         int viewCount,
         int contextEpoch,
         long systemAndToolsTokens)
     {
-        var promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
-        if (promptTokens <= 0)
+        if (normalizedInputTokens <= 0)
         {
             return null;
         }
 
-        return new UsageAnchor(promptTokens, lastMessageId, viewCount, contextEpoch, systemAndToolsTokens);
+        return new UsageAnchor(normalizedInputTokens, lastMessageId, viewCount, contextEpoch, systemAndToolsTokens);
     }
 
     public static long Estimate(

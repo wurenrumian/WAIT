@@ -33,6 +33,31 @@ public sealed class W1A_ArgParserTests
     }
 
     [Fact]
+    public void Acp_ParsesUntrustedProjectFlag()
+    {
+        var parsed = ArgParser.Parse(["acp", "--untrusted-project", "--config", "overlay.jsonc"]);
+        Assert.Equal(CliCommandKind.Acp, parsed.Kind);
+        Assert.True(parsed.UntrustedProject);
+        Assert.Equal("overlay.jsonc", parsed.ConfigPath);
+
+        var plain = ArgParser.Parse(["acp"]);
+        Assert.False(plain.UntrustedProject);
+    }
+
+    [Fact]
+    public void ConfigOption_IsParsed_AndMissingValueIsError()
+    {
+        var ok = ArgParser.Parse(["acp", "--config", "overlay.jsonc", "--trace-file", "t.log"]);
+        Assert.Null(ok.Error);
+        Assert.Equal("overlay.jsonc", ok.ConfigPath);
+        Assert.Equal("t.log", ok.TraceFile);
+
+        var missing = ArgParser.Parse(["acp", "--config"]);
+        Assert.NotNull(missing.Error);
+        Assert.Contains("--config", missing.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void MissingTraceFileValue_IsReportedAsError()
     {
         var missing = ArgParser.Parse(["acp", "--trace-file"]);

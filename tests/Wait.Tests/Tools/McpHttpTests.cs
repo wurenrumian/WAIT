@@ -285,6 +285,52 @@ public sealed class McpHttpTests
     }
 
     [Fact]
+    public async Task Http_EmptySuccessBodyAfterCallDoesNotReplayAndReportsUnknown()
+    {
+        var callCount = 0;
+        var handler = new FakeHttpHandler(request =>
+        {
+            var (method, id, _) = ParseBody(request);
+            return method switch
+            {
+                "initialize" => McpTestData.JsonResponse(TestStdioServer.Result(id, InitResult())),
+                "notifications/initialized" => McpTestData.EmptyResponse(HttpStatusCode.Accepted),
+                "tools/list" => McpTestData.JsonResponse(
+                    TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"create\"}]}")),
+                "tools/call" => Interlocked.Increment(ref callCount) == 1
+                    ? McpTestData.EmptyResponse(HttpStatusCode.OK)
+                    : McpTestData.JsonResponse(TestStdioServer.Result(id, "{\"content\":[{\"type\":\"text\",\"text\":\"recovered\"}]}")),
+                _ => throw new InvalidOperationException($"Unexpected method {method}"),
+            };
+        });
+
+        var registry = new ToolRegistry();
+        using var trace = new TraceLogger(null);
+        await using var manager = await McpManager.CreateAsync(
+            RemoteConfig(),
+            McpTestData.EmptyCompat(),
+            [],
+            registry,
+            new FakeProcessRunner((_, _) => Task.CompletedTask),
+            trace,
+            Options(handler));
+
+        Assert.True(registry.TryGet("remote/create", out var tool));
+        var first = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.True(first.IsError);
+        Assert.Contains("result_unknown", first.Output);
+        Assert.Equal(1, Volatile.Read(ref callCount));
+
+        var second = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.False(second.IsError);
+        Assert.Equal("recovered", second.Output);
+        Assert.Equal(2, Volatile.Read(ref callCount));
+
+        // The independent call reconnected (initialize + notifications/initialized).
+        Assert.Equal(2, handler.Requests.Count(r => ParseBody(r).Method == "initialize"));
+    }
+
+    [Fact]
     public async Task Http_ToolsCallTimeoutReturnsErrorResult()
     {
         var handler = new FakeHttpHandler(request =>

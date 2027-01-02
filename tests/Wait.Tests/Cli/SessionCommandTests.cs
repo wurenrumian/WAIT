@@ -156,6 +156,138 @@ public sealed class SessionCommandTests : IDisposable
     }
 
     [Fact]
+    public void ToolCallStats_ShowAndList_CountByToolAndKind()
+    {
+        var cwd = Cwd("stats");
+        CreateSession(cwd, "s-stats", store =>
+        {
+            store.AppendUserMessage("do work");
+            store.AppendAssistantMessage(
+                null,
+                toolCalls:
+                [
+                    new SessionToolCall { CallId = "c1", Name = "read", ArgumentsJson = "{\"path\":\"a.cs\"}" },
+                    new SessionToolCall { CallId = "c2", Name = "read", ArgumentsJson = "{\"path\":\"b.cs\"}" },
+                    new SessionToolCall { CallId = "c3", Name = "write", ArgumentsJson = "{\"path\":\"c.cs\"}" },
+                    new SessionToolCall { CallId = "c4", Name = "shell", ArgumentsJson = "{\"command\":\"dir\"}" },
+                    new SessionToolCall { CallId = "c5", Name = "server/tool_x", ArgumentsJson = "{}" },
+                ],
+                stopReason: "tool_use");
+            store.AppendToolResult("c1", "read", "ok");
+            store.AppendAssistantMessage("all done", stopReason: "stop");
+        });
+
+        var showJson = Run(["show", "s-stats", "--json", "--root", SessionsRoot]);
+        Assert.Equal(0, showJson.Exit);
+        using (var doc = JsonDocument.Parse(showJson.Out))
+        {
+            var stats = doc.RootElement.GetProperty("toolCalls");
+            Assert.Equal(5, stats.GetProperty("total").GetInt32());
+            var byTool = stats.GetProperty("byTool").EnumerateArray()
+                .ToDictionary(x => x.GetProperty("name").GetString()!, x => x.GetProperty("count").GetInt32());
+            Assert.Equal(2, byTool["read"]);
+            Assert.Equal(1, byTool["write"]);
+            Assert.Equal(1, byTool["shell"]);
+            Assert.Equal(1, byTool["server/tool_x"]);
+            var byKind = stats.GetProperty("byKind").EnumerateArray()
+                .ToDictionary(x => x.GetProperty("name").GetString()!, x => x.GetProperty("count").GetInt32());
+            Assert.Equal(2, byKind["read"]);
+            Assert.Equal(1, byKind["edit"]);
+            Assert.Equal(1, byKind["execute"]);
+            Assert.Equal(1, byKind["other"]);
+            Assert.Equal("read", stats.GetProperty("byTool")[0].GetProperty("name").GetString());
+        }
+
+        // Breakdown covers the whole session even when --limit trims the shown entries.
+        var showLimitedJson = Run(["show", "s-stats", "--json", "--limit", "1", "--root", SessionsRoot]);
+        Assert.Equal(0, showLimitedJson.Exit);
+        using (var doc = JsonDocument.Parse(showLimitedJson.Out))
+        {
+            Assert.Equal(5, doc.RootElement.GetProperty("toolCalls").GetProperty("total").GetInt32());
+            Assert.Equal(1, doc.RootElement.GetProperty("entries").GetArrayLength());
+        }
+
+        var human = Run(["show", "s-stats", "--root", SessionsRoot]);
+        Assert.Equal(0, human.Exit);
+        Assert.Contains("ToolCalls: 5 (read 2, server/tool_x 1, shell 1, write 1)", human.Out);
+        Assert.Contains("ToolKinds: read 2, edit 1, execute 1, other 1", human.Out);
+
+        var listJson = Run(["list", "--json", "--root", SessionsRoot, "--cwd", cwd]);
+        Assert.Equal(0, listJson.Exit);
+        using (var doc = JsonDocument.Parse(listJson.Out))
+        {
+            var sessions = doc.RootElement.GetProperty("sessions");
+            Assert.Equal(1, sessions.GetArrayLength());
+            var stats = sessions[0].GetProperty("toolCalls");
+            Assert.Equal(5, stats.GetProperty("total").GetInt32());
+            Assert.Equal(2, stats.GetProperty("byTool")[0].GetProperty("count").GetInt32());
+        }
+
+        var table = Run(["list", "--root", SessionsRoot, "--cwd", cwd]);
+        Assert.Equal(0, table.Exit);
+        Assert.Contains("ID\tTITLE\tCWD\tCREATED\tUPDATED\tMODEL\tMSGS\tTOOLS\tBYTES\tLOCKED", table.Out);
+        var row = table.Out.Split('\n').First(line => line.StartsWith("s-stats\t", StringComparison.Ordinal));
+        Assert.Equal("5", row.TrimEnd('\r').Split('\t')[7]);
+    }
+
+    [Fact]
+    public void ToolCallStats_LegacyV1Session_CountsFlatToolCallsArray()
+    {
+        var cwd = Cwd("stats-v1");
+        const string sessionId = "s-stats-v1";
+        var file = CreateSession(cwd, sessionId);
+        var lines = new List<string>
+        {
+            JsonSerializer.Serialize(new
+            {
+                type = "meta",
+                id = "meta-1",
+                timestamp = 1700000000000L,
+                meta = new Dictionary<string, string>
+                {
+                    ["sessionId"] = sessionId,
+                    ["cwd"] = cwd,
+                    ["createdAt"] = "2026-01-02T03:04:05.000Z",
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "message",
+                id = "a1",
+                timestamp = 1700000000001L,
+                role = "assistant",
+                text = "working",
+                toolCalls = new[]
+                {
+                    new { callId = "c1", name = "read", argumentsJson = "{}" },
+                    new { callId = "c2", name = "edit", argumentsJson = "{}" },
+                    new { callId = "c3", name = "edit", argumentsJson = "{}" },
+                },
+            }),
+        };
+        File.WriteAllLines(file, lines, new System.Text.UTF8Encoding(false));
+
+        var show = Run(["show", sessionId, "--json", "--root", SessionsRoot]);
+        Assert.Equal(0, show.Exit);
+        using (var doc = JsonDocument.Parse(show.Out))
+        {
+            var stats = doc.RootElement.GetProperty("toolCalls");
+            Assert.Equal(3, stats.GetProperty("total").GetInt32());
+            Assert.Equal("edit", stats.GetProperty("byTool")[0].GetProperty("name").GetString());
+            Assert.Equal(2, stats.GetProperty("byTool")[0].GetProperty("count").GetInt32());
+        }
+
+        var list = Run(["list", "--json", "--root", SessionsRoot, "--cwd", cwd]);
+        Assert.Equal(0, list.Exit);
+        using (var doc = JsonDocument.Parse(list.Out))
+        {
+            var stats = doc.RootElement.GetProperty("sessions")[0].GetProperty("toolCalls");
+            Assert.Equal(3, stats.GetProperty("total").GetInt32());
+            Assert.Equal(2, stats.GetProperty("byKind")[0].GetProperty("count").GetInt32());
+        }
+    }
+
+    [Fact]
     public void Show_HumanJsonRawLimitWarningsAndMissing()
     {
         var cwd = Cwd("show");
@@ -326,7 +458,8 @@ public sealed class SessionCommandTests : IDisposable
             Assert.Equal("session", actions[0].GetProperty("kind").GetString());
             Assert.Equal("s-old", actions[0].GetProperty("target").GetString());
             Assert.Equal("retention", actions[0].GetProperty("reason").GetString());
-            Assert.True(root.GetProperty("freedBytes").GetInt64() > 0);
+            Assert.Equal(0, root.GetProperty("freedBytes").GetInt64());
+            Assert.True(root.GetProperty("trashedBytes").GetInt64() > 0);
         }
 
         Assert.True(File.Exists(oldFile));
@@ -343,7 +476,8 @@ public sealed class SessionCommandTests : IDisposable
             var root = doc.RootElement;
             Assert.False(root.GetProperty("dryRun").GetBoolean());
             Assert.Equal(1, root.GetProperty("actions").GetArrayLength());
-            Assert.True(root.GetProperty("freedBytes").GetInt64() > 0);
+            Assert.Equal(0, root.GetProperty("freedBytes").GetInt64());
+            Assert.True(root.GetProperty("trashedBytes").GetInt64() > 0);
         }
 
         Assert.False(File.Exists(oldFile));

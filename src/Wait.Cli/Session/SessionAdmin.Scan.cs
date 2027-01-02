@@ -11,7 +11,8 @@ internal readonly record struct SessionFileSummary(
     string Cwd,
     string? Model,
     long Timestamp,
-    int MessageCount);
+    int MessageCount,
+    ToolCallStats? ToolCalls = null);
 
 /// <summary>
 /// Single-pass streaming scanner for JSONL session files. Used by list/prune/search/check so those
@@ -108,6 +109,7 @@ internal static class SessionFileScan
         var cwd = string.Empty;
         long timestamp = 0;
         var messageCount = 0;
+        Dictionary<string, int>? toolCounts = null;
         var hasHeader = false;
         var reader = new ByteLineReader(stream);
         try
@@ -171,6 +173,10 @@ internal static class SessionFileScan
                 else if (kind is LineKind.Message or LineKind.ToolResult)
                 {
                     messageCount++;
+                    if (kind == LineKind.Message)
+                    {
+                        CountToolCalls(line, ref toolCounts);
+                    }
                 }
             }
         }
@@ -179,8 +185,190 @@ internal static class SessionFileScan
             reader.Dispose();
         }
 
-        summary = new SessionFileSummary(title, cwd, model, timestamp, messageCount);
+        summary = new SessionFileSummary(
+            title,
+            cwd,
+            model,
+            timestamp,
+            messageCount,
+            toolCounts is null ? null : ToolCallStats.FromToolCounts(toolCounts));
         return true;
+    }
+
+    /// <summary>
+    /// Accumulates assistant tool-call names from one message line without materializing the
+    /// entry: v2 <c>content</c> parts with <c>type:"toolCall"</c> and legacy v1 <c>toolCalls</c>.
+    /// </summary>
+    private static void CountToolCalls(ReadOnlySpan<byte> utf8, ref Dictionary<string, int>? counts)
+    {
+        if (utf8.IndexOf("toolCall"u8) < 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var reader = new Utf8JsonReader(utf8, isFinalBlock: true, state: default);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return;
+            }
+
+            while (reader.Read())
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("content"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.StartArray)
+                    {
+                        ScanContentToolCalls(ref reader, ref counts);
+                    }
+                }
+                else if (reader.ValueTextEquals("toolCalls"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.StartArray)
+                    {
+                        ScanLegacyToolCalls(ref reader, ref counts);
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+    }
+
+    private static void ScanContentToolCalls(ref Utf8JsonReader reader, ref Dictionary<string, int>? counts)
+    {
+        var arrayDepth = reader.CurrentDepth;
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray && reader.CurrentDepth == arrayDepth)
+            {
+                return;
+            }
+
+            if (reader.TokenType != JsonTokenType.StartObject || reader.CurrentDepth != arrayDepth + 1)
+            {
+                continue;
+            }
+
+            var partDepth = reader.CurrentDepth;
+            var isToolCall = false;
+            string? name = null;
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == partDepth)
+                {
+                    break;
+                }
+
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != partDepth + 1)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("type"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        isToolCall = reader.ValueIsEscaped
+                            ? string.Equals(reader.GetString(), "toolCall", StringComparison.Ordinal)
+                            : reader.ValueSpan.SequenceEqual("toolCall"u8);
+                    }
+                }
+                else if (reader.ValueTextEquals("name"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        name = reader.GetString();
+                    }
+                }
+            }
+
+            if (isToolCall)
+            {
+                IncrementToolCount(ref counts, name);
+            }
+        }
+    }
+
+    private static void ScanLegacyToolCalls(ref Utf8JsonReader reader, ref Dictionary<string, int>? counts)
+    {
+        var arrayDepth = reader.CurrentDepth;
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray && reader.CurrentDepth == arrayDepth)
+            {
+                return;
+            }
+
+            if (reader.TokenType != JsonTokenType.StartObject || reader.CurrentDepth != arrayDepth + 1)
+            {
+                continue;
+            }
+
+            var itemDepth = reader.CurrentDepth;
+            string? name = null;
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == itemDepth)
+                {
+                    break;
+                }
+
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != itemDepth + 1)
+                {
+                    continue;
+                }
+
+                if (reader.ValueTextEquals("name"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        name = reader.GetString();
+                    }
+                }
+            }
+
+            IncrementToolCount(ref counts, name);
+        }
+    }
+
+    private static void IncrementToolCount(ref Dictionary<string, int>? counts, string? name)
+    {
+        var key = string.IsNullOrEmpty(name) ? ToolCallStats.UnknownToolName : name;
+        counts ??= new Dictionary<string, int>(StringComparer.Ordinal);
+        counts[key] = counts.TryGetValue(key, out var count) ? count + 1 : 1;
     }
 
     private readonly record struct HeaderFields(string? Title, string Cwd, string? Model, long Timestamp);

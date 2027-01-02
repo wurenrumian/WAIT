@@ -578,8 +578,9 @@ public sealed class McpStdioTests
     }
 
     [Fact]
-    public async Task Stdio_ToolCallFailureReconnectsAndRetriesOnce()
+    public async Task Stdio_ToolCallFailureAfterSendDoesNotReplayAndReportsUnknown()
     {
+        var callsReceived = 0;
         var script = Script((process, index, method, parameters, id) =>
         {
             switch (method)
@@ -591,8 +592,10 @@ public sealed class McpStdioTests
                 case "tools/list":
                     return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"flaky\",\"description\":\"Flaky\"}]}");
                 case "tools/call":
+                    Interlocked.Increment(ref callsReceived);
                     if (index == 0)
                     {
+                        // The server received the call and exited before answering.
                         process.SimulateExit();
                         return null;
                     }
@@ -606,12 +609,62 @@ public sealed class McpStdioTests
         await using var context = await StdioTestContext.CreateAsync(script, Config());
         Assert.True(context.Registry.TryGet("alpha/flaky", out var tool));
 
+        var first = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+
+        Assert.True(first.IsError);
+        Assert.Contains("result_unknown", first.Output);
+        Assert.Equal(1, Volatile.Read(ref callsReceived));
+        Assert.Equal(1, context.Runner.StartCount);
+
+        // The next independent call reconnects and executes; the failed call was not replayed.
+        var second = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
+        Assert.False(second.IsError);
+        Assert.Equal("recovered", second.Output);
+        Assert.Equal(2, Volatile.Read(ref callsReceived));
+        Assert.Equal(2, context.Runner.StartCount);
+    }
+
+    [Fact]
+    public async Task Stdio_ConnectionSetupFailureBeforeToolCallReconnectsWithinRetryBudget()
+    {
+        var toolCallsReceived = 0;
+        var script = Script((process, index, method, parameters, id) =>
+        {
+            switch (method)
+            {
+                case "initialize":
+                    if (index == 1)
+                    {
+                        // First reconnect attempt fails during initialization: the tool was never sent.
+                        process.SimulateExit();
+                        return null;
+                    }
+
+                    return TestStdioServer.Result(id, InitResult());
+                case "notifications/initialized":
+                    return null;
+                case "tools/list":
+                    return TestStdioServer.Result(id, "{\"tools\":[{\"name\":\"flaky\",\"description\":\"Flaky\"}]}");
+                case "tools/call":
+                    Interlocked.Increment(ref toolCallsReceived);
+                    return TestStdioServer.Result(id, "{\"content\":[{\"type\":\"text\",\"text\":\"recovered\"}]}");
+                default:
+                    return null;
+            }
+        });
+
+        await using var context = await StdioTestContext.CreateAsync(script, Config());
+        Assert.True(context.Registry.TryGet("alpha/flaky", out var tool));
+
+        // Kill the discovered connection so the next call has to reconnect.
+        context.Runner.Processes[0].SimulateExit();
+
         var result = await tool.ExecuteAsync(McpTestData.Invocation(), CancellationToken.None);
 
         Assert.False(result.IsError);
         Assert.Equal("recovered", result.Output);
-        Assert.Equal(2, context.Runner.StartCount);
-        Assert.True(context.Runner.Processes[0].HasExited);
+        Assert.Equal(1, Volatile.Read(ref toolCallsReceived));
+        Assert.Equal(3, context.Runner.StartCount);
     }
 
     [Fact]

@@ -5,22 +5,17 @@ using Wait.Cli.Platform;
 
 namespace Wait.Cli.Tools.Builtin;
 
-public sealed class EditTool : ITool, IToolDiffPreview
+public sealed class EditTool : IPlannedTool
 {
     private const int MaxDiffLineChars = 200;
     private const int MaxDiffHunks = 20;
 
     private readonly IAtomicFileStore _fileStore;
-    private CachedEdit? _cachedEdit;
 
     public EditTool(IAtomicFileStore fileStore)
     {
         _fileStore = fileStore;
     }
-
-    private readonly record struct FileStamp(long Length, DateTime LastWriteUtc);
-
-    private sealed record CachedEdit(EditPlan Plan, FileStamp Stamp);
 
     public string Name => "edit";
 
@@ -37,125 +32,25 @@ public sealed class EditTool : ITool, IToolDiffPreview
 
     public Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct)
     {
-        var args = invocation.Arguments;
-        EditPlan plan;
-        if (!TryReuseCachedPlan(args, invocation.Cwd, out plan) &&
-            !TryPrepare(args, invocation.Cwd, out plan, out var error))
+        if (invocation.Plan is IToolPlan planned)
+        {
+            return planned.ExecuteAsync(invocation, ct);
+        }
+
+        if (!TryPrepare(invocation.Arguments, invocation.Cwd, out var plan, out var error))
         {
             return Task.FromResult(ToolArguments.Error(error));
         }
 
-        _cachedEdit = null;
-        try
-        {
-            _fileStore.WriteAllText(plan.FullPath, plan.Updated);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            return Task.FromResult(ToolArguments.Error($"Failed to write '{plan.RawPath}': {ex.Message}"));
-        }
-
-        var output = BuildDiff(plan.Content, plan.OldString, plan.NewString, plan.Indices);
-        return Task.FromResult(new ToolResult(
-            output,
-            IsError: false,
-            Kind: "edit",
-            Locations: new[] { new ToolLocation(plan.FullPath, plan.FirstLine) },
-            Diffs: new[] { new ToolDiff(plan.FullPath, plan.Content, plan.Updated) }));
+        return plan.ExecuteAsync(invocation, ct);
     }
 
-    public IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd)
+    public IToolPlan? PreparePlan(JsonElement arguments, string cwd) =>
+        TryPrepare(arguments, cwd, out var plan, out _) ? plan : null;
+
+    private bool TryPrepare(JsonElement args, string cwd, out FileMutationPlan plan, out string error)
     {
-        if (!TryPrepare(arguments, cwd, out var plan, out _))
-        {
-            _cachedEdit = null;
-            return null;
-        }
-
-        _cachedEdit = new CachedEdit(plan, plan.Stamp);
-        return [new ToolDiff(plan.FullPath, plan.Content, plan.Updated)];
-    }
-
-    private bool TryReuseCachedPlan(JsonElement args, string cwd, out EditPlan plan)
-    {
-        plan = default;
-        var cached = _cachedEdit;
-        if (cached is null || !ToolArguments.IsObject(args))
-        {
-            return false;
-        }
-
-        var existing = cached.Plan;
-        if (!string.Equals(ToolArguments.TryReadString(args, "path"), existing.RawPath, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!ToolArguments.TryGetRequiredStringAlias(args, "oldString", "old_string", out var oldString, out _) ||
-            !ToolArguments.TryGetRequiredStringAlias(args, "newString", "new_string", out var newString, out _) ||
-            !ToolArguments.TryGetOptionalBoolAlias(args, "replaceAll", "replace_all", out var replaceAllOpt, out _))
-        {
-            return false;
-        }
-
-        if (!string.Equals(oldString, existing.OldString, StringComparison.Ordinal) ||
-            !string.Equals(newString, existing.NewString, StringComparison.Ordinal) ||
-            (replaceAllOpt ?? false) != existing.ReplaceAll)
-        {
-            return false;
-        }
-
-        if (!ToolArguments.TryResolvePath(cwd, existing.RawPath, out var fullPath, out _) ||
-            !string.Equals(fullPath, existing.FullPath, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!TryGetStamp(fullPath, out var stamp) || stamp != cached.Stamp)
-        {
-            return false;
-        }
-
-        plan = existing;
-        return true;
-    }
-
-    private static bool TryGetStamp(string fullPath, out FileStamp stamp)
-    {
-        try
-        {
-            var info = new FileInfo(fullPath);
-            if (!info.Exists)
-            {
-                stamp = default;
-                return false;
-            }
-
-            stamp = new FileStamp(info.Length, info.LastWriteTimeUtc);
-            return true;
-        }
-        catch
-        {
-            stamp = default;
-            return false;
-        }
-    }
-
-    private readonly record struct EditPlan(
-        string RawPath,
-        string FullPath,
-        string Content,
-        string OldString,
-        string NewString,
-        string Updated,
-        int FirstLine,
-        List<int> Indices,
-        bool ReplaceAll,
-        FileStamp Stamp);
-
-    private bool TryPrepare(JsonElement args, string cwd, out EditPlan plan, out string error)
-    {
-        plan = default;
+        plan = null!;
         if (!ToolArguments.IsObject(args))
         {
             error = "Arguments must be a JSON object.";
@@ -199,16 +94,10 @@ public sealed class EditTool : ITool, IToolDiffPreview
             return false;
         }
 
-        if (!TryGetStamp(fullPath, out var stamp))
-        {
-            error = $"File not found: {rawPath}";
-            return false;
-        }
-
-        string? content;
+        FileSnapshot baseline;
         try
         {
-            content = _fileStore.ReadAllTextOrNull(fullPath);
+            baseline = FileSnapshot.Read(fullPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -216,9 +105,15 @@ public sealed class EditTool : ITool, IToolDiffPreview
             return false;
         }
 
-        if (content is null)
+        if (!baseline.Exists)
         {
             error = $"File not found: {rawPath}";
+            return false;
+        }
+
+        if (!TextFileCodec.TryDecode(baseline.Bytes, out var content, out var encoding, out var decodeError))
+        {
+            error = $"Cannot edit '{rawPath}': file is {decodeError}; use write to replace it explicitly.";
             return false;
         }
 
@@ -240,8 +135,22 @@ public sealed class EditTool : ITool, IToolDiffPreview
         var updated = replaceAll
             ? ReplaceAll(content, oldString, newString, indices)
             : ReplaceOnce(content, oldString, newString, indices[0]);
-
-        plan = new EditPlan(rawPath, fullPath, content, oldString, newString, updated, firstLine, indices, replaceAll, stamp);
+        var output = BuildDiff(content, oldString, newString, indices);
+        var diffs = new[] { new ToolDiff(fullPath, content, updated) };
+        var success = new ToolResult(
+            output,
+            IsError: false,
+            Kind: "edit",
+            Locations: new[] { new ToolLocation(fullPath, firstLine) },
+            Diffs: diffs);
+        plan = new FileMutationPlan(
+            _fileStore,
+            rawPath,
+            fullPath,
+            baseline,
+            TextFileCodec.Encode(updated, encoding),
+            success,
+            diffs);
         error = string.Empty;
         return true;
     }

@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Providers;
@@ -55,7 +57,7 @@ public sealed class SseProviderClientBaseTests
                 }
             }
 
-            public void Complete(List<ModelStreamEvent> events)
+            public void Complete(List<ModelStreamEvent> events, bool sawDoneMarker)
                 => events.Add(new CompletedEvent("end_turn"));
         }
     }
@@ -274,6 +276,150 @@ public sealed class SseProviderClientBaseTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await ProviderFixtures.CollectAsync(client.StreamAsync(Request(), cts.Token)));
         Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task TimeoutStream_FirstEventAndIdleTimeouts_FireFromTimeProvider()
+    {
+        var clock = new FiringTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        var hanging = new HangingStream([]);
+        await using var stream = new ProviderStreamTimeoutStream(
+            hanging,
+            clock,
+            ProviderStreamTimeouts.FirstEvent,
+            ProviderStreamTimeouts.Idle);
+        var buffer = new byte[64];
+        var firstRead = stream.ReadAsync(buffer).AsTask();
+        await hanging.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(ProviderStreamTimeouts.FirstEvent + TimeSpan.FromSeconds(1));
+
+        var firstEx = await Assert.ThrowsAsync<ProviderRequestException>(() => firstRead);
+        Assert.Contains("first event", firstEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var initial = Encoding.UTF8.GetBytes("data: hi\n\n");
+        var hangingAfterEvent = new HangingStream(initial);
+        var clock2 = new FiringTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        await using var stream2 = new ProviderStreamTimeoutStream(
+            hangingAfterEvent,
+            clock2,
+            ProviderStreamTimeouts.FirstEvent,
+            ProviderStreamTimeouts.Idle);
+        Assert.Equal(initial.Length, await stream2.ReadAsync(buffer));
+        stream2.MarkFirstEvent();
+        var idleRead = stream2.ReadAsync(buffer).AsTask();
+        await hangingAfterEvent.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        clock2.Advance(ProviderStreamTimeouts.Idle + TimeSpan.FromSeconds(1));
+
+        var idleEx = await Assert.ThrowsAsync<ProviderRequestException>(() => idleRead);
+        Assert.Contains("idle", idleEx.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TimeoutStream_ConsumerDelayBetweenReads_DoesNotCountAsIdle()
+    {
+        var clock = new FiringTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        var hanging = new HangingStream(Encoding.UTF8.GetBytes("first"));
+        await using var stream = new ProviderStreamTimeoutStream(
+            hanging,
+            clock,
+            ProviderStreamTimeouts.FirstEvent,
+            ProviderStreamTimeouts.Idle);
+        var buffer = new byte[64];
+        Assert.Equal(5, await stream.ReadAsync(buffer));
+        stream.MarkFirstEvent();
+
+        // The consumer holds the event for longer than the idle budget before pulling again.
+        clock.Advance(ProviderStreamTimeouts.Idle + TimeSpan.FromMinutes(1));
+
+        var read = stream.ReadAsync(buffer).AsTask();
+        await hanging.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(read.IsCompleted);
+        clock.Advance(ProviderStreamTimeouts.Idle - TimeSpan.FromSeconds(1));
+        await Task.Yield();
+        Assert.False(read.IsCompleted);
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(() => read);
+        Assert.Contains("idle", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TimeoutStream_OuterCancellationWinsOverTimeout()
+    {
+        var clock = new FiringTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        var hanging = new HangingStream([]);
+        await using var stream = new ProviderStreamTimeoutStream(
+            hanging,
+            clock,
+            ProviderStreamTimeouts.FirstEvent,
+            ProviderStreamTimeouts.Idle);
+        using var cts = new CancellationTokenSource();
+        var read = stream.ReadAsync(new byte[64], cts.Token).AsTask();
+        await hanging.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+    }
+
+    [Fact]
+    public async Task StreamAsync_FirstEventTimeout_IsEnforcedThroughBaseClient()
+    {
+        var clock = new FiringTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
+        var hanging = new HangingStream([]);
+        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(hanging)
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") },
+            },
+        });
+        using var http = new HttpClient(handler);
+        var client = new TestStreamClient(http, clock);
+        var collect = ProviderFixtures.CollectAsync(client.StreamAsync(Request()));
+        await hanging.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(ProviderStreamTimeouts.FirstEvent + TimeSpan.FromSeconds(1));
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(() => collect);
+        Assert.Contains("first event", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class HangingStream(byte[] initial) : Stream
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _position;
+
+        public Task Started => _started.Task;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position < initial.Length)
+            {
+                var count = Math.Min(buffer.Length, initial.Length - _position);
+                initial.AsSpan(_position, count).CopyTo(buffer.Span);
+                _position += count;
+                return count;
+            }
+
+            _started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class FailingStream(byte[] initial) : Stream

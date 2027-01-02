@@ -27,6 +27,10 @@ public static class DoctorCommand
         output.WriteLine($"omp_compat_mcp_servers: {compat.McpServers.Count}");
         output.WriteLine($"config_files: {(config.Sources.Count == 0 ? "(none)" : string.Join(", ", config.Sources.Select(s => s.Path)))}");
         output.WriteLine($"config_warnings: {config.Warnings.Count}");
+        foreach (var warning in config.Warnings)
+        {
+            output.WriteLine($"config_warning: {warning}");
+        }
         output.WriteLine($"mcp_servers_config: {config.Config.Mcp?.Servers?.Count ?? 0}");
         output.WriteLine($"gateway_probe: {gatewayProbe}");
         return 0;

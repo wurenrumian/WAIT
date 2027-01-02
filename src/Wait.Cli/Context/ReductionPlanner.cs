@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
@@ -182,34 +183,65 @@ public sealed partial class ReductionPlanner
     }
 
     /// <summary>
-    /// L2 image over-cap eviction as message-level <c>images</c> reductions. Messages already covered
-    /// by an existing reduction are skipped.
+    /// L2 image over-cap eviction, one attachment at a time. Attachment locators are the original
+    /// message id plus the original attachment index (0-based among that message's images), so
+    /// duplicates of the same blob are distinct and earlier partial reductions never renumber
+    /// later ones. Existing whole-message image reductions are skipped.
     /// </summary>
     public IReadOnlyList<ReductionEntry> PlanImageEviction(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ReductionEntry> existingReductions,
-        int maxImages)
+        int maxImages,
+        IReadOnlyList<ChatMessage>? rawMessages = null)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(existingReductions);
 
-        var owners = new List<int>();
+        Dictionary<string, ChatMessage>? rawById = null;
+        if (rawMessages is not null)
+        {
+            rawById = new Dictionary<string, ChatMessage>(rawMessages.Count, StringComparer.Ordinal);
+            foreach (var raw in rawMessages)
+            {
+                if (raw is not null)
+                {
+                    rawById[raw.Id] = raw;
+                }
+            }
+        }
+
+        var owners = new List<(int MessageIndex, string MessageId, int AttachmentIndex)>();
         for (var i = 0; i < messages.Count; i++)
         {
             var message = messages[i];
-            foreach (var part in message.Parts)
+            if (HasFullImageCover(existingReductions, message.Id))
             {
-                if (part is ImagePart)
+                // Legacy/whole-message image reduction already removed every attachment here.
+                continue;
+            }
+
+            var viewAttachmentCount = CountImageAttachments(message);
+            if (viewAttachmentCount == 0)
+            {
+                continue;
+            }
+
+            var original = rawById is not null && rawById.TryGetValue(message.Id, out var raw) ? raw : message;
+            var originalCount = Math.Max(viewAttachmentCount, CountImageAttachments(original));
+            var dropped = CollectDroppedImageIndexes(existingReductions, message.Id);
+            var available = new List<int>(originalCount);
+            for (var index = 0; index < originalCount; index++)
+            {
+                if (!dropped.Contains(index))
                 {
-                    owners.Add(i);
+                    available.Add(index);
                 }
-                else if (part is ToolResultPart { Images: { Count: > 0 } images })
-                {
-                    for (var k = 0; k < images.Count; k++)
-                    {
-                        owners.Add(i);
-                    }
-                }
+            }
+
+            for (var k = 0; k < viewAttachmentCount; k++)
+            {
+                var originalIndex = k < available.Count ? available[k] : k;
+                owners.Add((i, message.Id, originalIndex));
             }
         }
 
@@ -225,42 +257,218 @@ public sealed partial class ReductionPlanner
             return [];
         }
 
-        var covered = CollectCovered(existingReductions);
+        // Oldest attachments first; group evicted indexes per message preserving order.
         var affected = new List<int>();
-        var seenAffected = new HashSet<int>();
+        var evictedByMessage = new Dictionary<int, HashSet<int>>();
         for (var i = 0; i < evictCount; i++)
         {
-            var messageIndex = owners[i];
-            if (seenAffected.Add(messageIndex))
+            var owner = owners[i];
+            if (!evictedByMessage.TryGetValue(owner.MessageIndex, out var indexes))
             {
-                affected.Add(messageIndex);
+                indexes = [];
+                evictedByMessage[owner.MessageIndex] = indexes;
+                affected.Add(owner.MessageIndex);
             }
+
+            indexes.Add(owner.AttachmentIndex);
         }
 
         var entries = new List<ReductionEntry>(affected.Count);
         foreach (var messageIndex in affected)
         {
             var message = messages[messageIndex];
-            if (IsCovered(covered, message.Id, CoveredImages))
+            var evicted = evictedByMessage[messageIndex];
+            var dropKinds = evicted.Order().Select(index => "image:" + index.ToString(CultureInfo.InvariantCulture)).ToList();
+            var tokensBefore = TokenEstimator.EstimateMessage(message);
+
+            // Map original attachment indexes to current view positions for an accurate token delta.
+            var viewPositions = new HashSet<int>();
+            var original = rawById is not null && rawById.TryGetValue(message.Id, out var raw) ? raw : message;
+            var dropped = CollectDroppedImageIndexes(existingReductions, message.Id);
+            var originalCount = Math.Max(CountImageAttachments(message), CountImageAttachments(original));
+            var viewPosition = 0;
+            for (var originalIndex = 0; originalIndex < originalCount; originalIndex++)
             {
-                continue;
+                if (dropped.Contains(originalIndex))
+                {
+                    continue;
+                }
+
+                if (evicted.Contains(originalIndex))
+                {
+                    viewPositions.Add(viewPosition);
+                }
+
+                viewPosition++;
             }
 
-            var tokensBefore = TokenEstimator.EstimateMessage(message);
-            var tokensAfter = EstimateAfterDrop(message, dropThinking: false, dropImages: true);
+            var after = RemoveViewImageAttachments(message, viewPositions);
+            var tokensAfter = TokenEstimator.EstimateMessage(after);
             entries.Add(new ReductionEntry(
                 NewId(),
                 "images",
                 [message.Id],
                 null,
                 null,
-                ["image"],
+                dropKinds,
                 tokensBefore,
                 tokensAfter,
                 NowMs()));
         }
 
         return entries;
+    }
+
+    internal const string ImageDropIndexPrefix = "image:";
+
+    private static bool HasFullImageCover(IReadOnlyList<ReductionEntry> reductions, string messageId)
+    {
+        foreach (var reduction in reductions)
+        {
+            if (reduction.TargetEventIds is not { Count: > 0 } targets || !targets.Contains(messageId, StringComparer.Ordinal))
+            {
+                continue;
+            }
+
+            if (reduction.DropPartKinds is { Count: > 0 } drops)
+            {
+                foreach (var drop in drops)
+                {
+                    if (string.Equals(drop, "image", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(drop, "images", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+
+                var hasIndexedDrop = drops.Any(static drop =>
+                    drop.StartsWith(ImageDropIndexPrefix, StringComparison.OrdinalIgnoreCase));
+                if (!hasIndexedDrop &&
+                    string.Equals(reduction.Kind, "images", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            else if (string.Equals(reduction.Kind, "images", StringComparison.OrdinalIgnoreCase))
+            {
+                // Legacy whole-message images reduction with no explicit drop kinds.
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<int> CollectDroppedImageIndexes(IReadOnlyList<ReductionEntry> reductions, string messageId)
+    {
+        var result = new HashSet<int>();
+        foreach (var reduction in reductions)
+        {
+            if (reduction.TargetEventIds is not { Count: > 0 } targets ||
+                !targets.Contains(messageId, StringComparer.Ordinal) ||
+                reduction.DropPartKinds is not { Count: > 0 } drops)
+            {
+                continue;
+            }
+
+            foreach (var drop in drops)
+            {
+                if (drop.StartsWith(ImageDropIndexPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(
+                        drop.AsSpan(ImageDropIndexPrefix.Length),
+                        NumberStyles.None,
+                        CultureInfo.InvariantCulture,
+                        out var index))
+                {
+                    result.Add(index);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static int CountImageAttachments(ChatMessage message)
+    {
+        var count = 0;
+        foreach (var part in message.Parts)
+        {
+            if (part is ImagePart)
+            {
+                count++;
+            }
+            else if (part is ToolResultPart { Images: { Count: > 0 } images })
+            {
+                count += images.Count;
+            }
+        }
+
+        return count;
+    }
+
+    private static ChatMessage RemoveViewImageAttachments(ChatMessage message, HashSet<int> positions)
+    {
+        if (positions.Count == 0)
+        {
+            return message;
+        }
+
+        var parts = new List<ContentPart>(message.Parts.Count);
+        var attachment = 0;
+        foreach (var part in message.Parts)
+        {
+            if (part is ImagePart)
+            {
+                if (!positions.Contains(attachment))
+                {
+                    parts.Add(part);
+                }
+
+                attachment++;
+            }
+            else if (part is ToolResultPart { Images: { Count: > 0 } images } result)
+            {
+                List<ImagePart>? remaining = null;
+                for (var i = 0; i < images.Count; i++)
+                {
+                    if (positions.Contains(attachment + i))
+                    {
+                        if (remaining is null)
+                        {
+                            remaining = new List<ImagePart>(images.Count - 1);
+                            for (var k = 0; k < i; k++)
+                            {
+                                remaining.Add(images[k]);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        remaining?.Add(images[i]);
+                    }
+                }
+
+                attachment += images.Count;
+                if (remaining is null)
+                {
+                    parts.Add(part);
+                }
+                else if (remaining.Count == 0)
+                {
+                    parts.Add(new ToolResultPart(result.CallId, result.Content, result.IsError, Images: null));
+                }
+                else
+                {
+                    parts.Add(new ToolResultPart(result.CallId, result.Content, result.IsError, remaining));
+                }
+            }
+            else
+            {
+                parts.Add(part);
+            }
+        }
+
+        return new ChatMessage(message.Id, message.Role, parts);
     }
 
     private (List<ReductionEntry> Entries, List<string?> OverflowContents) PlanCore(

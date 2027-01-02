@@ -98,19 +98,174 @@ public sealed class ShellResolverTests
     }
 
     [Fact]
-    public void Resolve_GitBashAutoDetected_WhenInstalled()
+    public void Resolve_Auto_MatchesDetectedShell()
     {
-        var (kind, _) = DoctorCommand.DetectAutoShell();
-        if (!string.Equals(kind, "git-bash", StringComparison.OrdinalIgnoreCase))
+        var plan = ShellResolver.Resolve(new ShellConfig { Kind = "auto" });
+        var (detectedKind, detectedPath) = ShellResolver.DetectAutoShell();
+
+        Assert.Equal(detectedKind, plan.Kind);
+        Assert.Equal(detectedPath, plan.FileName);
+        Assert.Contains(plan.Kind, new[] { "pwsh", "git-bash", "powershell", "cmd" });
+    }
+
+    [Fact]
+    public void DetectAutoShellCore_PrefersGitBashOverPowerShell()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        try
         {
-            return;
+            var psDir = Directory.CreateDirectory(Path.Combine(root, "ps")).FullName;
+            var ps = Path.Combine(psDir, "powershell.exe");
+            File.WriteAllText(ps, string.Empty);
+            string? probedGit = null;
+
+            var (kind, path) = ShellResolver.DetectAutoShellCore(
+                new[] { psDir },
+                programFiles: null,
+                comspec: null,
+                windowsDir: null,
+                isGitBash: candidate => RecordAndMatch(candidate, ref probedGit));
+
+            Assert.Equal("git-bash", kind);
+            Assert.Equal(probedGit, path);
+            Assert.EndsWith("bash.exe", path, StringComparison.OrdinalIgnoreCase);
         }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
 
-        var plan = ShellResolver.Resolve(new ShellConfig { Kind = "git-bash" });
+    [Fact]
+    public void DetectAutoShellCore_PwshBeatsGitBash()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var pwshDir = Directory.CreateDirectory(Path.Combine(root, "pwsh")).FullName;
+            var pwsh = Path.Combine(pwshDir, "pwsh.exe");
+            File.WriteAllText(pwsh, string.Empty);
 
-        Assert.Equal("git-bash", plan.Kind);
-        Assert.True(File.Exists(plan.FileName));
-        Assert.Equal(new[] { "-c" }, plan.PrefixArgs);
+            var (kind, path) = ShellResolver.DetectAutoShellCore(
+                new[] { pwshDir },
+                programFiles: null,
+                comspec: null,
+                windowsDir: null,
+                isGitBash: static _ => true);
+
+            Assert.Equal("pwsh", kind);
+            Assert.Equal(pwsh, path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public void DetectAutoShellCore_PrefersPwshOnPathOverPowerShell()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var psDir = Directory.CreateDirectory(Path.Combine(root, "ps")).FullName;
+            var pwshDir = Directory.CreateDirectory(Path.Combine(root, "pwsh")).FullName;
+            var ps = Path.Combine(psDir, "powershell.exe");
+            var pwsh = Path.Combine(pwshDir, "pwsh.exe");
+            File.WriteAllText(ps, string.Empty);
+            File.WriteAllText(pwsh, string.Empty);
+
+            var (kind, path) = ShellResolver.DetectAutoShellCore(new[] { psDir, pwshDir }, null, @"C:\Windows\System32\cmd.exe", null, static _ => false);
+
+            Assert.Equal("pwsh", kind);
+            Assert.Equal(pwsh, path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public void DetectAutoShellCore_FallsBackToInstalledPwshUnderProgramFiles()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var psDir = Directory.CreateDirectory(Path.Combine(root, "ps")).FullName;
+            var profileDir = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+            var installed = Path.Combine(profileDir, "PowerShell", "7", "pwsh.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(installed)!);
+            File.WriteAllText(Path.Combine(psDir, "powershell.exe"), string.Empty);
+            File.WriteAllText(installed, string.Empty);
+
+            var (kind, path) = ShellResolver.DetectAutoShellCore(new[] { psDir }, profileDir, null, null, static _ => false);
+
+            Assert.Equal("pwsh", kind);
+            Assert.Equal(installed, path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public void DetectAutoShellCore_UsesPowerShellWhenPwshMissing()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var psDir = Directory.CreateDirectory(Path.Combine(root, "ps")).FullName;
+            var ps = Path.Combine(psDir, "powershell.exe");
+            File.WriteAllText(ps, string.Empty);
+
+            var (kind, path) = ShellResolver.DetectAutoShellCore(new[] { psDir }, null, null, null, static _ => false);
+
+            Assert.Equal("powershell", kind);
+            Assert.Equal(ps, path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public void DetectAutoShellCore_FallsBackToCmdWithoutPowerShell()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "w8-auto-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var comspec = @"C:\Windows\System32\cmd.exe";
+            var (kind, path) = ShellResolver.DetectAutoShellCore(new[] { root }, Path.Combine(root, "empty-profile"), comspec, Path.Combine(root, "nowhere"), static _ => false);
+
+            Assert.Equal("cmd", kind);
+            Assert.Equal(comspec, path);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static bool RecordAndMatch(string candidate, ref string? matched)
+    {
+        matched ??= candidate;
+        return true;
+    }
+
+    private static void TryDelete(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch
+        {
+            // Best-effort cleanup.
+        }
     }
 
     [Fact]

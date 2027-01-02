@@ -756,6 +756,12 @@ test("agent declaration matches WAIT's contract", () => {
     assert.notEqual(alias, agent.id);
   }
   assert.deepEqual(agent.merge, ["provider.magpie.options", "provider.magpie.models"]);
+  assert.deepEqual(agent.library, {
+    instructions: "~/.config/wait/AGENTS.md",
+    mcp: "~/.config/wait/config.jsonc",
+    mcpFormat: "opencode",
+    skills: "~/.agents/skills",
+  });
   assert.match(agent.notice, /restart/i);
   assert.match(agent.notice, /new .*session/i);
   assert.match(agent.notice, /w8/);
@@ -777,6 +783,7 @@ test("connect writes the gateway and selected model entry for a normal model", (
   const out = connect({ gateway: GATEWAY, model: CLAUDE, models: [CLAUDE] });
   assert.deepEqual(Object.keys(out).sort(), [
     "provider.magpie.api",
+    "provider.magpie.auth",
     "provider.magpie.baseURL",
     "provider.magpie.models",
     "provider.magpie.options",
@@ -784,6 +791,9 @@ test("connect writes the gateway and selected model entry for a normal model", (
   ]);
   assert.equal(out["provider.magpie.api"], "openai-completions");
   assert.equal(out["provider.magpie.baseURL"], GATEWAY.v1);
+  // WAIT's omp compat layer has `auth: none` for magpie; override it so the
+  // gateway key is sent and Magpie attributes calls to the `wait` agent.
+  assert.equal(out["provider.magpie.auth"], "apiKey");
   assert.deepEqual(out["provider.magpie.options"], { apiKey: GATEWAY.key });
   assert.equal(out["provider.magpie.options.apiKey"], GATEWAY.key);
   assert.deepEqual(out["provider.magpie.models"], {
@@ -884,6 +894,7 @@ test("connect adds provider.magpie + model entry and disconnect restores the use
   assert.equal(after.model, "magpie/anthropic/claude-sonnet-4-5");
   assert.equal(after.provider.magpie.api, "openai-completions");
   assert.equal(after.provider.magpie.baseURL, GATEWAY.v1);
+  assert.equal(after.provider.magpie.auth, "apiKey");
   assert.equal(after.provider.magpie.options.apiKey, GATEWAY.key);
   assert.deepEqual(after.provider.magpie.models[CLAUDE.id], {
     name: "Claude Sonnet 4.5",
@@ -904,6 +915,7 @@ test("connect adds provider.magpie + model entry and disconnect restores the use
   assert.equal(stillWired(text, st, GATEWAY.key), true);
   assert.deepEqual(Object.keys(st.wrote).sort(), [
     "provider.magpie.api",
+    "provider.magpie.auth",
     "provider.magpie.baseURL",
     "provider.magpie.options.apiKey",
   ]);

@@ -22,14 +22,22 @@ public sealed class McpProtocolException : Exception
 /// <summary>Raised when the underlying MCP transport fails (pipe closed, HTTP error, bad payload).</summary>
 public sealed class McpTransportException : Exception
 {
-    public McpTransportException(string message)
+    /// <summary>
+    /// True when the request may have reached the server (write started, response awaited or
+    /// unparseable). False only when the request provably never left the client.
+    /// </summary>
+    public bool RequestSent { get; }
+
+    public McpTransportException(string message, bool requestSent = false)
         : base(message)
     {
+        RequestSent = requestSent;
     }
 
-    public McpTransportException(string message, Exception? inner)
+    public McpTransportException(string message, Exception? inner, bool requestSent = false)
         : base(message, inner)
     {
+        RequestSent = requestSent;
     }
 }
 
@@ -222,8 +230,11 @@ public sealed class McpConnection : IAsyncDisposable
 
     internal static ToolResult MapToolResult(JsonElement result)
     {
+        const int MaxStructuredFallbackChars = 16 * 1024;
+
         var texts = new List<string>();
         var images = new List<ImagePart>();
+        JsonElement? structured = null;
         var isError = false;
 
         if (result.ValueKind == JsonValueKind.Object)
@@ -231,6 +242,12 @@ public sealed class McpConnection : IAsyncDisposable
             if (result.TryGetProperty("isError", out var errorFlag) && errorFlag.ValueKind == JsonValueKind.True)
             {
                 isError = true;
+            }
+
+            if (result.TryGetProperty("structuredContent", out var structuredProp)
+                && structuredProp.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                structured = structuredProp.Clone();
             }
 
             if (result.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
@@ -267,10 +284,23 @@ public sealed class McpConnection : IAsyncDisposable
             }
         }
 
+        var output = string.Join("\n", texts);
+        if (output.Length == 0 && structured is { } structuredValue)
+        {
+            // Pure structured responses still need a bounded text representation for models and
+            // existing string-returning script contracts; the structured value stays in RawOutput.
+            var json = structuredValue.GetRawText();
+            output = json.Length <= MaxStructuredFallbackChars
+                ? json
+                : json[..MaxStructuredFallbackChars] +
+                  $"\n[structured content truncated: {json.Length - MaxStructuredFallbackChars} chars omitted]";
+        }
+
         return new ToolResult(
-            string.Join("\n", texts),
+            output,
             isError,
-            images.Count > 0 ? images : null);
+            images.Count > 0 ? images : null,
+            RawOutput: structured);
     }
 
     private static void MapResource(JsonElement item, List<string> texts, List<ImagePart> images)

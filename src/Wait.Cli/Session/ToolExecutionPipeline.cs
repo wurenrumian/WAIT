@@ -18,6 +18,10 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
 {
     private const int MaxAcpDiffBytes = 8 * 1024 * 1024;
 
+    // Hosts cap inline image content blocks (Orca: 10 MiB decoded per image, 16 MiB NDJSON frame),
+    // so oversized images stay in the model context and session store but are not echoed over ACP.
+    private const int MaxAcpImageBase64Chars = 8 * 1024 * 1024;
+
     private readonly ToolRegistry _registry;
     private readonly PermissionCoordinator _permissions;
     private readonly ToolOutputTruncator _truncator;
@@ -78,17 +82,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             "compact" => "compact: summarize earlier turns",
             _ => $"{displayName}: {TruncateText(GetString(args, "path") ?? toolCall.Name, 60)}",
         };
-        var kind = tool?.PermissionAction switch
-        {
-            "read" => "read",
-            "edit" => "edit",
-            "shell" or "execute" => "execute",
-            "webfetch" => "fetch",
-            "websearch" => "search",
-            "glob" or "grep" => "search",
-            "mcp" => "other",
-            _ => "other",
-        };
+        var kind = ToolKinds.FromPermissionAction(tool?.PermissionAction);
         var inputLocations = ResolveInputLocations(args, _session.Cwd, tool?.Name);
 
         await _host.SendToolUpdateAsync(_session.SessionId, new AcpToolCallUpdate(
@@ -110,7 +104,8 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
 
         var action = tool.PermissionAction;
         var resource = tool.PermissionResource(args, _session.Cwd);
-        var previewDiffs = PreviewToolDiffs(tool, args);
+        var plan = PrepareToolPlan(tool, args);
+        var previewDiffs = plan?.Diffs;
         var permissionCall = new AcpPermissionToolCall(
             toolCall.CallId,
             title,
@@ -228,6 +223,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                 LogsDirectory = _session.LogsDirectory,
                 SubToolCaller = ExecuteSubToolFromJsonAsync,
                 RequestCompact = _session.RequestCompact,
+                Plan = plan,
             };
             result = await tool.ExecuteAsync(invocation, ct).ConfigureAwait(false);
         }
@@ -351,6 +347,7 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         }
 
         var truncated = _truncator.Truncate(result.Output ?? string.Empty);
+        var preparedImages = result.Images is { Count: > 0 } ? PrepareImagesForStorage(result.Images) : null;
         await SendSubToolUpdateAsync(
             subCallId,
             result.IsError ? "failed" : "completed",
@@ -358,12 +355,13 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             result.RawOutput,
             ct,
             result.Locations,
-            result.Diffs).ConfigureAwait(false);
+            result.Diffs,
+            preparedImages).ConfigureAwait(false);
 
         return new ToolExecutionOutcome(
             truncated.Text,
             result.IsError,
-            result.Images,
+            preparedImages,
             result.Title,
             result.Kind,
             result.Locations,
@@ -438,13 +436,14 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         JsonElement? rawOutput,
         CancellationToken ct,
         IReadOnlyList<ToolLocation>? locations = null,
-        IReadOnlyList<ToolDiff>? diffs = null)
+        IReadOnlyList<ToolDiff>? diffs = null,
+        IReadOnlyList<ImagePart>? images = null)
     {
         await _host.SendToolUpdateAsync(_session.SessionId, new AcpToolCallUpdate(
             SessionUpdate: "tool_call_update",
             ToolCallId: callId,
             Status: status,
-            Content: BuildToolContent(output, diffs),
+            Content: BuildToolContent(output, diffs, images),
             RawOutput: rawOutput,
             Locations: ToAcpLocations(locations)), ct).ConfigureAwait(false);
     }
@@ -468,17 +467,42 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             SessionUpdate: "tool_call_update",
             ToolCallId: toolCall.CallId,
             Status: isError ? "failed" : "completed",
-            Content: BuildToolContent(output, diffs),
+            Content: BuildToolContent(output, diffs, images),
             RawOutput: rawOutput,
             Locations: ToAcpLocations(locations)), ct).ConfigureAwait(false);
     }
 
-    private static List<AcpToolContentItem>? BuildToolContent(string? output, IReadOnlyList<ToolDiff>? diffs)
+    private List<AcpToolContentItem>? BuildToolContent(
+        string? output,
+        IReadOnlyList<ToolDiff>? diffs,
+        IReadOnlyList<ImagePart>? images = null)
     {
         var items = new List<AcpToolContentItem>();
         if (output is not null)
         {
             items.Add(new AcpToolContentItem("content", new AcpContentBlock("text", Text: output)));
+        }
+
+        if (images is { Count: > 0 })
+        {
+            foreach (var image in images)
+            {
+                if (image.Data is not { Length: > 0 })
+                {
+                    continue;
+                }
+
+                var base64 = Convert.ToBase64String(image.Data);
+                if (base64.Length > MaxAcpImageBase64Chars)
+                {
+                    _trace.Log("images", $"image omitted from ACP tool content: {base64.Length} base64 chars > {MaxAcpImageBase64Chars}");
+                    continue;
+                }
+
+                items.Add(new AcpToolContentItem(
+                    "content",
+                    new AcpContentBlock("image", MimeType: image.MimeType, Data: base64)));
+            }
         }
 
         if (diffs is { Count: > 0 })
@@ -552,16 +576,16 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             : null;
     }
 
-    private IReadOnlyList<ToolDiff>? PreviewToolDiffs(ITool tool, JsonElement args)
+    private IToolPlan? PrepareToolPlan(ITool tool, JsonElement args)
     {
-        if (tool is not IToolDiffPreview preview)
+        if (tool is not IPlannedTool planned)
         {
             return null;
         }
 
         try
         {
-            return preview.PreviewDiffs(args, _session.Cwd);
+            return planned.PreparePlan(args, _session.Cwd);
         }
         catch (Exception)
         {

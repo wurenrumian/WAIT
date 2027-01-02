@@ -155,6 +155,79 @@ public sealed class ConfigCommandTests
     }
 
     [Fact]
+    public void Dump_MasksApiKeysCredentialHeadersAndEnvironment()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "wait-cmd-secrets-" + Guid.NewGuid().ToString("N"));
+        var cwd = Path.Combine(root, "proj");
+        Directory.CreateDirectory(Path.Combine(cwd, ".wait"));
+        File.WriteAllText(Path.Combine(cwd, ".wait", "config.jsonc"), """
+            {
+              "model": "p/m",
+              "providers": {
+                "p": {
+                  "baseUrl": "http://127.0.0.1:1/v1",
+                  "apiKey": "sk-plain-secret",
+                  "headers": { "Authorization": "Bearer top-secret", "X-Custom": "visible" }
+                }
+              },
+              "models": { "p/m": {} },
+              "websearch": { "enabled": false, "apiKey": "search-secret" },
+              "mcp": {
+                "servers": {
+                  "s": {
+                    "type": "remote",
+                    "url": "http://127.0.0.1:1/mcp",
+                    "headers": { "X-Api-Key": "mcp-header-secret" },
+                    "environment": { "GITHUB_TOKEN": "ghp_secret", "MODE": "dev" }
+                  }
+                }
+              }
+            }
+            """);
+        try
+        {
+            var jsonOut = new StringWriter();
+            Assert.Equal(0, ConfigCommand.Run(["dump", "--json", "--cwd", cwd], jsonOut));
+            var json = jsonOut.ToString();
+            Assert.DoesNotContain("sk-plain-secret", json);
+            Assert.DoesNotContain("top-secret", json);
+            Assert.DoesNotContain("search-secret", json);
+            Assert.DoesNotContain("mcp-header-secret", json);
+            Assert.DoesNotContain("ghp_secret", json);
+            Assert.Contains("\"***\"", json);
+            Assert.Contains("visible", json);
+            Assert.Contains("dev", json);
+
+            using var doc = JsonDocument.Parse(json);
+            var dump = doc.RootElement;
+            Assert.Equal("***", dump.GetProperty("config").GetProperty("providers").GetProperty("p").GetProperty("apiKey").GetString());
+            var provider = dump.GetProperty("catalog").GetProperty("providers").EnumerateArray()
+                .Single(p => p.GetProperty("name").GetString() == "p");
+            Assert.Equal("***", provider.GetProperty("apiKey").GetString());
+            Assert.Equal("***", provider.GetProperty("headers").GetProperty("Authorization").GetString());
+            Assert.Equal("visible", provider.GetProperty("headers").GetProperty("X-Custom").GetString());
+
+            var humanOut = new StringWriter();
+            Assert.Equal(0, ConfigCommand.Run(["dump", "--cwd", cwd], humanOut));
+            var human = humanOut.ToString();
+            Assert.DoesNotContain("sk-plain-secret", human);
+            Assert.DoesNotContain("ghp_secret", human);
+            Assert.Contains("\"***\"", human);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    [Fact]
     public void Schema_OutputsValidJson()
     {
         var sw = new StringWriter();

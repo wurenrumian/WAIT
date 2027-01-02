@@ -80,6 +80,62 @@ public sealed class SessionStorePerfGuardTests : IDisposable
     }
 
     [Fact]
+    public void CompactedReload_PreservesHeaderModelEffortAndBoundary_AcrossAdminAndRuntimePaths()
+    {
+        var cwd = Cwd("compacted-reload");
+        var sessionsRoot = Path.Combine(_root, "sessions");
+        string filePath;
+        string keptFirstId;
+
+        using (var store = SessionStore.Create(sessionsRoot, cwd, sessionId: "s-compacted-reload", model: "fake/one"))
+        {
+            store.AppendTitleChange("Compacted session", "manual");
+            store.AppendUserMessage("old question");
+            store.AppendAssistantMessage("old answer");
+            keptFirstId = store.AppendUserMessage("kept question");
+            store.AppendAssistantMessage("kept answer");
+            store.AppendModelChange("fake/two", "high");
+            store.AppendCompaction("SUMMARY", 100, 20, firstKeptEntryId: keptFirstId, method: "manual");
+            store.AppendUserMessage("after compaction");
+            store.AppendAssistantMessage("after answer");
+            filePath = store.FilePath;
+        }
+
+        // Admin/full path: all entries before and after the compaction boundary remain readable.
+        using (var full = SessionStore.OpenPath(filePath))
+        {
+            Assert.Equal("Compacted session", full.Header.Title);
+            Assert.Equal("fake/two", full.Header.Model);
+            Assert.Equal("high", full.CurrentEffort);
+            Assert.Contains(full.Entries, e => e.Id == keptFirstId);
+            Assert.Contains(full.Entries, e => e.Type == "compaction" && e.FirstKeptEntryId == keptFirstId);
+            var fullRaw = full.BuildRawMessages();
+            Assert.Equal(
+                ["[Conversation summary of earlier turns]\nSUMMARY", "kept question", "kept answer", "after compaction", "after answer"],
+                fullRaw
+                    .Select(m => string.Concat(m.Parts.OfType<Wait.Cli.Providers.TextPart>().Select(p => p.Text)))
+                    .Where(t => t.Length > 0)
+                    .ToArray());
+        }
+
+        // Runtime path: load + TrimToLatestCompaction keeps the same header state and retained turn.
+        using var runtime = SessionStore.Open(sessionsRoot, "s-compacted-reload");
+        Assert.NotNull(runtime);
+        runtime!.TrimToLatestCompaction();
+        Assert.Equal("Compacted session", runtime.Header.Title);
+        Assert.Equal("fake/two", runtime.Header.Model);
+        Assert.Equal("high", runtime.CurrentEffort);
+        Assert.True(runtime.HasRecordedModelChange);
+        var runtimeRaw = runtime.BuildRawMessages();
+        Assert.Equal(
+            ["[Conversation summary of earlier turns]\nSUMMARY", "kept question", "kept answer", "after compaction", "after answer"],
+            runtimeRaw
+                .Select(m => string.Concat(m.Parts.OfType<Wait.Cli.Providers.TextPart>().Select(p => p.Text)))
+                .Where(t => t.Length > 0)
+                .ToArray());
+    }
+
+    [Fact]
     public void BuildRawMessages_CachesImageMessages_AndPassesBlobRefToCacheSuffixGuard()
     {
         var cwd = Cwd("image-cache");

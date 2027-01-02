@@ -91,6 +91,7 @@ public static class ConfigCommand
         }
 
         var result = ConfigLoader.Load(new ConfigLoadOptions(Cwd: cwd, OverlayPath: configPath));
+        RedactSecrets(result);
 
         if (json)
         {
@@ -103,7 +104,7 @@ public static class ConfigCommand
                 {
                     DefaultModelId = result.Catalog.DefaultModelId,
                     Models = result.Catalog.Models,
-                    Providers = result.Catalog.Providers.Values.ToArray(),
+                    Providers = result.Catalog.Providers.Values.Select(RedactProvider).ToArray(),
                 },
             };
             stdout.WriteLine(JsonSerializer.Serialize(dto, CliJsonContext.Compact.ConfigDumpDto));
@@ -139,6 +140,105 @@ public static class ConfigCommand
         stdout.WriteLine("config:");
         stdout.WriteLine(JsonSerializer.Serialize(result.Config, WaitJsonContext.Indented.WaitConfig));
         return 0;
+    }
+
+    private const string Redacted = "***";
+
+    private static readonly string[] SensitiveNameFragments =
+    [
+        "auth", "cookie", "token", "secret", "password", "passwd", "credential",
+        "apikey", "api-key", "api_key", "accesskey", "access-key", "access_key",
+        "privatekey", "private-key", "private_key",
+    ];
+
+    /// <summary>
+    /// The dump echoes the effective config, which has <c>{env:...}</c> already resolved, so API keys
+    /// and credential-bearing headers/environment variables must be masked before printing.
+    /// </summary>
+    private static void RedactSecrets(ConfigLoadResult result)
+    {
+        if (result.Config.Providers is { } providers)
+        {
+            foreach (var provider in providers.Values)
+            {
+                if (provider is null)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(provider.ApiKey))
+                {
+                    provider.ApiKey = Redacted;
+                }
+
+                if (provider.Headers is { Count: > 0 } headers)
+                {
+                    provider.Headers = RedactMap(headers);
+                }
+
+                if (provider.Options?.Headers is { Count: > 0 } optionHeaders)
+                {
+                    provider.Options.Headers = RedactMap(optionHeaders);
+                }
+            }
+        }
+
+        if (result.Config.Websearch is { ApiKey.Length: > 0 } websearch)
+        {
+            websearch.ApiKey = Redacted;
+        }
+
+        if (result.Config.Mcp?.Servers is { } servers)
+        {
+            foreach (var server in servers.Values)
+            {
+                if (server is null)
+                {
+                    continue;
+                }
+
+                if (server.Headers is { Count: > 0 } headers)
+                {
+                    server.Headers = RedactMap(headers);
+                }
+
+                if (server.Environment is { Count: > 0 } environment)
+                {
+                    server.Environment = RedactMap(environment);
+                }
+            }
+        }
+    }
+
+    private static ResolvedProvider RedactProvider(ResolvedProvider provider) =>
+        provider with
+        {
+            ApiKey = string.IsNullOrEmpty(provider.ApiKey) ? provider.ApiKey : Redacted,
+            Headers = provider.Headers is { Count: > 0 } headers ? RedactMap(headers) : provider.Headers,
+        };
+
+    private static Dictionary<string, string> RedactMap(IReadOnlyDictionary<string, string> map)
+    {
+        var copy = new Dictionary<string, string>(map.Count, StringComparer.Ordinal);
+        foreach (var (key, value) in map)
+        {
+            copy[key] = IsSensitiveName(key) ? Redacted : value;
+        }
+
+        return copy;
+    }
+
+    private static bool IsSensitiveName(string name)
+    {
+        foreach (var fragment in SensitiveNameFragments)
+        {
+            if (name.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static int MissingValue(string option, TextWriter stderr)

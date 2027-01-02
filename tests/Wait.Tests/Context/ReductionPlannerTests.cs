@@ -517,13 +517,142 @@ public sealed class ReductionPlannerTests
             Assert.Equal("images", entry.Kind);
             Assert.Null(entry.ReplacementText);
             Assert.Null(entry.ReplacementRef);
-            Assert.Equal(["image"], entry.DropPartKinds);
+            Assert.Equal(["image:0"], entry.DropPartKinds);
             Assert.Equal(1024, entry.TokensBefore - entry.TokensAfter);
         }
 
         var message = messages[1];
         Assert.Equal(TokenEstimator.EstimateMessage(message), entries[0].TokensBefore);
         Assert.NotEqual(entries[0].Id, entries[1].Id);
+    }
+
+    [Fact]
+    public void PlanImageEviction_SingleMessage9Images_KeepsRecentSixByOriginalIndex()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var images = Enumerable.Range(0, 9)
+            .Select(i => new ImagePart("image/png", [(byte)(i + 1)]))
+            .ToArray();
+        var messages = new List<ChatMessage> { UserMessage("u1", "look", images) };
+
+        var entries = planner.PlanImageEviction(messages, [], maxImages: 8);
+
+        var entry = Assert.Single(entries);
+        Assert.Equal(["u1"], entry.TargetEventIds);
+        Assert.Equal("images", entry.Kind);
+        Assert.Equal(["image:0", "image:1", "image:2"], entry.DropPartKinds);
+        Assert.True(entry.TokensAfter < entry.TokensBefore);
+
+        var applied = ReductionReplayer.Apply(messages, entries);
+        var kept = applied[0].Parts.OfType<ImagePart>().Select(p => p.Data![0]).ToArray();
+        Assert.Equal([4, 5, 6, 7, 8, 9], kept);
+        Assert.Equal("look", Assert.IsType<TextPart>(applied[0].Parts[0]).Text);
+    }
+
+    [Fact]
+    public void PlanImageEviction_SpreadAcrossMessages_EvictsOldestAttachmentsInOrder()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("m1", "one", new ImagePart("image/png", [1]), new ImagePart("image/png", [2])),
+            UserMessage("m2", "two", new ImagePart("image/png", [3]), new ImagePart("image/png", [4])),
+            UserMessage(
+                "m3",
+                "three",
+                Enumerable.Range(5, 5).Select(i => new ImagePart("image/png", [(byte)i])).ToArray()),
+        };
+
+        var entries = planner.PlanImageEviction(messages, [], maxImages: 8);
+
+        Assert.Equal(2, entries.Count);
+        Assert.Equal(["m1"], entries[0].TargetEventIds);
+        Assert.Equal(["image:0", "image:1"], entries[0].DropPartKinds);
+        Assert.Equal(["m2"], entries[1].TargetEventIds);
+        Assert.Equal(["image:0"], entries[1].DropPartKinds);
+
+        var applied = ReductionReplayer.Apply(messages, entries);
+        Assert.Equal([4], applied[1].Parts.OfType<ImagePart>().Select(p => (int)p.Data![0]));
+        Assert.Equal(5, applied[2].Parts.OfType<ImagePart>().Count());
+        Assert.Equal("three", Assert.IsType<TextPart>(applied[2].Parts[0]).Text);
+    }
+
+    [Fact]
+    public void PlanImageEviction_DuplicateBlobOccurrences_AreDistinctAndToolContentPreserved()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var tool = ToolMessage(
+            "t1",
+            "c1",
+            "tool text",
+            images: Enumerable.Range(0, 9)
+                .Select(i => new ImagePart("image/png", [7], $"blob-{i}"))
+                .ToArray());
+
+        var entries = planner.PlanImageEviction([tool], [], maxImages: 8);
+
+        var entry = Assert.Single(entries);
+        Assert.Equal(["image:0", "image:1", "image:2"], entry.DropPartKinds);
+        var applied = ReductionReplayer.Apply([tool], entries);
+        var part = Assert.IsType<ToolResultPart>(Assert.Single(applied[0].Parts));
+        Assert.Equal("tool text", part.Content);
+        Assert.Equal(
+            ["blob-3", "blob-4", "blob-5", "blob-6", "blob-7", "blob-8"],
+            part.Images!.Select(i => i.Ref ?? string.Empty).ToArray());
+    }
+
+    [Fact]
+    public void PlanImageEviction_TwoConsecutiveRounds_KeepStableOriginalIndexes()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var first = UserMessage(
+            "u1",
+            "first",
+            Enumerable.Range(1, 9).Select(i => new ImagePart("image/png", [(byte)i])).ToArray());
+        var raw = new List<ChatMessage> { first };
+        var reductions = new List<ReductionEntry>(planner.PlanImageEviction(raw, [], maxImages: 8));
+        Assert.Single(reductions);
+
+        var extra = UserMessage(
+            "u2",
+            "second",
+            Enumerable.Range(10, 5).Select(i => new ImagePart("image/png", [(byte)i])).ToArray());
+        raw.Add(extra);
+        var view = ReductionReplayer.Apply(raw, reductions);
+        var secondRound = planner.PlanImageEviction(view, reductions, maxImages: 8, rawMessages: raw);
+
+        var entry = Assert.Single(secondRound);
+        Assert.Equal(["u1"], entry.TargetEventIds);
+        Assert.Equal(["image:3", "image:4", "image:5", "image:6", "image:7"], entry.DropPartKinds);
+
+        reductions.AddRange(secondRound);
+        var final = ReductionReplayer.Apply(raw, reductions);
+        Assert.Equal([9], final[0].Parts.OfType<ImagePart>().Select(p => (int)p.Data![0]));
+        Assert.Equal([10, 11, 12, 13, 14], final[1].Parts.OfType<ImagePart>().Select(p => (int)p.Data![0]));
+        Assert.Equal("second", Assert.IsType<TextPart>(final[1].Parts[0]).Text);
+    }
+
+    [Fact]
+    public void PlanImageEviction_MaxImagesZero_EvictsAllAttachmentsButKeepsText()
+    {
+        using var temp = new TempOverflow();
+        var planner = CreatePlanner(temp);
+        var messages = new List<ChatMessage>
+        {
+            UserMessage("u1", "keep me", new ImagePart("image/png", [1]), new ImagePart("image/png", [2])),
+        };
+
+        var entries = planner.PlanImageEviction(messages, [], maxImages: 0);
+
+        var entry = Assert.Single(entries);
+        Assert.Equal(["image:0", "image:1"], entry.DropPartKinds);
+        var applied = ReductionReplayer.Apply(messages, entries);
+        Assert.Empty(applied[0].Parts.OfType<ImagePart>());
+        Assert.Equal("keep me", Assert.IsType<TextPart>(Assert.Single(applied[0].Parts)).Text);
     }
 
     [Fact]

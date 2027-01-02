@@ -268,6 +268,57 @@ public sealed class ReductionReplayerTests
     }
 
     [Fact]
+    public void Apply_IndexedImageDrops_RemoveOnlyTargetedAttachments()
+    {
+        var raw = new List<ChatMessage>
+        {
+            UserMessage(
+                "u1",
+                "look",
+                new ImagePart("image/png", [1], "a"),
+                new ImagePart("image/png", [1], "b"),
+                new ImagePart("image/png", [1], "c")),
+        };
+        var reductions = new[]
+        {
+            new ReductionEntry("r1", "images", ["u1"], null, null, ["image:1"], 10, 8, 1),
+        };
+
+        var applied = ReductionReplayer.Apply(raw, reductions);
+
+        Assert.Equal(["a", "c"], applied[0].Parts.OfType<ImagePart>().Select(p => p.Ref ?? string.Empty).ToArray());
+        Assert.Equal(["a", "b", "c"], raw[0].Parts.OfType<ImagePart>().Select(p => p.Ref ?? string.Empty).ToArray());
+    }
+
+    [Fact]
+    public void Apply_IndexedImageDrops_OnToolResult_PreserveTextAndOtherImages()
+    {
+        var raw = new List<ChatMessage>
+        {
+            ToolMessage(
+                "t1",
+                "c1",
+                "tool text",
+                isError: true,
+                new ImagePart("image/png", [1], "x"),
+                new ImagePart("image/png", [2], "y"),
+                new ImagePart("image/png", [3], "z")),
+        };
+        var reductions = new[]
+        {
+            new ReductionEntry("r1", "images", ["t1"], null, null, ["image:0", "image:2"], 20, 10, 1),
+        };
+
+        var applied = ReductionReplayer.Apply(raw, reductions);
+
+        var part = Assert.IsType<ToolResultPart>(Assert.Single(applied[0].Parts));
+        Assert.Equal("tool text", part.Content);
+        Assert.True(part.IsError);
+        Assert.Equal(["y"], part.Images!.Select(image => image.Ref ?? string.Empty).ToArray());
+        Assert.Equal(3, raw[0].Parts.OfType<ToolResultPart>().Single().Images!.Count);
+    }
+
+    [Fact]
     public void Apply_NoReductions_AndEmptyInputs_AreSafe()
     {
         var raw = new List<ChatMessage> { UserMessage("u1", "hello") };

@@ -23,4 +23,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: wait-win-x64
-          path: out/win-x64/w8.exe
+          path: out/verify/win-x64/w8.exe

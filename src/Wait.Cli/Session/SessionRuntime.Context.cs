@@ -16,7 +16,12 @@ public sealed partial class SessionRuntime
     /// </summary>
     public long EstimateCurrentContextTokens()
     {
-        var view = BuildViewMessages();
+        IReadOnlyList<ChatMessage> view = BuildViewMessages();
+        if (_model?.Vision == false)
+        {
+            view = ProjectUnsupportedImages(view, out _);
+        }
+
         return ContextTokenEstimator.Estimate(
             view,
             _systemEstimateTokens,
@@ -149,6 +154,11 @@ public sealed partial class SessionRuntime
 
     private long ToolsEstimateTokens()
     {
+        if (_model?.ToolCall == false)
+        {
+            return 0;
+        }
+
         if (_toolsEstimateTokens < 0)
         {
             _toolsEstimateTokens = TokenEstimator.Estimate(FormatToolsForEstimate());
@@ -165,6 +175,54 @@ public sealed partial class SessionRuntime
     {
         // Compaction (summary + kept tail) is applied by the store while replaying the log.
         return [.. _store.BuildRawMessages()];
+    }
+
+    private static IReadOnlyList<ChatMessage> AppendImageOmissionNotes(
+        IReadOnlyList<ChatMessage> view,
+        IReadOnlyList<ReductionEntry> evictions)
+    {
+        var omittedByMessage = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entry in evictions)
+        {
+            var omitted = entry.DropPartKinds?.Count(static kind =>
+                kind.StartsWith(ReductionPlanner.ImageDropIndexPrefix, StringComparison.OrdinalIgnoreCase)) ?? 0;
+            if (omitted <= 0 || entry.TargetEventIds is not { Count: > 0 })
+            {
+                continue;
+            }
+
+            foreach (var target in entry.TargetEventIds)
+            {
+                if (string.IsNullOrEmpty(target))
+                {
+                    continue;
+                }
+
+                omittedByMessage[target] = omittedByMessage.TryGetValue(target, out var existing)
+                    ? existing + omitted
+                    : omitted;
+            }
+        }
+
+        if (omittedByMessage.Count == 0)
+        {
+            return view;
+        }
+
+        return view.Select(message =>
+        {
+            if (!omittedByMessage.TryGetValue(message.Id, out var omitted))
+            {
+                return message;
+            }
+
+            var parts = new List<ContentPart>(message.Parts)
+            {
+                new TextPart(
+                    $"[image note: {omitted} image(s) omitted to fit the request limit; remaining images kept in original order]"),
+            };
+            return message with { Parts = parts };
+        }).ToList();
     }
 
     private IReadOnlyList<ChatMessage> BuildViewMessages()
@@ -187,39 +245,45 @@ public sealed partial class SessionRuntime
     {
         IReadOnlyList<ChatMessage> view = BuildViewMessages();
         sameAsBaseView = true;
+        var supportsImages = _model?.Vision != false;
         // Evict oldest images if a request exceeds the per-request image budget. Count both
-        // user ImagePart and images attached to ToolResultPart.
-        var imageCount = 0;
-        foreach (var message in view)
+        // user ImagePart and images attached to ToolResultPart. Text-only models do not receive
+        // images, so they neither need eviction nor lose stored attachments.
+        if (supportsImages)
         {
-            foreach (var part in message.Parts)
+            var imageCount = 0;
+            foreach (var message in view)
             {
-                if (part is ImagePart)
+                foreach (var part in message.Parts)
                 {
-                    imageCount++;
-                }
-                else if (part is ToolResultPart { Images: { Count: > 0 } images })
-                {
-                    imageCount += images.Count;
+                    if (part is ImagePart)
+                    {
+                        imageCount++;
+                    }
+                    else if (part is ToolResultPart { Images: { Count: > 0 } images })
+                    {
+                        imageCount += images.Count;
+                    }
                 }
             }
-        }
 
-        if (imageCount > MaxRequestImages)
-        {
-            var evictions = _planner.PlanImageEviction(view, _store.Reductions, MaxRequestImages);
-            foreach (var entry in evictions)
+            if (imageCount > MaxRequestImages)
             {
-                _store.AppendReduction(entry);
-            }
+                var evictions = _planner.PlanImageEviction(view, _store.Reductions, MaxRequestImages, BuildRawMessages());
+                foreach (var entry in evictions)
+                {
+                    _store.AppendReduction(entry);
+                }
 
-            if (evictions.Count > 0)
-            {
-                _context.LastReductionAt = _time.GetUtcNow();
-                InvalidateContextAnchor();
-                MarkActivity();
-                view = ReductionReplayer.Apply(BuildRawMessages(), _store.Reductions);
-                sameAsBaseView = false;
+                if (evictions.Count > 0)
+                {
+                    _context.LastReductionAt = _time.GetUtcNow();
+                    InvalidateContextAnchor();
+                    MarkActivity();
+                    view = ReductionReplayer.Apply(BuildRawMessages(), _store.Reductions);
+                    view = AppendImageOmissionNotes(view, evictions);
+                    sameAsBaseView = false;
+                }
             }
         }
 
@@ -246,7 +310,89 @@ public sealed partial class SessionRuntime
             }).ToList();
         }
 
+        if (!supportsImages)
+        {
+            var projected = ProjectUnsupportedImages(view, out var changed);
+            if (changed)
+            {
+                sameAsBaseView = false;
+            }
+
+            return projected;
+        }
+
         return view.ToList();
+    }
+
+    private const string ImageOmittedMarker = "[image omitted: model does not support images]";
+
+    /// <summary>
+    /// Sending-view projection for an explicitly non-vision model: images become text markers in
+    /// the request copy only; the session store keeps the original attachments.
+    /// </summary>
+    private static List<ChatMessage> ProjectUnsupportedImages(IReadOnlyList<ChatMessage> view, out bool changed)
+    {
+        changed = false;
+        var result = new List<ChatMessage>(view.Count);
+        foreach (var message in view)
+        {
+            List<ContentPart>? parts = null;
+            for (var i = 0; i < message.Parts.Count; i++)
+            {
+                var part = message.Parts[i];
+                ContentPart replacement = part switch
+                {
+                    ImagePart => new TextPart(ImageOmittedMarker),
+                    ToolResultPart { Images: { Count: > 0 } } toolResult => new ToolResultPart(
+                        toolResult.CallId,
+                        string.IsNullOrEmpty(toolResult.Content)
+                            ? ImageOmittedMarker
+                            : toolResult.Content + "\n" + ImageOmittedMarker,
+                        toolResult.IsError,
+                        Images: null),
+                    _ => part,
+                };
+                if (!ReferenceEquals(replacement, part))
+                {
+                    if (parts is null)
+                    {
+                        parts = new List<ContentPart>(message.Parts.Count);
+                        for (var k = 0; k < i; k++)
+                        {
+                            parts.Add(message.Parts[k]);
+                        }
+                    }
+
+                    changed = true;
+                }
+
+                parts?.Add(replacement);
+            }
+
+            result.Add(parts is null ? message : message with { Parts = parts });
+        }
+
+        return result;
+    }
+
+    private List<ChatMessage> AppendRepeatToolHint(List<ChatMessage> view)
+    {
+        if (_repeatToolCount < 3 || _repeatToolSignature is null)
+        {
+            return view;
+        }
+
+        var hint = new ChatMessage(
+            $"tool-repeat-{_stepCounter}",
+            ChatRole.User,
+            [
+                new TextPart(
+                    "<tool-loop-hint>Repeated identical tool call and result 3 times without new evidence. Change approach or report the blocker instead of repeating the same call.</tool-loop-hint>"),
+            ]);
+        var messages = new List<ChatMessage>(view.Count + 1);
+        messages.AddRange(view);
+        messages.Add(hint);
+        return messages;
     }
 
     /// <summary>
@@ -286,13 +432,12 @@ public sealed partial class SessionRuntime
 
     private string BuildContextReport()
     {
-        var view = BuildViewMessages();
-        var historyTokens = TokenEstimator.EstimateMessages(view);
         var systemTokens = _systemEstimateTokens;
         var toolsTokens = ToolsEstimateTokens();
         var window = _model?.ContextWindow ?? 200_000;
         var reserve = Math.Max(_svc.Config.Compaction!.ReserveMinTokens, (long)(window * _svc.Config.Compaction.ReservePercent / 100.0));
-        var used = systemTokens + historyTokens + toolsTokens;
+        var used = EstimateCurrentContextTokens();
+        var historyTokens = Math.Max(0, used - systemTokens - toolsTokens);
         var free = Math.Max(0, window - used - reserve);
 
         return _svc.Dialect.FormatContextReport(window, [

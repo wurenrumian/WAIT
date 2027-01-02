@@ -70,9 +70,13 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var entries = EnumerateEntries(rootFull, includeDirectories: true, includeHidden, ignoreRules, ct);
         var matches = new List<string>();
-        foreach (var (_, relativePath) in entries)
+        foreach (var (_, relativePath) in EnumerateEntriesOrdered(
+                     rootFull,
+                     includeDirectories: true,
+                     includeHidden,
+                     ignoreRules,
+                     ct))
         {
             if (matches.Count >= maxResults)
             {
@@ -90,7 +94,8 @@ public sealed class ManagedSearchEngine : ISearchEngine
             }
         }
 
-        // EnumerateEntries already sorted by relative path (ordinal), so matches are sorted.
+        // The ordered enumerator yields relative paths in ordinal order, so matches stay sorted
+        // and small limits do not pay for sorting the whole tree.
         return matches;
     }
 
@@ -136,10 +141,14 @@ public sealed class ManagedSearchEngine : ISearchEngine
 
         var rootFull = Path.GetFullPath(root);
         var ignoreRules = LoadGitIgnore(rootFull);
-        var files = EnumerateEntries(rootFull, includeDirectories: false, includeHidden: true, ignoreRules, ct);
         var results = new List<GrepMatch>();
 
-        foreach (var (fullPath, relativePath) in files)
+        foreach (var (fullPath, relativePath) in EnumerateEntriesOrdered(
+                     rootFull,
+                     includeDirectories: false,
+                     includeHidden: true,
+                     ignoreRules,
+                     ct))
         {
             ct.ThrowIfCancellationRequested();
             if (results.Count >= maxResults)
@@ -470,95 +479,97 @@ public sealed class ManagedSearchEngine : ISearchEngine
         return false;
     }
 
-    private static List<(string FullPath, string RelativePath)> EnumerateEntries(
+    /// <summary>
+    /// Lazily yields entries in the same ordinal relative-path order as sorting the whole tree,
+    /// using a min-heap over pending entries and expanding directories only as they are popped.
+    /// Small max-result requests therefore stop early instead of materializing/sorting every
+    /// entry under the root; excluded/hidden/ignored directories are still pruned identically.
+    /// </summary>
+    private static IEnumerable<(string FullPath, string RelativePath)> EnumerateEntriesOrdered(
         string rootFull,
         bool includeDirectories,
         bool includeHidden,
         IgnoreRule[] ignoreRules,
         CancellationToken ct)
     {
-        var results = new List<(string, string)>();
         var pruneIgnoredDirectories = ignoreRules.Length > 0 && !HasNegatedRule(ignoreRules);
-        var options = new EnumerationOptions
+        var queue = new PriorityQueue<(string FullPath, string RelativePath, bool IsDirectory), string>(
+            StringComparer.Ordinal);
+
+        void EnqueueDirectory(string directory)
         {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            AttributesToSkip = 0,
-            ReturnSpecialDirectories = false,
-            MatchType = MatchType.Simple,
-        };
-
-        var enumerable = new FileSystemEnumerable<(string FullPath, string RelativePath)>(
-            rootFull,
-            (ref FileSystemEntry entry) =>
+            var options = new EnumerationOptions
             {
-                var full = entry.ToFullPath();
-                return (full, RelativePath(rootFull, full));
-            },
-            options)
-        {
-            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                AttributesToSkip = 0,
+                ReturnSpecialDirectories = false,
+                MatchType = MatchType.Simple,
+            };
+            var entries = new FileSystemEnumerable<(string FullPath, string RelativePath, bool IsDirectory)>(
+                directory,
+                (ref FileSystemEntry entry) =>
+                {
+                    var full = entry.ToFullPath();
+                    return (full, RelativePath(rootFull, full), entry.IsDirectory);
+                },
+                options)
             {
-                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
                 {
-                    return false;
-                }
-
-                if (!includeHidden && IsHiddenEntry(entry.FileName, entry.Attributes))
-                {
-                    return false;
-                }
-
-                if (!includeDirectories && entry.IsDirectory)
-                {
-                    return false;
-                }
-
-                return true;
-            },
-            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-            {
-                if (!entry.IsDirectory)
-                {
-                    return false;
-                }
-
-                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    return false;
-                }
-
-                if (!includeHidden && IsHiddenEntry(entry.FileName, entry.Attributes))
-                {
-                    return false;
-                }
-
-                if (IsExcludedDirectory(entry.FileName))
-                {
-                    return false;
-                }
-
-                if (pruneIgnoredDirectories)
-                {
-                    var relative = RelativePath(rootFull, entry.ToFullPath());
-                    if (IsIgnored(ignoreRules, relative))
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
                     {
                         return false;
                     }
+
+                    return includeHidden || !IsHiddenEntry(entry.FileName, entry.Attributes);
+                },
+            };
+
+            foreach (var (full, relative, isDirectory) in entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (isDirectory)
+                {
+                    var fileName = Path.GetFileName(full);
+                    var canRecurse = !IsExcludedDirectory(fileName) &&
+                                     !(pruneIgnoredDirectories && IsIgnored(ignoreRules, relative));
+                    if (includeDirectories || canRecurse)
+                    {
+                        queue.Enqueue((full, relative, true), relative);
+                    }
                 }
-
-                return true;
-            },
-        };
-
-        foreach (var item in enumerable)
-        {
-            ct.ThrowIfCancellationRequested();
-            results.Add(item);
+                else
+                {
+                    queue.Enqueue((full, relative, false), relative);
+                }
+            }
         }
 
-        results.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Item2, b.Item2));
-        return results;
+        EnqueueDirectory(rootFull);
+        while (queue.TryDequeue(out var entry, out _))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (entry.IsDirectory)
+            {
+                if (includeDirectories)
+                {
+                    yield return (entry.FullPath, entry.RelativePath);
+                }
+
+                var fileName = Path.GetFileName(entry.FullPath);
+                var canRecurse = !IsExcludedDirectory(fileName) &&
+                                 !(pruneIgnoredDirectories && IsIgnored(ignoreRules, entry.RelativePath));
+                if (canRecurse)
+                {
+                    EnqueueDirectory(entry.FullPath);
+                }
+
+                continue;
+            }
+
+            yield return (entry.FullPath, entry.RelativePath);
+        }
     }
 
     private static string RelativePath(string rootFull, string fullPath)

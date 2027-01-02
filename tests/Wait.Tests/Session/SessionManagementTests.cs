@@ -201,7 +201,8 @@ public sealed class SessionManagementTests : IDisposable
             Assert.Equal("session", action.Kind);
             Assert.Equal("s-old", action.Target);
             Assert.Equal("retention", action.Reason);
-            Assert.True(result.FreedBytes > 0);
+            Assert.True(result.TrashedBytes > 0);
+            Assert.Equal(0, result.FreedBytes);
 
             Assert.False(File.Exists(oldFile));
             Assert.True(File.Exists(newFile));
@@ -290,7 +291,8 @@ public sealed class SessionManagementTests : IDisposable
         Assert.True(dry.DryRun);
         var planned = Assert.Single(dry.Actions);
         Assert.Equal("s-dry-old", planned.Target);
-        Assert.True(dry.FreedBytes > 0);
+        Assert.True(dry.TrashedBytes > 0);
+        Assert.Equal(0, dry.FreedBytes);
         Assert.True(File.Exists(file));
 
         var refused = SessionAdmin.Prune(new SessionPruneOptions(
@@ -360,6 +362,8 @@ public sealed class SessionManagementTests : IDisposable
             Now: now));
 
         Assert.Equal(0, result.ExitCode);
+        Assert.True(result.FreedBytes > 0);
+        Assert.Equal(0, result.TrashedBytes);
         Assert.Contains(result.Actions, a => a.Kind == "trash" && a.Target == "old-20200101" && a.Reason == "trashRetention");
         Assert.Contains(result.Actions, a => a.Kind == "blob" && a.Target == oldBlobKey && a.Reason == "orphanBlob");
         Assert.Contains(result.Actions, a => a.Kind == "log" && a.Target == "5.log" && a.Reason == "orphanLog");
@@ -373,6 +377,135 @@ public sealed class SessionManagementTests : IDisposable
         Assert.True(File.Exists(freshLog));
         Assert.True(File.Exists(file));
         Assert.True(Directory.Exists(sessionDirectory));
+    }
+
+    [Fact]
+    public void Prune_RetainsAttachmentsReferencedByRetainedTrash_AndReleasesAfterRetention()
+    {
+        var cwd = Cwd("prune-trash-refs");
+        var now = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        var file = CreateSession(cwd, "s-trash-ref");
+        string blobPath;
+        string logPath;
+        using (var store = SessionStore.OpenPath(file))
+        {
+            store.AppendUserMessage(
+                "see local://1.log",
+                images:
+                [
+                    new SessionImage
+                    {
+                        MimeType = "image/png",
+                        DataBase64 = Convert.ToBase64String(new byte[] { 1, 2, 3, 4 }),
+                    },
+                ]);
+            blobPath = Assert.Single(Directory.GetFiles(store.Blobs.BlobsDirectory));
+            logPath = Path.Combine(store.LogsDirectory, "1.log");
+            File.WriteAllText(logPath, "log body");
+        }
+
+        SetAge(blobPath, now - TimeSpan.FromDays(2));
+        SetAge(logPath, now - TimeSpan.FromDays(2));
+        var removed = SessionAdmin.Remove(SessionsRoot, "s-trash-ref", purge: false, yes: true, now: now);
+        Assert.True(removed.Success);
+
+        var retained = SessionAdmin.Prune(new SessionPruneOptions(
+            SessionsRoot,
+            DryRun: false,
+            Yes: true,
+            TrashRetentionDays: 7,
+            Now: now.AddDays(2)));
+        Assert.Equal(0, retained.ExitCode);
+        Assert.DoesNotContain(retained.Actions, static a => a.Kind is "blob" or "log");
+        Assert.True(File.Exists(blobPath));
+        Assert.True(File.Exists(logPath));
+
+        var expired = SessionAdmin.Prune(new SessionPruneOptions(
+            SessionsRoot,
+            DryRun: false,
+            Yes: true,
+            TrashRetentionDays: 7,
+            Now: now.AddDays(8)));
+        Assert.Equal(0, expired.ExitCode);
+        Assert.Contains(expired.Actions, static a => a.Kind == "trash" && a.Reason == "trashRetention");
+        Assert.False(File.Exists(blobPath));
+        Assert.False(File.Exists(logPath));
+    }
+
+    [Fact]
+    public void Prune_KeepsAttachmentsReferencedBySessionSoftDeletedInSameRun()
+    {
+        var cwd = Cwd("prune-soft-refs");
+        var now = DateTimeOffset.UtcNow;
+        var oldFile = CreateSession(cwd, "s-old-img");
+        string blobPath;
+        using (var store = SessionStore.OpenPath(oldFile))
+        {
+            store.AppendUserMessage(
+                "image",
+                images:
+                [
+                    new SessionImage
+                    {
+                        MimeType = "image/png",
+                        DataBase64 = Convert.ToBase64String(new byte[] { 5, 6, 7, 8 }),
+                    },
+                ]);
+            blobPath = Assert.Single(Directory.GetFiles(store.Blobs.BlobsDirectory));
+        }
+
+        var keepFile = CreateSession(cwd, "s-new");
+        SetAge(oldFile, now - TimeSpan.FromDays(40));
+        SetAge(blobPath, now - TimeSpan.FromDays(2));
+
+        var result = SessionAdmin.Prune(new SessionPruneOptions(
+            SessionsRoot,
+            DryRun: false,
+            Yes: true,
+            RetentionDays: 30,
+            TrashRetentionDays: 7,
+            Now: now));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains(result.Actions, a => a.Kind == "session" && a.Target == "s-old-img");
+        Assert.DoesNotContain(result.Actions, static a => a.Kind is "blob" or "log");
+        Assert.True(File.Exists(blobPath));
+        Assert.True(File.Exists(keepFile));
+    }
+
+    [Fact]
+    public void Prune_SkipsAttachmentCleanup_WhenReferenceScanIncomplete()
+    {
+        var cwd = Cwd("prune-scan-incomplete");
+        var now = DateTimeOffset.UtcNow;
+        var file = CreateSession(cwd, "s-keep-img");
+        string blobPath;
+        using (var store = SessionStore.OpenPath(file))
+        {
+            store.AppendUserMessage(
+                "image",
+                images:
+                [
+                    new SessionImage
+                    {
+                        MimeType = "image/png",
+                        DataBase64 = Convert.ToBase64String(new byte[] { 9, 10, 11, 12 }),
+                    },
+                ]);
+            blobPath = Assert.Single(Directory.GetFiles(store.Blobs.BlobsDirectory));
+        }
+
+        SetAge(blobPath, now - TimeSpan.FromDays(2));
+        var lockedFile = Path.Combine(Path.GetDirectoryName(file)!, "s-unreadable.jsonl");
+        File.WriteAllText(lockedFile, "{}\n");
+        using var hold = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        var result = SessionAdmin.Prune(new SessionPruneOptions(SessionsRoot, DryRun: true, Now: now));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains(result.Warnings, w => w.Contains("reference scan incomplete", StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Actions, static a => a.Kind is "blob" or "log");
+        Assert.True(File.Exists(blobPath));
     }
 
     [Fact]

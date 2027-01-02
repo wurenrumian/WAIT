@@ -621,7 +621,7 @@ public static partial class ConfigLoader
                 {
                     if (toolValue is bool)
                     {
-                        switches[toolName] = toolValue;
+                        switches[NormalizeToolSwitchName(toolName)] = toolValue;
                     }
                     else if (toolValue is not null)
                     {
@@ -637,9 +637,9 @@ public static partial class ConfigLoader
                 var normalized = new List<object?>(toolList.Count);
                 foreach (var tool in toolList)
                 {
-                    if (tool is string)
+                    if (tool is string toolName)
                     {
-                        normalized.Add(tool);
+                        normalized.Add(NormalizeToolSwitchName(toolName));
                     }
                     else if (tool is not null)
                     {
@@ -664,6 +664,13 @@ public static partial class ConfigLoader
         ValidateDoubleField(agent, "temperature", $"agent.{name}.temperature", path, warnings);
         ValidateBoolField(agent, "hidden", $"agent.{name}.hidden", path, warnings);
         ValidateBoolField(agent, "disable", $"agent.{name}.disable", path, warnings);
+    }
+
+    /// <summary>OpenCode names the shell tool <c>bash</c>; WAIT's shell tool is <c>shell</c>.</summary>
+    private static string NormalizeToolSwitchName(string name)
+    {
+        var trimmed = name.Trim();
+        return trimmed.Equals("bash", StringComparison.OrdinalIgnoreCase) ? "shell" : trimmed;
     }
 
     private static List<object?>? ConvertAgentPermissions(

@@ -12,7 +12,12 @@ public sealed class Win32JobProcessRunnerTests
     private static ShellPlan AutoPlan() => ShellResolver.Resolve(new ShellConfig { Kind = "auto" });
 
     private static string SlowCommand(ShellPlan plan) =>
-        plan.Kind == "git-bash" ? "sleep 10" : "ping -n 20 127.0.0.1 >nul";
+        plan.Kind switch
+        {
+            "git-bash" => "sleep 10",
+            "pwsh" or "powershell" => "Start-Sleep -Seconds 10",
+            _ => "ping -n 20 127.0.0.1 >nul",
+        };
 
     [Fact]
     public async Task RunShellAsync_EchoReturnsZeroAndStdout()

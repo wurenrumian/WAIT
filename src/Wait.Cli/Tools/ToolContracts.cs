@@ -63,12 +63,30 @@ public sealed class ToolInvocation
     /// earlier turns before the next model step; the tool result only acknowledges the request.
     /// </summary>
     public Func<CompactRequestArgs, CompactRequestResult>? RequestCompact { get; init; }
+
+    /// <summary>
+    /// Immutable plan prepared during the permission preview; null for tools without planning.
+    /// The pipeline passes the same instance to both the preview diff and the execution.
+    /// </summary>
+    public IToolPlan? Plan { get; init; }
 }
 
-/// <summary>Optional tool capability: compute edit diffs without touching disk, for ACP previews.</summary>
-public interface IToolDiffPreview
+/// <summary>
+/// Immutable plan for one tool invocation, built from the snapshot shown in the permission
+/// preview and executed at most once. Plans are scoped to the active invocation only.
+/// </summary>
+public interface IToolPlan
 {
-    IReadOnlyList<ToolDiff>? PreviewDiffs(JsonElement arguments, string cwd);
+    IReadOnlyList<ToolDiff>? Diffs { get; }
+
+    Task<ToolResult> ExecuteAsync(ToolInvocation invocation, CancellationToken ct);
+}
+
+/// <summary>Tool that snapshots an immutable per-invocation plan before approval.</summary>
+public interface IPlannedTool : ITool
+{
+    /// <summary>Returns the plan whose diffs are previewed, or null when the arguments are invalid.</summary>
+    IToolPlan? PreparePlan(JsonElement arguments, string cwd);
 }
 
 public interface ITool
@@ -132,6 +150,21 @@ public sealed class ToolRegistry
                 _deferred.Remove(tool.Name);
                 Invalidate();
             }
+        }
+    }
+
+    public bool Remove(string name)
+    {
+        lock (_sync)
+        {
+            if (!_tools.Remove(name))
+            {
+                return false;
+            }
+
+            _deferred.Remove(name);
+            Invalidate();
+            return true;
         }
     }
 

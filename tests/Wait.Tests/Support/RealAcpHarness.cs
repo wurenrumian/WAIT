@@ -9,6 +9,7 @@ using Wait.Cli.Session;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.Builtin;
 using Wait.Cli.Tools.Commands;
+using Wait.Cli.Tools.Mcp;
 using Wait.Cli.Tools.Skills;
 using Wait.Cli.Transport;
 using Xunit;
@@ -39,56 +40,74 @@ public sealed class RealAcpHarness : IAsyncDisposable
     public string RootDirectory { get; }
     public string WorkDirectory { get; }
     public string SessionRoot { get; }
+    public string ApprovalsPath { get; }
 
-    private RealAcpHarness(FakeModelServer server, string root, string work, string sessionRoot, string configJson, TimeProvider? timeProvider = null)
+    private RealAcpHarness(
+        FakeModelServer server,
+        string root,
+        string work,
+        string sessionRoot,
+        string configJson,
+        TimeProvider? timeProvider = null,
+        McpManagerOptions? mcpOptions = null,
+        bool useWorkspaceFactory = false)
     {
         ModelServer = server;
         RootDirectory = root;
         WorkDirectory = work;
         SessionRoot = sessionRoot;
+        ApprovalsPath = Path.Combine(root, "approvals.json");
 
         var configPath = Path.Combine(root, "config.jsonc");
         File.WriteAllText(configPath, configJson);
         var agentDir = Path.Combine(root, "omp-agent");
         Directory.CreateDirectory(agentDir);
 
-        var result = ConfigLoader.Load(new ConfigLoadOptions(
-            Cwd: work,
-            OverlayPath: configPath,
-            OmpAgentDir: agentDir,
-            Env: new Dictionary<string, string>()));
-
         var dialect = new OrcaAcpDialect();
         var processRunner = new Win32JobProcessRunner();
         var fileStore = new Win32AtomicFileStore();
         var imageCodec = new Win32WicImageCodec();
         var searchEngine = new ManagedSearchEngine();
-        var registry = new ToolRegistry();
-        BuiltinTools.RegisterAll(registry, result.Config, processRunner, fileStore, imageCodec, searchEngine);
-        var shell = ShellResolver.Resolve(result.Config.Shell ?? new ShellConfig());
+        var compat = OmpCompatReader.Load(agentDir);
+        var trace = new TraceLogger(null);
+        var router = new ModelRouter();
+        _trace = trace;
+        _router = router;
 
-        _trace = new TraceLogger(null);
-        _router = new ModelRouter();
-        var services = new SessionServices
+        SessionServices BuildServices(string cwd)
         {
-            Dialect = dialect,
-            Config = result.Config,
-            Catalog = result.Catalog,
-            Compat = OmpCompatReader.Load(agentDir),
-            TimeProvider = timeProvider ?? TimeProvider.System,
-            Trace = _trace,
-            Router = _router,
-            BuiltinTools = registry,
-            ProcessRunner = processRunner,
-            ImageCodec = imageCodec,
-            FileStore = fileStore,
-            Permissions = result.Permissions,
-            Shell = shell,
-            Skills = SkillLoader.DiscoverFromConfig(result.Config),
-            Commands = CommandLoader.DiscoverFromConfig(result.Config),
-            SessionRootOverride = sessionRoot,
-        };
-        _sessions = new SessionManager(services);
+            var result = ConfigLoader.Load(new ConfigLoadOptions(
+                Cwd: cwd,
+                OverlayPath: configPath,
+                OmpAgentDir: agentDir,
+                Env: new Dictionary<string, string>()));
+            var registry = new ToolRegistry();
+            BuiltinTools.RegisterAll(registry, result.Config, processRunner, fileStore, imageCodec, searchEngine);
+            return new SessionServices
+            {
+                Dialect = dialect,
+                Config = result.Config,
+                Catalog = result.Catalog,
+                Compat = compat,
+                TimeProvider = timeProvider ?? TimeProvider.System,
+                Trace = trace,
+                Router = router,
+                BuiltinTools = registry,
+                ProcessRunner = processRunner,
+                ImageCodec = imageCodec,
+                FileStore = fileStore,
+                Permissions = result.Permissions,
+                Shell = ShellResolver.Resolve(result.Config.Shell ?? new ShellConfig()),
+                Skills = SkillLoader.DiscoverFromConfig(result.Config),
+                Commands = CommandLoader.DiscoverFromConfig(result.Config),
+                SessionRootOverride = sessionRoot,
+                ApprovalsPath = ApprovalsPath,
+                McpOptions = mcpOptions,
+            };
+        }
+
+        var services = BuildServices(work);
+        _sessions = new SessionManager(services, useWorkspaceFactory ? BuildServices : null);
 
         _clientToServerWrite = new AnonymousPipeServerStream(PipeDirection.Out);
         _clientToServerRead = new AnonymousPipeClientStream(PipeDirection.In, _clientToServerWrite.ClientSafePipeHandle);
@@ -107,7 +126,11 @@ public sealed class RealAcpHarness : IAsyncDisposable
 
     public SessionManager Sessions => _sessions;
 
-    public static Task<RealAcpHarness> StartAsync(string? configTemplate = null, TimeProvider? timeProvider = null)
+    public static Task<RealAcpHarness> StartAsync(
+        string? configTemplate = null,
+        TimeProvider? timeProvider = null,
+        McpManagerOptions? mcpOptions = null,
+        bool useWorkspaceFactory = false)
     {
         var root = Path.Combine(Path.GetTempPath(), "w8-tests", Guid.NewGuid().ToString("N"));
         var work = Path.Combine(root, "work");
@@ -118,7 +141,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
         var server = new FakeModelServer();
         var template = configTemplate ?? DefaultConfig;
         var config = template.Replace("{{BASE_URL}}", server.BaseUrl, StringComparison.Ordinal);
-        return Task.FromResult(new RealAcpHarness(server, root, work, sessionRoot, config, timeProvider));
+        return Task.FromResult(new RealAcpHarness(server, root, work, sessionRoot, config, timeProvider, mcpOptions, useWorkspaceFactory));
     }
 
     public const string DefaultConfig = """

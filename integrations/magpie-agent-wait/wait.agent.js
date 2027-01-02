@@ -72,6 +72,23 @@ export const agent = {
   // `provider.magpie`, `options`, `models`) and removes them when empty on
   // disconnect, so removing the wiring leaves no `{}` residue behind.
   merge: ["provider.magpie.options", "provider.magpie.models"],
+  // What Magpie's Library writes into WAIT's own files (agentplug.Places):
+  //   instructions  ~/.config/wait/AGENTS.md (SystemPromptSources reads it as
+  //                 the user-level instructions file)
+  //   mcp           ~/.config/wait/config.jsonc, OpenCode shape
+  //                 (mcp.servers.<name> / mcp.<name>; normalizer + McpServerConfig
+  //                 accept Magpie's opencode format: type local|remote, command
+  //                 list, environment, url, headers)
+  //   skills        ~/.agents/skills (existing user-level default skill root in
+  //                 ConfigLoader; only scanned once the folder exists at start)
+  // Library keeps its own marker block in AGENTS.md and merges MCP entries by
+  // name, leaving the rest of config.jsonc (model, provider, comments) alone.
+  library: {
+    instructions: "~/.config/wait/AGENTS.md",
+    mcp: "~/.config/wait/config.jsonc",
+    mcpFormat: "opencode",
+    skills: "~/.agents/skills",
+  },
   icon: ICON,
   notice: NOTICE,
 };
@@ -121,6 +138,15 @@ function modelEntry(model) {
 // key edits, while a string-valued key equal to `gateway.key` sits in the
 // file; listing the leaf keeps that check on `options.apiKey` (the key that
 // actually holds the gateway key).
+//
+// `provider.magpie.auth` is written as `"apiKey"` because WAIT merges its
+// read-only omp compat layer (`~/.omp/agent/models.yml`) under the user
+// config, and omp's magpie provider says `auth: none`. WAIT's
+// `ProviderAuth.ResolveApiKey` returns null for `auth: none` (even with an
+// apiKey), so without this override WAIT sends no `Authorization` header;
+// Magpie then cannot tie the request to the `magpie-wait` gateway key and
+// falls back to the process name / "other" ("your agent" in Routing).
+// Any non-"none" value enables the key; `"apiKey"` names what it is.
 export function connect({ gateway, model }) {
   if (!model || typeof model.id !== "string" || model.id === "") {
     throw new Error("WAIT needs a model to write provider.magpie");
@@ -128,6 +154,7 @@ export function connect({ gateway, model }) {
   return {
     "provider.magpie.api": "openai-completions",
     "provider.magpie.baseURL": gateway.v1,
+    "provider.magpie.auth": "apiKey",
     "provider.magpie.options": { apiKey: gateway.key },
     "provider.magpie.options.apiKey": gateway.key,
     "provider.magpie.models": { [model.id]: modelEntry(model) },

@@ -167,6 +167,42 @@ public sealed class OpenAiCompletionsClientTests
     }
 
     [Fact]
+    public async Task StreamWithoutFinishReason_ThrowsInsteadOfCompleting()
+    {
+        var sse = TestHttp.SseData("{\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "openai-completions",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("openai-completions", auth: "none", baseUrl: "https://api.test/v1"));
+
+        var ex = await Assert.ThrowsAsync<ProviderRequestException>(
+            async () => await ProviderFixtures.CollectAsync(router.StreamAsync(request)));
+        Assert.Contains("finish_reason", ex.Message);
+    }
+
+    [Fact]
+    public async Task FinishReasonAtEof_WithoutDoneMarker_KeepsTrailingUsageAndSingleCompletion()
+    {
+        var sse = TestHttp.SseData(
+            "{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}");
+        var handler = new FakeHttpHandler(_ => TestHttp.Sse(sse));
+        using var router = new ModelRouter(handler);
+        var request = ProviderFixtures.Request(
+            "openai-completions",
+            [ProviderFixtures.User("hi")],
+            provider: ProviderFixtures.Provider("openai-completions", auth: "none", baseUrl: "https://api.test/v1"));
+
+        var events = await ProviderFixtures.CollectAsync(router.StreamAsync(request));
+
+        Assert.Equal(
+            [new TextDeltaEvent("ok"), new UsageEvent(10, 5), new CompletedEvent("end_turn")],
+            events);
+    }
+
+    [Fact]
     public async Task StreamErrorPayload_ThrowsProviderRequestException()
     {
         var sse = TestHttp.SseData("{\"error\":{\"message\":\"boom\",\"code\":\"rate_limit_exceeded\"}}");
@@ -285,7 +321,7 @@ public sealed class OpenAiCompletionsClientTests
     [Fact]
     public async Task ToolResult_ErrorIsAnnotated_AndImagesFollowAsUserBlocks()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-completions"));
         using var router = new ModelRouter(handler);
         var messages = new List<ChatMessage>
         {

@@ -151,6 +151,24 @@ public sealed class SseReaderTests
     }
 
     [Fact]
+    public async Task SawDoneMarker_DistinguishesExplicitDoneFromPlainEof()
+    {
+        var withDone = new SseReader(new MemoryStream(Encoding.UTF8.GetBytes("data: hi\n\ndata: [DONE]\n\n")));
+        await foreach (var _ in withDone.ReadEventsAsync())
+        {
+        }
+
+        Assert.True(withDone.SawDoneMarker);
+
+        var plainEof = new SseReader(new MemoryStream(Encoding.UTF8.GetBytes("data: hi\n\n")));
+        await foreach (var _ in plainEof.ReadEventsAsync())
+        {
+        }
+
+        Assert.False(plainEof.SawDoneMarker);
+    }
+
+    [Fact]
     public async Task TruncatedFrameAtEof_HandledSafely()
     {
         var reader = new SseReader(new MemoryStream(Encoding.UTF8.GetBytes("data: {\"partial\":true")));

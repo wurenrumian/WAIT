@@ -19,7 +19,7 @@ public static partial class ConfigLoader
 {
     private static readonly HashSet<string> AllowedTopLevelKeys = new(StringComparer.Ordinal)
     {
-        "$schema", "model", "default_agent", "agent", "agents", "permissions", "mcp", "compaction",
+        "$schema", "model", "default_agent", "agent", "agents", "permissions", "policies", "mcp", "compaction",
         "instructions", "skills", "skill", "command", "commands", "shell", "tool_output", "images", "codeMode",
         "provider", "providers", "models", "websearch", "sessions", "skillsOptions",
         "context", "runtime", "retry",
@@ -77,9 +77,13 @@ public static partial class ConfigLoader
         }
 
         // 3. project layer: walk upward, .wait files near -> far, then direct files near -> far.
-        foreach (var projectFile in FindProjectConfigs(cwd))
+        // --untrusted-project skips every project-supplied config (user/overlay/managed still load).
+        if (!options.UntrustedProject)
         {
-            TryApplyFile(projectFile, "project", merged, sources, warnings, applied);
+            foreach (var projectFile in FindProjectConfigs(cwd))
+            {
+                TryApplyFile(projectFile, "project", merged, sources, warnings, applied);
+            }
         }
 
         // 4. user layer.
@@ -106,15 +110,51 @@ public static partial class ConfigLoader
         var config = DeserializeConfig(merged, warnings);
 
         // 8. defaults.
-        ApplyDefaults(config, cwd, userHome);
+        ApplyDefaults(config, cwd, userHome, options.UntrustedProject);
 
         // 9. permissions (low -> high): base policy -> user -> project far->near ->
         // overlay -> agent -> managed. Evaluated last-match-wins.
         var activeAgent = FindActiveAgent(config);
+        if (!string.IsNullOrWhiteSpace(config.DefaultAgent) && activeAgent is null)
+        {
+            var availableAgents = config.Agents is { Count: > 0 } configuredAgents
+                ? string.Join(", ", configuredAgents.Where(a => a.Value is { IsAvailable: true }).Select(a => a.Key))
+                : string.Empty;
+            AddWarning(
+                warnings,
+                string.IsNullOrEmpty(availableAgents)
+                    ? $"default_agent '{config.DefaultAgent}' is not an available agent (no agents defined)"
+                    : $"default_agent '{config.DefaultAgent}' is not an available agent (available: {availableAgents})");
+        }
+
+        if (config.Agents is not null)
+        {
+            foreach (var (agentName, agent) in config.Agents)
+            {
+                if (agent?.Permissions is not { Count: > 0 } agentRules)
+                {
+                    continue;
+                }
+
+                for (var i = 0; i < agentRules.Count; i++)
+                {
+                    ValidatePermissionRule(
+                        agentRules[i].Action,
+                        agentRules[i].Resource,
+                        agentRules[i].Effect,
+                        $"agent.{agentName}.permission[{i}]",
+                        warnings);
+                }
+            }
+        }
+
         var orderedPermissions = BuildOrderedPermissions(applied, activeAgent, options, warnings);
         config.Permissions = orderedPermissions;
 
-        var engine = new PermissionEngine(orderedPermissions.Select(r => r.ToRule()).ToArray(), userHome);
+        var orderedPolicies = BuildOrderedPolicies(applied, options, warnings);
+        config.Policies = orderedPolicies;
+        var policyEngine = new PolicyEngine(orderedPolicies.Select(r => r.ToRule()).ToArray(), userHome);
+        var engine = new PermissionEngine(orderedPermissions.Select(r => r.ToRule()).ToArray(), userHome, policyEngine);
 
         // 10. env model override + catalog resolution.
         var waitModel = GetEnv(options, "WAIT_MODEL");
@@ -123,7 +163,7 @@ public static partial class ConfigLoader
             config.Model = waitModel.Trim();
         }
 
-        var catalog = BuildCatalog(config, activeAgent, compat);
+        var catalog = BuildCatalog(config, activeAgent, compat, warnings);
 
         return new ConfigLoadResult(config, catalog, engine, sources, warnings, compat);
     }
@@ -570,10 +610,11 @@ public static partial class ConfigLoader
 
     // ------------------------------------------------------------------ deserialize / defaults
 
-    private static void ApplyDefaults(WaitConfig cfg, string cwd, string? userHome)
+    private static void ApplyDefaults(WaitConfig cfg, string cwd, string? userHome, bool untrustedProject = false)
     {
         cfg.Agents ??= new Dictionary<string, AgentConfig>(StringComparer.Ordinal);
         cfg.Permissions ??= [];
+        cfg.Policies ??= [];
         cfg.Instructions ??= [];
         cfg.Skills ??= [];
         cfg.Commands ??= [];
@@ -601,8 +642,12 @@ public static partial class ConfigLoader
                 defaultSkillRoots.Add(Path.Combine(userHome, ".agents", "skills"));
             }
 
-            defaultSkillRoots.Add(Path.Combine(cwd, ".wait", "skills"));
-            defaultSkillRoots.Add(Path.Combine(cwd, ".agents", "skills"));
+            if (!untrustedProject)
+            {
+                defaultSkillRoots.Add(Path.Combine(cwd, ".wait", "skills"));
+                defaultSkillRoots.Add(Path.Combine(cwd, ".agents", "skills"));
+            }
+
             foreach (var root in defaultSkillRoots)
             {
                 try

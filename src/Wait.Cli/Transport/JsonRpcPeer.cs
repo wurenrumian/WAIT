@@ -359,22 +359,11 @@ public sealed class JsonRpcPeer : IDisposable
                     // slot in its finally, so registering afterwards would leak the entry forever.
                     var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     _inflightInbound[key] = done.Task;
-                    _ = Task.Run(
-                        async () =>
-                        {
-                            try
-                            {
-                                await HandleInboundRequestAsync(key, clonedId, method, clonedParams, done, peerCt).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                if (_inflightInbound.TryRemove(key, out _))
-                                {
-                                    done.TrySetResult();
-                                }
-                            }
-                        },
-                        CancellationToken.None);
+                    // Start the handler inline so its synchronous registration (e.g. session/prompt
+                    // claiming the runtime turn before its first await) completes before the reader
+                    // loop can dispatch the next frame (especially session/cancel). The async
+                    // remainder runs off the reader loop once the handler awaits.
+                    _ = HandleInboundRequestAsync(key, clonedId, method, clonedParams, done, peerCt);
                 }
                 else
                 {

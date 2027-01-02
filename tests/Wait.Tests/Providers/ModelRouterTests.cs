@@ -18,7 +18,7 @@ public sealed class ModelRouterTests
     [InlineData("google-generative-ai", "https://api.test/v1beta", "https://api.test/v1beta/models/model-1:streamGenerateContent?alt=sse")]
     public async Task Routes_ToProtocolEndpoint(string api, string baseUrl, string expectedUri)
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse(api));
         using var router = new ModelRouter(handler);
         var request = ProviderFixtures.Request(
             api,
@@ -35,7 +35,7 @@ public sealed class ModelRouterTests
     [Fact]
     public async Task Routes_UsingModelApi_WhenProviderApiIsEmpty()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-responses"));
         using var router = new ModelRouter(handler);
         var provider = ProviderFixtures.Provider("", baseUrl: "https://api.test/v1", auth: "none");
         var model = new ResolvedModel("test-provider/model-1", "test-provider", "openai-responses", "M", 1000, 0, false, false, []);
@@ -66,7 +66,7 @@ public sealed class ModelRouterTests
     [InlineData("google-generative-ai", "https://generativelanguage.googleapis.com/v1beta/models/model-1:streamGenerateContent?alt=sse")]
     public async Task UsesOfficialDefaultBaseUrls(string api, string expectedUri)
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse(api));
         using var router = new ModelRouter(handler);
         var request = ProviderFixtures.Request(
             api,
@@ -81,7 +81,7 @@ public sealed class ModelRouterTests
     [Fact]
     public async Task ProviderHeaders_ArePassedThrough_AndOverrideAuthHeader()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-responses"));
         using var router = new ModelRouter(handler);
         var provider = ProviderFixtures.Provider(
             "openai-responses",
@@ -108,7 +108,7 @@ public sealed class ModelRouterTests
     [Fact]
     public async Task PromptCacheSessionHeader_IsOmittedWithoutSessionId()
     {
-        var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+        var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-completions"));
         using var router = new ModelRouter(handler);
         var provider = ProviderFixtures.Provider("openai-completions", auth: "none", sessionHeader: "x-session-affinity");
         var request = ProviderFixtures.Request("openai-completions", [ProviderFixtures.User("hi")], provider: provider, sessionId: null);
@@ -143,7 +143,7 @@ public sealed class ModelRouterTests
         Environment.SetEnvironmentVariable(envVar, "env-secret");
         try
         {
-            var handler = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+            var handler = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-completions"));
             using var router = new ModelRouter(handler);
             var provider = ProviderFixtures.Provider("openai-completions", auth: null, apiKeyEnv: envVar);
             var request = ProviderFixtures.Request("openai-completions", [ProviderFixtures.User("hi")], provider: provider);
@@ -177,7 +177,7 @@ public sealed class ModelRouterTests
             }
 
             Environment.SetEnvironmentVariable("OPENAI_API_KEY", "openai-env-secret");
-            var handler2 = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+            var handler2 = new FakeHttpHandler(_ => TestHttp.ValidSse("openai-completions"));
             using (var router = new ModelRouter(handler2))
             {
                 var provider = ProviderFixtures.Provider("openai-completions", auth: null);
@@ -212,7 +212,7 @@ public sealed class ModelRouterTests
             }
 
             Environment.SetEnvironmentVariable("GOOGLE_API_KEY", "google-env-secret");
-            var handler2 = new FakeHttpHandler(_ => TestHttp.Sse(string.Empty));
+            var handler2 = new FakeHttpHandler(_ => TestHttp.ValidSse("google-generative-ai"));
             using (var router = new ModelRouter(handler2))
             {
                 var provider = ProviderFixtures.Provider("google-generative-ai", baseUrl: "https://api.test/v1beta", auth: null);
@@ -402,7 +402,7 @@ public sealed class ModelRouterTests
         public bool Disposed { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => Task.FromResult(TestHttp.Sse(string.Empty));
+            => Task.FromResult(TestHttp.ValidSse("openai-completions"));
 
         protected override void Dispose(bool disposing)
         {

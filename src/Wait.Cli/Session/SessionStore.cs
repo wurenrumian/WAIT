@@ -74,6 +74,7 @@ public sealed partial class SessionStore : IDisposable
             {
                 header.Model = entry.Model;
                 CurrentEffort = entry.Effort;
+                HasRecordedModelChange = true;
             }
         }
 
@@ -104,6 +105,9 @@ public sealed partial class SessionStore : IDisposable
     /// <summary>Effort from the latest model_change entry (null when the newest change cleared it).</summary>
     public string? CurrentEffort { get; private set; }
 
+    /// <summary>True once any model_change entry was loaded or appended (CurrentEffort is then authoritative).</summary>
+    public bool HasRecordedModelChange { get; private set; }
+
     /// <summary>
     /// Loaded entries plus entries appended in this process (malformed/unknown lines excluded).
     /// Entries summarized by a compaction may be trimmed from memory; the JSONL file keeps the full log.
@@ -125,6 +129,49 @@ public sealed partial class SessionStore : IDisposable
         lock (_gate)
         {
             return [.. _entries];
+        }
+    }
+
+    /// <summary>Entry count without copying the entry list.</summary>
+    public int EntryCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    /// <summary>Tool-result call ids among entries at or after <paramref name="startIndex"/>.</summary>
+    public IReadOnlyList<string> ToolResultCallIdsSince(int startIndex)
+    {
+        lock (_gate)
+        {
+            if (startIndex < 0)
+            {
+                startIndex = 0;
+            }
+
+            if (startIndex >= _entries.Count)
+            {
+                return [];
+            }
+
+            var written = new List<string>();
+            for (var i = startIndex; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry.Type == SessionEventTypes.Message
+                    && string.Equals(entry.Role, "toolResult", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrEmpty(entry.ToolCallId))
+                {
+                    written.Add(entry.ToolCallId);
+                }
+            }
+
+            return written;
         }
     }
 
@@ -394,6 +441,7 @@ public sealed partial class SessionStore : IDisposable
             AppendEntryLocked(entry);
             Header.Model = model;
             CurrentEffort = effort;
+            HasRecordedModelChange = true;
             return entry.Id;
         }
     }
@@ -474,6 +522,54 @@ public sealed partial class SessionStore : IDisposable
 
             AppendEntryLocked(entry, flushToDisk: true);
             return entry.Id;
+        }
+    }
+
+    /// <summary>
+    /// Final write of the session log: appends one flushed session_exit entry, then closes the
+    /// write handle and rejects every later append. Returns false with <paramref name="error"/>
+    /// when the exit entry could not be persisted; the store is still sealed either way.
+    /// </summary>
+    public bool Seal(string reason, string kind, IReadOnlyList<string>? pendingToolCalls, out string error)
+    {
+        error = string.Empty;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                error = "Session store is already closed.";
+                return false;
+            }
+
+            var entry = new SessionLogEntry
+            {
+                Type = SessionEventTypes.SessionExit,
+                Reason = string.IsNullOrWhiteSpace(reason) ? "normal" : reason.Trim(),
+                Kind = string.IsNullOrWhiteSpace(kind) ? "normal" : kind.Trim(),
+                RecordedAt = NowMs(),
+                PendingToolCalls = pendingToolCalls is { Count: > 0 } ? [.. pendingToolCalls] : null,
+            };
+            var persisted = false;
+            try
+            {
+                AppendEntryLocked(entry, flushToDisk: true);
+                persisted = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            {
+                error = ex.Message;
+            }
+            finally
+            {
+                _disposed = true;
+                _writeWriter?.Dispose();
+                _writeWriter = null;
+                _writeBuffer?.Dispose();
+                _writeBuffer = null;
+                CloseWriteStreamLocked();
+            }
+
+            return persisted;
         }
     }
 

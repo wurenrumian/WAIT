@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Wait.Cli.Protocol;
 using Wait.Cli.Providers;
+using Wait.Cli.Tools;
 
 namespace Wait.Cli.Session;
 
@@ -62,9 +63,70 @@ public sealed class SessionUsage
             Output = usage.OutputTokens,
             CacheRead = cacheRead,
             CacheWrite = cacheWrite,
-            TotalTokens = usage.InputTokens + usage.OutputTokens + cacheRead + cacheWrite,
+            TotalTokens = usage.InputTokens + usage.OutputTokens,
         };
     }
+}
+
+/// <summary>One bucket in a tool-call statistics breakdown, ordered by count desc then name.</summary>
+public sealed record ToolCallCount(string Name, int Count);
+
+/// <summary>Model-issued tool calls counted by tool name and by ACP kind.</summary>
+public sealed record ToolCallStats(
+    int Total,
+    IReadOnlyList<ToolCallCount> ByTool,
+    IReadOnlyList<ToolCallCount> ByKind)
+{
+    public const string UnknownToolName = "unknown";
+
+    public static ToolCallStats Empty { get; } = new(0, [], []);
+
+    public static ToolCallStats FromToolCounts(IReadOnlyDictionary<string, int> counts)
+    {
+        ArgumentNullException.ThrowIfNull(counts);
+        if (counts.Count == 0)
+        {
+            return Empty;
+        }
+
+        var byTool = new List<ToolCallCount>(counts.Count);
+        var kindCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var total = 0;
+        foreach (var (name, count) in counts)
+        {
+            if (count <= 0)
+            {
+                continue;
+            }
+
+            byTool.Add(new ToolCallCount(name, count));
+            total += count;
+            var kind = ToolKinds.FromToolName(name);
+            kindCounts[kind] = kindCounts.TryGetValue(kind, out var existing) ? existing + count : count;
+        }
+
+        if (total == 0)
+        {
+            return Empty;
+        }
+
+        Sort(byTool);
+        var byKind = new List<ToolCallCount>(kindCounts.Count);
+        foreach (var (kind, count) in kindCounts)
+        {
+            byKind.Add(new ToolCallCount(kind, count));
+        }
+
+        Sort(byKind);
+        return new ToolCallStats(total, byTool, byKind);
+    }
+
+    private static void Sort(List<ToolCallCount> items) =>
+        items.Sort(static (a, b) =>
+        {
+            var byCount = b.Count.CompareTo(a.Count);
+            return byCount != 0 ? byCount : string.CompareOrdinal(a.Name, b.Name);
+        });
 }
 
 internal static class SessionNotificationParams

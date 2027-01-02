@@ -46,7 +46,7 @@
 - **T-0019** 仓库基线：MIT `LICENSE`、公开 GitHub 仓库 `wurenrumian/WAIT`、CI（`.github/workflows/ci.yml`：`verify.ps1` + 插件 node 测试 + `w8.exe` artifact）已就绪；待办：npm 发布与 community registry PR。
 - **T-0020** `w8 serve`：本机 HTTP/SSE 入口（`POST /rpc` + `GET /events`，loopback + bearer；方案见 `tmp/docs/plans/network-entry-points.md`）。
 - **T-0016** v1：linux-x64 / osx-arm64 原语（setsid/killpg、flock、图片编解码）、`StandardAcpDialect`、ACP Registry 打包。
-- **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library`（指令/skills 根）与 `own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
+- **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library` 已接入（`agent.library`: instructions `~/.config/wait/AGENTS.md`、MCP `config.jsonc` 走 `opencode` 格式、skills `~/.agents/skills`，T-0059）；`own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
 - 小项（按需）：`allow_always` 跨会话持久化、MCP hub 经 Magpie 实机 `tools/call`、`agents.variants` 映射 ACP 模型列表、`mcp.timeout.catalog` 接线。
 - 明确不做：`w8 mcp`（MCP server 套壳）、TUI/GUI、插件系统/TS 扩展、LSP、hashline/hash 编辑、会话树与 `/tree` 分支回放、跨会话长期记忆。
 
