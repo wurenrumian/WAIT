@@ -64,8 +64,8 @@ jobs:
         with:
           name: release-win-x64
           path: |
-            out/release/w8-setup-v${{ needs.meta.outputs.version }}-win-x64.exe
-            out/release/w8-v${{ needs.meta.outputs.version }}-win-x64.zip
+            out/release/wait-setup-v${{ needs.meta.outputs.version }}-win-x64.exe
+            out/release/wait-v${{ needs.meta.outputs.version }}-win-x64.zip
 
   linux:
     name: Build Linux .deb/.rpm (${{ matrix.rid }})
@@ -120,7 +120,7 @@ jobs:
             packaging/nfpm.yaml > /tmp/nfpm.yaml
           /tmp/nfpm package --config /tmp/nfpm.yaml --packager deb --target "out/release/wait_${WAIT_VERSION}_${{ matrix.deb_arch }}.deb"
           /tmp/nfpm package --config /tmp/nfpm.yaml --packager rpm --target "out/release/wait-${WAIT_VERSION}-1.${{ matrix.rpm_arch }}.rpm"
-          tar -czf "out/release/w8-v${WAIT_VERSION}-${{ matrix.rid }}.tar.gz" -C "out/verify/${{ matrix.rid }}" w8 -C "$PWD" LICENSE
+          tar -czf "out/release/wait-v${WAIT_VERSION}-${{ matrix.rid }}.tar.gz" -C "out/verify/${{ matrix.rid }}" w8 -C "$PWD" LICENSE
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v4
         with:
@@ -128,7 +128,7 @@ jobs:
           path: |
             out/release/wait_${{ needs.meta.outputs.version }}_${{ matrix.deb_arch }}.deb
             out/release/wait-${{ needs.meta.outputs.version }}-1.${{ matrix.rpm_arch }}.rpm
-            out/release/w8-v${{ needs.meta.outputs.version }}-${{ matrix.rid }}.tar.gz
+            out/release/wait-v${{ needs.meta.outputs.version }}-${{ matrix.rid }}.tar.gz
 
   macos-arm64:
     name: Build macOS Apple Silicon (osx-arm64)
@@ -149,12 +149,12 @@ jobs:
           WAIT_VERSION: ${{ needs.meta.outputs.version }}
         run: |
           mkdir -p out/release
-          tar -czf "out/release/w8-v${WAIT_VERSION}-osx-arm64.tar.gz" -C out/verify/osx-arm64 w8 -C "$PWD" LICENSE
+          tar -czf "out/release/wait-v${WAIT_VERSION}-osx-arm64.tar.gz" -C out/verify/osx-arm64 w8 -C "$PWD" LICENSE
       - name: Upload macOS release asset
         uses: actions/upload-artifact@v4
         with:
           name: release-osx-arm64
-          path: out/release/w8-v${{ needs.meta.outputs.version }}-osx-arm64.tar.gz
+          path: out/release/wait-v${{ needs.meta.outputs.version }}-osx-arm64.tar.gz
 
   publish-release:
     name: Publish GitHub Release

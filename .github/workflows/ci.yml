@@ -29,8 +29,8 @@ jobs:
           name: wait-win-x64
           path: |
             out/verify/win-x64/w8.exe
-            out/release/w8-setup-v1.0.0-win-x64.exe
-            out/release/w8-v1.0.0-win-x64.zip
+            out/release/wait-setup-v1.0.0-win-x64.exe
+            out/release/wait-v1.0.0-win-x64.zip
 
   linux:
     name: Linux (linux-x64, .deb + .rpm)

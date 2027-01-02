@@ -37,10 +37,10 @@ try {
     & $iscc "/DMyAppVersion=$cleanVersion" "/DMyBinaryPath=$fullBinary" "/DMyOutputDir=$fullOutput" $issFile
     if ($LASTEXITCODE -ne 0) { throw "iscc failed ($LASTEXITCODE)" }
 
-    $setupExe = Join-Path $fullOutput "w8-setup-v$cleanVersion-win-x64.exe"
+    $setupExe = Join-Path $fullOutput "wait-setup-v$cleanVersion-win-x64.exe"
     if (-not (Test-Path $setupExe)) { throw "Expected setup exe not found: $setupExe" }
 
-    $zipPath = Join-Path $fullOutput "w8-v$cleanVersion-win-x64.zip"
+    $zipPath = Join-Path $fullOutput "wait-v$cleanVersion-win-x64.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Compress-Archive -Path @($fullBinary, (Join-Path $repo 'LICENSE')) -DestinationPath $zipPath
 

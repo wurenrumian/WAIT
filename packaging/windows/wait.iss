@@ -41,7 +41,7 @@ SetupIconFile=..\..\src\Wait.Cli\Assets\w8.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ChangesEnvironment=yes
 OutputDir={#MyOutputDir}
-OutputBaseFilename=w8-setup-v{#MyAppVersion}-win-x64
+OutputBaseFilename=wait-setup-v{#MyAppVersion}-win-x64
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

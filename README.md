@@ -101,9 +101,9 @@ w8 run --attach http://127.0.0.1:8787 --format jsonl "List TODO items under src/
 
 Download the latest build from [Releases](https://github.com/wurenrumian/WAIT/releases/latest). Every release is built from its tag by the release workflow.
 
-- **Windows (x64)**: `w8-setup-v<version>-win-x64.exe` installs for the current user with optional `PATH` registration (no administrator rights required). `w8-v<version>-win-x64.zip` is a portable build.
-- **macOS (Apple Silicon)**: `w8-v<version>-osx-arm64.tar.gz`. The binary is not Apple-notarized yet, so clear quarantine after extracting if downloaded via a browser: `xattr -d com.apple.quarantine ./w8`.
-- **Linux (x64 / arm64)**: `wait_<version>_amd64.deb` / `arm64.deb` (`sudo apt install ./wait_<version>_amd64.deb`), `wait-<version>-1.x86_64.rpm` / `aarch64.rpm` (`sudo dnf install ./wait-<version>-1.x86_64.rpm`), or the portable `w8-v<version>-linux-x64.tar.gz` / `linux-arm64.tar.gz`. Linux builds are compiled inside AlmaLinux 9 (glibc 2.34+) so they run across Ubuntu 22.04+, Debian 12+, Fedora 38+, RHEL/Alma/Rocky 9+ and openSUSE.
+- **Windows (x64)**: `wait-setup-v<version>-win-x64.exe` installs for the current user with optional `PATH` registration (no administrator rights required). `wait-v<version>-win-x64.zip` is a portable build.
+- **macOS (Apple Silicon)**: `wait-v<version>-osx-arm64.tar.gz`. The binary is not Apple-notarized yet, so clear quarantine after extracting if downloaded via a browser: `xattr -d com.apple.quarantine ./w8`.
+- **Linux (x64 / arm64)**: `wait_<version>_amd64.deb` / `arm64.deb` (`sudo apt install ./wait_<version>_amd64.deb`), `wait-<version>-1.x86_64.rpm` / `aarch64.rpm` (`sudo dnf install ./wait-<version>-1.x86_64.rpm`), or the portable `wait-v<version>-linux-x64.tar.gz` / `linux-arm64.tar.gz`. Linux builds are compiled inside AlmaLinux 9 (glibc 2.34+) so they run across Ubuntu 22.04+, Debian 12+, Fedora 38+, RHEL/Alma/Rocky 9+ and openSUSE.
 
 Windows is the platform WAIT is developed and used on daily. Linux and macOS builds are compiled and smoke-tested by CI; if something looks wrong on either, an issue with `w8 doctor` output is welcome.
 
@@ -112,7 +112,7 @@ Windows is the platform WAIT is developed and used on daily. Linux and macOS bui
 Each release publishes `SHA256SUMS.txt`. On Windows:
 
 ```powershell
-Get-FileHash .\w8-setup-v0.1.0-win-x64.exe -Algorithm SHA256
+Get-FileHash .\wait-setup-v0.1.0-win-x64.exe -Algorithm SHA256
 ```
 
 On macOS or Linux:
