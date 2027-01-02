@@ -55,7 +55,7 @@ WAIT loads its config once when `w8` starts (its ACP host reads `config.jsonc` b
 
 ## Icon
 
-`icon.svg` is the WAIT "M1" mark: a gradient 8 (lime → teal → violet) rotated 12° clockwise, with an over-under waist twist, a halved waist shadow and an S2 crescent gloss, as a transparent cutout with no background tile (`viewBox="9.15 9.15 45.7 45.7"`, no width/height so the container sets the size). Magpie shows it small (Agents row, Installed list) on its own surface, so the tile would only shrink the mark; the cutout matches the Orca icon and is byte-identical to `icon-orca.svg`. It is embedded as `data:image/svg+xml;base64,…` in both `agent.icon` and `package.json`'s `magpie.icon`, so no HTTPS URL is needed. Magpie stores the SVG and shows it like a provider icon.
+`icon.svg` is the WAIT "M1" mark: a gradient 8 (coral-orange → hot rose → violet) rotated 12° clockwise, with an over-under waist twist, a halved waist shadow and an S2 crescent gloss, as a transparent cutout with no background tile (`viewBox="9.15 9.15 45.7 45.7"`, no width/height so the container sets the size). Magpie shows it small (Agents row, Installed list) on its own surface, so the tile would only shrink the mark; the cutout matches the Orca icon and is byte-identical to `icon-orca.svg`. It is embedded as `data:image/svg+xml;base64,…` in both `agent.icon` and `package.json`'s `magpie.icon`, so no HTTPS URL is needed. Magpie stores the SVG and shows it like a provider icon.
 
 `icon-orca.svg` is the same transparent cutout for Orca's custom ACP agent Icon URL. Orca only accepts an `https://` URL (≤1024 chars) or a `data:image/svg+xml;base64,…` URL (≤49152 chars); local absolute paths and `file://` URLs are rejected by its validator.
 
