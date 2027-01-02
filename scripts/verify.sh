@@ -39,7 +39,7 @@ VERSION_OVERRIDE="${2:-}"
 PUBLISH_DIR="out/verify/${RID}"
 
 echo "== dotnet test (${RID})"
-dotnet test Wait.slnx -v q --nologo
+dotnet test WAIT.slnx -v q --nologo
 
 echo "== dotnet publish (NativeAOT ${RID})"
 PUBLISH_ARGS=(

@@ -104,6 +104,7 @@ public sealed class DoctorCommandTests
         using var t = new TempEnv();
         var port = ReserveClosedPort();
         var configPath = Path.Combine(t.Cwd, ".wait", "config.jsonc");
+        var shellKind = OperatingSystem.IsWindows() ? "cmd" : "sh";
         File.WriteAllText(configPath, $$"""
             {
               "providers": {
@@ -111,7 +112,7 @@ public sealed class DoctorCommandTests
               },
               "models": { "local/m": { "provider": "local" } },
               "mcp": { "servers": { "one": { "type": "remote", "url": "http://127.0.0.1:1/mcp" } } },
-              "shell": "cmd"
+              "shell": "{{shellKind}}"
             }
             """);
 
@@ -128,7 +129,7 @@ public sealed class DoctorCommandTests
         Assert.Contains("config_files: ", text);
         Assert.Contains(configPath, text);
         Assert.Contains("config_warnings: 0", text);
-        Assert.Contains("shell_effective: cmd (", text);
+        Assert.Contains($"shell_effective: {shellKind} (", text);
         Assert.Contains("mcp_servers_config: 1", text);
         Assert.Contains($"gateway_probe: unreachable (http://127.0.0.1:{port}/v1/models", text);
         // Existing lines preserved.

@@ -30,7 +30,9 @@ public sealed record ProcessMemorySnapshot(
 
         process.Refresh();
         var workingSetBytes = process.WorkingSet64;
-        var peakBytes = Math.Max(peakBefore, process.PeakWorkingSet64);
+        // On macOS, Process.PeakWorkingSet64 is not populated by CoreCLR (returns 0);
+        // ensure peak is never below the observed working set.
+        var peakBytes = Math.Max(Math.Max(peakBefore, process.PeakWorkingSet64), workingSetBytes);
         var privateBytes = process.PrivateMemorySize64;
         var managedBytes = GC.GetTotalMemory(forceFullCollection: false);
         var committedBytes = GC.GetGCMemoryInfo().TotalCommittedBytes;

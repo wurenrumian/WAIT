@@ -49,7 +49,7 @@ jobs:
         env:
           WAIT_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          dotnet test Wait.slnx -v q --nologo
+          dotnet test WAIT.slnx -v q --nologo
           dotnet publish src/Wait.Cli/Wait.Cli.csproj -c Release -r win-x64 -p:Version=$env:WAIT_VERSION -o out/verify/win-x64 --nologo
           & out/verify/win-x64/w8.exe --version
           & out/verify/win-x64/w8.exe doctor

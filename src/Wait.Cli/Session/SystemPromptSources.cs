@@ -223,10 +223,18 @@ public static class SystemPromptSources
             }
         }
 
-        boundary ??= Path.GetPathRoot(fullCwd)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.IsNullOrEmpty(boundary))
+        if (boundary is null)
         {
-            boundary = fullCwd;
+            var root = Path.GetPathRoot(fullCwd);
+            if (!string.IsNullOrEmpty(root))
+            {
+                var trimmedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                boundary = trimmedRoot.Length > 0 ? trimmedRoot : root;
+            }
+            else
+            {
+                boundary = fullCwd;
+            }
         }
 
         var current = strippedCwd;

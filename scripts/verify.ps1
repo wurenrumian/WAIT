@@ -5,7 +5,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
     Write-Host '== dotnet test'
-    dotnet test Wait.slnx -v q --nologo
+    dotnet test WAIT.slnx -v q --nologo
     if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
 
     Write-Host '== dotnet publish (NativeAOT win-x64)'

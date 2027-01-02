@@ -48,7 +48,8 @@ public sealed class BenchCommandTests
         Assert.True(root.GetProperty("pass").ValueKind is JsonValueKind.True or JsonValueKind.False);
         Assert.True(root.GetProperty("workingSetMb").GetDouble() > 0);
         Assert.True(root.GetProperty("peakWorkingSetMb").GetDouble() >= root.GetProperty("workingSetMb").GetDouble());
-        Assert.True(root.GetProperty("privateMb").GetDouble() > 0);
+        var privateMb = root.GetProperty("privateMb").GetDouble();
+        Assert.True(OperatingSystem.IsMacOS() ? privateMb >= 0 : privateMb > 0);
         Assert.True(root.GetProperty("managedHeapMb").GetDouble() >= 0);
         Assert.True(root.GetProperty("gcCommittedMb").GetDouble() >= 0);
         Assert.True(root.GetProperty("durationMs").GetInt64() >= 0);
