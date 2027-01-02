@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Wait.Cli.Config;
 using Wait.Cli.Session;
+using Wait.Tests.Providers;
 using Xunit;
 
 namespace Wait.Tests.Session;
@@ -232,18 +233,24 @@ public sealed class SubagentSupervisorTests
     [Fact]
     public async Task Supervisor_Timeout_CooperativeRunIsCancelled_UncooperativeIsInterruptedAndHoldsSlot()
     {
+        var clock = new FiringTimeProvider(new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var coopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cooperative = new RunSupervisor(
             "session-1",
             async (_, ct) =>
             {
+                coopStarted.TrySetResult();
                 await Task.Delay(Timeout.Infinite, ct);
                 return new SubagentOutcome(true, Summary: "never");
             },
-            Limits(maxConcurrent: 1, timeoutMs: 30),
+            Limits(maxConcurrent: 1, timeoutMs: 60_000),
             new SubagentScheduler(4),
-            cancelGraceMs: 1000);
+            timeProvider: clock,
+            cancelGraceMs: 5_000);
         cooperative.BeginTurn(CancellationToken.None);
         var receipt = cooperative.StartBatch([new RunRequest("coop", "scout", "p")]);
+        await coopStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMilliseconds(60_000));
         var done = await cooperative.WaitAsync(receipt.RunIds, waitAny: false, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(RunState.Cancelled, done[0].State);
@@ -251,19 +258,25 @@ public sealed class SubagentSupervisorTests
         await cooperative.EndTurnAsync(TimeSpan.FromSeconds(1));
 
         var uncooperativeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stuckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var scheduler = new SubagentScheduler(4);
         var uncooperative = new RunSupervisor(
             "session-2",
             async (_, _) =>
             {
+                stuckStarted.TrySetResult();
                 await uncooperativeGate.Task;
                 return new SubagentOutcome(true, Summary: "late");
             },
-            Limits(maxConcurrent: 1, timeoutMs: 30),
+            Limits(maxConcurrent: 1, timeoutMs: 60_000),
             scheduler,
-            cancelGraceMs: 40);
+            timeProvider: clock,
+            cancelGraceMs: 5_000);
         uncooperative.BeginTurn(CancellationToken.None);
         var receipt2 = uncooperative.StartBatch([new RunRequest("stuck", "scout", "p")]);
+        await stuckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMilliseconds(60_000));
+        clock.Advance(TimeSpan.FromMilliseconds(5_000));
         var interrupted = await uncooperative.WaitAsync(receipt2.RunIds, waitAny: false, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(RunState.Interrupted, interrupted[0].State);
