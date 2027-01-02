@@ -47,48 +47,56 @@ public sealed class OverflowStore
             {
                 var number = _nextNumber;
                 var path = PathFor(number);
-                // Unique temp name: concurrent stores sharing one logs directory never collide on
-                // the staging file, and a failed write never leaves an orphan ".tmp".
-                var tmp = Path.Combine(LogsDirectory, $"{number}.{Guid.NewGuid():N}.tmp");
+                // Atomically claim N.log using FileMode.CreateNew (O_CREAT|O_EXCL on Unix,
+                // CREATE_NEW on Windows). Unlike File.Move(..., overwrite: false), which has a
+                // TOCTOU race over POSIX rename(2), CreateNew guarantees concurrent sessions
+                // sharing one logs directory can never overwrite each other.
+                FileStream fs;
                 try
                 {
-                    using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                }
+                catch (IOException) when (File.Exists(path))
+                {
+                    // Only a confirmed occupied regular file justifies trying the next number.
+                    _nextNumber = number + 1;
+                    continue;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"Failed to write overflow log '{path}': {ex.Message}", ex);
+                }
+
+                try
+                {
+                    using (fs)
                     {
                         fs.Write(bytes, 0, bytes.Length);
                         fs.Flush(flushToDisk: true);
                     }
 
-                    try
-                    {
-                        // Atomic claim of the final name; Move without overwrite fails if another
-                        // session already took this index.
-                        File.Move(tmp, path, overwrite: false);
-                        _nextNumber = number + 1;
-                        return LocalUriFor(number);
-                    }
-                    catch (IOException) when (File.Exists(path))
-                    {
-                        // Only a confirmed occupied log index justifies trying the next number.
-                        _nextNumber = number + 1;
-                        continue;
-                    }
-                    catch (IOException ex)
-                    {
-                        throw new IOException($"Failed to write overflow log '{path}': {ex.Message}", ex);
-                    }
+                    _nextNumber = number + 1;
+                    return LocalUriFor(number);
                 }
-                finally
+                catch (Exception ex)
                 {
                     try
                     {
-                        if (File.Exists(tmp))
+                        if (File.Exists(path))
                         {
-                            File.Delete(tmp);
+                            File.Delete(path);
                         }
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
                     {
                     }
+
+                    if (ex is IOException)
+                    {
+                        throw new IOException($"Failed to write overflow log '{path}': {ex.Message}", ex);
+                    }
+
+                    throw;
                 }
             }
         }
