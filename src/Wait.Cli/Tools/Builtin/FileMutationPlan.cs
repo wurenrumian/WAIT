@@ -16,6 +16,8 @@ internal enum TextFileEncoding
 
 internal readonly record struct FileSnapshot(bool Exists, byte[] Bytes, byte[] Hash)
 {
+    internal const long MaxSnapshotBytes = 32 * 1024 * 1024;
+
     /// <summary>Reads the whole file once so content and version come from the same snapshot.</summary>
     public static FileSnapshot Read(string fullPath)
     {
@@ -28,8 +30,35 @@ internal readonly record struct FileSnapshot(bool Exists, byte[] Bytes, byte[] H
                 FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 4096,
                 FileOptions.SequentialScan);
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
+            var initialCapacity = 0;
+            if (stream.CanSeek)
+            {
+                var length = stream.Length;
+                if (length > MaxSnapshotBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"File exceeds the {MaxSnapshotBytes / (1024 * 1024)} MiB edit/write snapshot limit ({length} bytes).");
+                }
+
+                initialCapacity = (int)length;
+            }
+
+            using var buffer = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
+            var chunk = new byte[16 * 1024];
+            long total = 0;
+            int read;
+            while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                total += read;
+                if (total > MaxSnapshotBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"File exceeds the {MaxSnapshotBytes / (1024 * 1024)} MiB edit/write snapshot limit.");
+                }
+
+                buffer.Write(chunk, 0, read);
+            }
+
             var bytes = buffer.ToArray();
             return new FileSnapshot(true, bytes, SHA256.HashData(bytes));
         }

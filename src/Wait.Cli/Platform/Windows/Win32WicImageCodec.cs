@@ -78,6 +78,16 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
                 throw new InvalidOperationException("Image has invalid dimensions.");
             }
 
+            const uint maxSourceDimension = 32_768;
+            const ulong maxSourcePixels = 100_000_000UL;
+            if (sourceWidth > maxSourceDimension ||
+                sourceHeight > maxSourceDimension ||
+                (ulong)sourceWidth * sourceHeight > maxSourcePixels)
+            {
+                throw new InvalidOperationException(
+                    $"Image dimensions {sourceWidth}x{sourceHeight} exceed safety limits.");
+            }
+
             var (width, height) = FitWithin((int)sourceWidth, (int)sourceHeight, maxDimension);
             byte[]? last = null;
             var lastWidth = width;

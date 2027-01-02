@@ -27,6 +27,8 @@ public sealed class AlwaysAllowStore
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
+    private static readonly object SaveGate = new();
+
     private readonly string? _path;
     private readonly string? _workspace;
     private readonly IAtomicFileStore? _fileStore;
@@ -90,40 +92,43 @@ public sealed class AlwaysAllowStore
 
         try
         {
-            var entries = ReadEntries(_path);
-            entries.RemoveAll(e =>
-                WorkspaceComparer.Equals(e.Workspace, _workspace) &&
-                e.Action.Equals(action, StringComparison.Ordinal) &&
-                e.Tool.Equals(tool, StringComparison.Ordinal));
-            entries.Add(new AlwaysAllowEntry(_workspace, action, tool));
-            entries.Sort(static (a, b) =>
+            lock (SaveGate)
             {
-                var workspaceOrder = StringComparer.OrdinalIgnoreCase.Compare(a.Workspace, b.Workspace);
-                if (workspaceOrder != 0)
+                var entries = ReadEntries(_path);
+                entries.RemoveAll(e =>
+                    WorkspaceComparer.Equals(e.Workspace, _workspace) &&
+                    e.Action.Equals(action, StringComparison.Ordinal) &&
+                    e.Tool.Equals(tool, StringComparison.Ordinal));
+                entries.Add(new AlwaysAllowEntry(_workspace, action, tool));
+                entries.Sort(static (a, b) =>
                 {
-                    return workspaceOrder;
+                    var workspaceOrder = StringComparer.OrdinalIgnoreCase.Compare(a.Workspace, b.Workspace);
+                    if (workspaceOrder != 0)
+                    {
+                        return workspaceOrder;
+                    }
+
+                    var actionOrder = StringComparer.Ordinal.Compare(a.Action, b.Action);
+                    return actionOrder != 0 ? actionOrder : StringComparer.Ordinal.Compare(a.Tool, b.Tool);
+                });
+
+                var directory = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
                 }
 
-                var actionOrder = StringComparer.Ordinal.Compare(a.Action, b.Action);
-                return actionOrder != 0 ? actionOrder : StringComparer.Ordinal.Compare(a.Tool, b.Tool);
-            });
-
-            var directory = Path.GetDirectoryName(_path);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            var json = JsonSerializer.Serialize(
-                new AlwaysAllowFile(CurrentVersion, entries),
-                WaitJsonContext.Default.AlwaysAllowFile);
-            if (_fileStore is not null)
-            {
-                _fileStore.WriteAllText(_path, json);
-            }
-            else
-            {
-                File.WriteAllText(_path, json);
+                var json = JsonSerializer.Serialize(
+                    new AlwaysAllowFile(CurrentVersion, entries),
+                    WaitJsonContext.Default.AlwaysAllowFile);
+                if (_fileStore is not null)
+                {
+                    _fileStore.WriteAllText(_path, json);
+                }
+                else
+                {
+                    File.WriteAllText(_path, json);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

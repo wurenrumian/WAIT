@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -166,37 +167,66 @@ public sealed class StdioMcpClient : IMcpTransport
         }
     }
 
+    private const int MaxStdoutLineBytes = 16 * 1024 * 1024;
+    private const int MaxStderrLineBytes = 16 * 1024;
+
     private async Task ReadLoopAsync()
     {
         Exception? failure = null;
         try
         {
-            using var reader = new StreamReader(
-                _process.StandardOutput,
-                Utf8NoBom,
-                detectEncodingFromByteOrderMarks: false,
-                bufferSize: 8192,
-                leaveOpen: true);
-
+            var chunk = new byte[8192];
+            var lineBuffer = new ArrayBufferWriter<byte>(1024);
             while (!_readCts.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(_readCts.Token).ConfigureAwait(false);
-                if (line is null)
+                var read = await _process.StandardOutput.ReadAsync(chunk, _readCts.Token).ConfigureAwait(false);
+                if (read == 0)
                 {
+                    if (lineBuffer.WrittenCount > 0)
+                    {
+                        ProcessStdoutLine(lineBuffer.WrittenSpan);
+                        lineBuffer.Clear();
+                    }
+
                     break;
                 }
 
-                if (line.Length == 0)
+                var offset = 0;
+                while (offset < read)
                 {
-                    continue;
-                }
+                    var slice = chunk.AsSpan(offset, read - offset);
+                    var nl = slice.IndexOf((byte)'\n');
+                    if (nl < 0)
+                    {
+                        if (lineBuffer.WrittenCount + slice.Length > MaxStdoutLineBytes)
+                        {
+                            throw new InvalidDataException(
+                                $"MCP stdio message exceeded the {MaxStdoutLineBytes} byte line limit.");
+                        }
 
-                if (_trace.IsEnabled)
-                {
-                    _trace.Log("mcp:in", line);
-                }
+                        lineBuffer.Write(slice);
+                        break;
+                    }
 
-                HandleLine(line);
+                    if (lineBuffer.WrittenCount + nl > MaxStdoutLineBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"MCP stdio message exceeded the {MaxStdoutLineBytes} byte line limit.");
+                    }
+
+                    lineBuffer.Write(slice[..nl]);
+                    ProcessStdoutLine(lineBuffer.WrittenSpan);
+                    if (lineBuffer.Capacity > 64 * 1024)
+                    {
+                        lineBuffer = new ArrayBufferWriter<byte>(1024);
+                    }
+                    else
+                    {
+                        lineBuffer.Clear();
+                    }
+
+                    offset += nl + 1;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -217,27 +247,77 @@ public sealed class StdioMcpClient : IMcpTransport
         }
     }
 
+    private void ProcessStdoutLine(ReadOnlySpan<byte> rawLine)
+    {
+        if (rawLine.Length > 0 && rawLine[^1] == (byte)'\r')
+        {
+            rawLine = rawLine[..^1];
+        }
+
+        if (rawLine.Length == 0)
+        {
+            return;
+        }
+
+        var line = Utf8NoBom.GetString(rawLine);
+        if (_trace.IsEnabled)
+        {
+            _trace.Log("mcp:in", line);
+        }
+
+        HandleLine(line);
+    }
+
     private async Task DrainStderrAsync()
     {
         try
         {
-            using var reader = new StreamReader(
-                _process.StandardError,
-                Utf8NoBom,
-                detectEncodingFromByteOrderMarks: false,
-                bufferSize: 4096,
-                leaveOpen: true);
+            var chunk = new byte[4096];
+            var lineBuffer = new ArrayBufferWriter<byte>(512);
+            var truncated = false;
             while (!_readCts.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(_readCts.Token).ConfigureAwait(false);
-                if (line is null)
+                var read = await _process.StandardError.ReadAsync(chunk, _readCts.Token).ConfigureAwait(false);
+                if (read == 0)
                 {
+                    if (lineBuffer.WrittenCount > 0)
+                    {
+                        LogStderrLine(lineBuffer.WrittenSpan, truncated);
+                    }
+
                     break;
                 }
 
-                if (_trace.IsEnabled)
+                var offset = 0;
+                while (offset < read)
                 {
-                    _trace.Log("mcp:stderr", line);
+                    var slice = chunk.AsSpan(offset, read - offset);
+                    var nl = slice.IndexOf((byte)'\n');
+                    var segment = nl < 0 ? slice : slice[..nl];
+                    var remaining = MaxStderrLineBytes - lineBuffer.WrittenCount;
+                    if (remaining > 0)
+                    {
+                        var toCopy = Math.Min(remaining, segment.Length);
+                        lineBuffer.Write(segment[..toCopy]);
+                        if (toCopy < segment.Length)
+                        {
+                            truncated = true;
+                        }
+                    }
+                    else if (segment.Length > 0)
+                    {
+                        truncated = true;
+                    }
+
+                    if (nl < 0)
+                    {
+                        break;
+                    }
+
+                    LogStderrLine(lineBuffer.WrittenSpan, truncated);
+                    lineBuffer.Clear();
+                    truncated = false;
+                    offset += nl + 1;
                 }
             }
         }
@@ -253,6 +333,22 @@ public sealed class StdioMcpClient : IMcpTransport
         catch (NotSupportedException)
         {
         }
+    }
+
+    private void LogStderrLine(ReadOnlySpan<byte> rawLine, bool truncated)
+    {
+        if (rawLine.Length > 0 && rawLine[^1] == (byte)'\r')
+        {
+            rawLine = rawLine[..^1];
+        }
+
+        if (rawLine.Length == 0 || !_trace.IsEnabled)
+        {
+            return;
+        }
+
+        var line = Utf8NoBom.GetString(rawLine);
+        _trace.Log("mcp:stderr", truncated ? line + " [truncated]" : line);
     }
 
     private void HandleLine(string line)
@@ -418,8 +514,37 @@ public sealed class StdioMcpClient : IMcpTransport
             }
         }
 
-        _writeLock.Dispose();
-        _readCts.Dispose();
+        var readDone = _readTask.IsCompleted;
+        var stderrDone = _stderrTask is null || _stderrTask.IsCompleted;
+        if (readDone && stderrDone)
+        {
+            try
+            {
+                _readCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        else
+        {
+            var waitAll = _stderrTask is null ? _readTask : Task.WhenAll(_readTask, _stderrTask);
+            _ = waitAll.ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                },
+                _readCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     private sealed class PendingRequest

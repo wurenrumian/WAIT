@@ -370,7 +370,5 @@ internal sealed class McpServerRuntime : IAsyncDisposable
         {
             _gate.Release();
         }
-
-        _gate.Dispose();
     }
 }

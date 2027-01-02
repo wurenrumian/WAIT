@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Context;
 using Wait.Cli.Protocol;
 using Wait.Cli.Transport;
 
@@ -65,6 +66,16 @@ internal static class ToolDisplayBudget
             return LogFit(trace, update.ToolCallId, originalBytes, bytes, "images/rawOutput omitted", current);
         }
 
+        // 2b. Drop oversized rawInput (e.g. multi-megabyte write/edit arguments) when needed.
+        if (current.RawInput.HasValue)
+        {
+            current = current with { RawInput = null };
+            if (Fits(sessionId, current, maxFrameBytes, out bytes))
+            {
+                return LogFit(trace, update.ToolCallId, originalBytes, bytes, "rawInput omitted", current);
+            }
+        }
+
         // 3. Shrink text and diff payloads.
         current = current with
         {
@@ -101,6 +112,7 @@ internal static class ToolDisplayBudget
         var summary = $"[tool display omitted: {originalBytes} bytes exceeded the {maxFrameBytes} byte frame budget]";
         current = current with
         {
+            RawInput = null,
             RawOutput = null,
             Content =
             [
@@ -143,6 +155,7 @@ internal static class ToolDisplayBudget
 
         toolCall = toolCall with
         {
+            RawInput = null,
             Content = TruncateContent(toolCall.Content, maxTextChars: 16 * 1024, maxDiffChars: 16 * 1024, keepDiffs: true),
         };
         current = request with { ToolCall = toolCall };
@@ -156,6 +169,7 @@ internal static class ToolDisplayBudget
         var summary = $"[preview omitted: {originalBytes} bytes exceeded the {maxFrameBytes} byte frame budget; ask again or narrow the operation]";
         toolCall = toolCall with
         {
+            RawInput = null,
             Content =
             [
                 new AcpToolContentItem("content", new AcpContentBlock("text", Text: summary)),
@@ -290,6 +304,6 @@ internal static class ToolDisplayBudget
             return value;
         }
 
-        return value[..maxChars] + "\n" + marker;
+        return SessionFormat.SafePrefix(value, maxChars) + "\n" + marker;
     }
 }

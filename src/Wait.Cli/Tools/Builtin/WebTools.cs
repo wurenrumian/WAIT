@@ -26,6 +26,7 @@ internal static partial class WebTools
         {
             AutomaticDecompression = DecompressionMethods.All,
             AllowAutoRedirect = false,
+            UseProxy = false,
             ConnectCallback = ConnectAsync,
         };
         var client = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
@@ -76,9 +77,43 @@ internal static partial class WebTools
 
             var b = address.GetAddressBytes();
             // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
-            return (b[0] & 0xFE) == 0xFC ||
-                   (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) ||
-                   b[0] == 0xFF;
+            if ((b[0] & 0xFE) == 0xFC ||
+                (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) ||
+                b[0] == 0xFF)
+            {
+                return true;
+            }
+
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215).
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B)
+            {
+                if (b[4] == 0x00 && b[5] == 0x01)
+                {
+                    return true;
+                }
+
+                if (b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                    b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0)
+                {
+                    return IsBlockableAddress(new IPAddress(b[12..16]));
+                }
+            }
+
+            // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5.
+            if (b[0] == 0x20 && b[1] == 0x02)
+            {
+                return IsBlockableAddress(new IPAddress(b[2..6]));
+            }
+
+            // Deprecated IPv4-compatible IPv6 ::/96 embeds an IPv4 address in bytes 12..15.
+            if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+                b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0)
+            {
+                return IsBlockableAddress(new IPAddress(b[12..16]));
+            }
+
+            return false;
         }
 
         return false;
@@ -185,7 +220,19 @@ internal static partial class WebTools
             var status = (int)response.StatusCode;
             if (status is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
             {
-                var next = location.IsAbsoluteUri ? location : new Uri(current, location);
+                Uri next;
+                if (location.IsAbsoluteUri)
+                {
+                    next = location;
+                }
+                else if (!Uri.TryCreate(current, location, out var resolved))
+                {
+                    throw new HttpRequestException($"Blocked malformed redirect Location header: {location}");
+                }
+                else
+                {
+                    next = resolved;
+                }
                 if (current.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp)
                 {
                     throw new HttpRequestException("Blocked HTTPS to HTTP redirect downgrade.");

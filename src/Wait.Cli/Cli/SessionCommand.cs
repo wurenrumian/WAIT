@@ -40,6 +40,8 @@ public sealed class SessionCheckReportDto
     public bool Ok { get; init; }
     public int Sessions { get; init; }
     public IReadOnlyList<SessionCheckIssueDto> Issues { get; init; } = [];
+    public IReadOnlyList<string> Fixed { get; init; } = [];
+    public IReadOnlyList<string> Repaired { get; init; } = [];
 }
 
 public sealed class SessionSearchHitDto
@@ -734,8 +736,8 @@ public static class SessionCommand
             var reader = stdin ?? Console.In;
             confirm = prompt =>
             {
-                stdout.Write(prompt + " [y/N] ");
-                stdout.Flush();
+                stderr.Write(prompt + " [y/N] ");
+                stderr.Flush();
                 var line = reader.ReadLine();
                 return line is not null
                        && (line.Trim().Equals("y", StringComparison.OrdinalIgnoreCase)
@@ -1019,6 +1021,8 @@ public static class SessionCommand
                     Line = issue.Line,
                     Message = issue.Message,
                 }).ToList(),
+                Fixed = result.Fixed,
+                Repaired = result.Repaired,
             };
             stdout.WriteLine(JsonSerializer.Serialize(report, SessionCliJsonContext.Default.SessionCheckReportDto));
         }
@@ -1067,6 +1071,13 @@ public static class SessionCommand
                 }
 
                 break;
+            }
+
+            // Only treat --help (not short -h, which may be a literal search query) as help.
+            if (arg == "--help")
+            {
+                PrintUsage(stdout);
+                return 0;
             }
 
             switch (arg)

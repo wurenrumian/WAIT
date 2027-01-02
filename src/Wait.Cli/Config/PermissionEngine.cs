@@ -159,15 +159,15 @@ public sealed partial class PermissionEngine
         }
 
         var normalizedAction = NormalizeSlashes(action);
-        var normalizedResource = NormalizeSlashes(resource);
 
         return IsAction(normalizedAction, "shell")
-            ? EvaluateShell(normalizedAction, normalizedResource)
-            : EvaluateRulesOnly(normalizedAction, normalizedResource);
+            ? EvaluateShell(normalizedAction, resource)
+            : EvaluateRulesOnly(normalizedAction, NormalizeSlashes(resource));
     }
 
-    private PermissionEffect EvaluateRulesOnly(string normalizedAction, string normalizedResource)
+    private PermissionEffect EvaluateRulesOnly(string normalizedAction, string resource)
     {
+        var normalizedResource = NormalizeSlashes(resource);
         var ignoreCase = OperatingSystem.IsWindows();
 
         // last-match-wins: scan from the highest priority rule down.
@@ -204,6 +204,11 @@ public sealed partial class PermissionEngine
         if (!parsed.HasControlSyntax)
         {
             var simple = ApplyStrippedRestrictions(normalizedAction, command, whole);
+            if (parsed.Uncertain)
+            {
+                simple = ApplyUncertainDenyFragments(normalizedAction, command, simple);
+            }
+
             return parsed.Uncertain && simple == PermissionEffect.Allow
                 ? PermissionEffect.Ask
                 : simple;
@@ -224,12 +229,40 @@ public sealed partial class PermissionEngine
             combined = ApplyStrippedRestrictions(normalizedAction, candidate, combined);
         }
 
-        if (parsed.Uncertain && combined == PermissionEffect.Allow)
+        if (parsed.Uncertain)
         {
-            combined = PermissionEffect.Ask;
+            combined = ApplyUncertainDenyFragments(normalizedAction, command, combined);
+            if (combined == PermissionEffect.Allow)
+            {
+                combined = PermissionEffect.Ask;
+            }
         }
 
         return combined;
+    }
+
+    private PermissionEffect ApplyUncertainDenyFragments(string normalizedAction, string command, PermissionEffect current)
+    {
+        if (current == PermissionEffect.Deny)
+        {
+            return current;
+        }
+
+        foreach (var fragment in ShellCommandPolicy.ExtractUncertainDenyFragments(command))
+        {
+            if (EvaluateRulesOnly(normalizedAction, fragment) == PermissionEffect.Deny)
+            {
+                return PermissionEffect.Deny;
+            }
+
+            var stripped = ShellCommandPolicy.StripLeadingAssignments(fragment);
+            if (stripped is not null && EvaluateRulesOnly(normalizedAction, stripped) == PermissionEffect.Deny)
+            {
+                return PermissionEffect.Deny;
+            }
+        }
+
+        return current;
     }
 
     private PermissionEffect ApplyStrippedRestrictions(string normalizedAction, string command, PermissionEffect current)
@@ -287,8 +320,21 @@ public sealed partial class PermissionEngine
     /// Paths inside the cwd (or worktree root) are never external and return Allow.
     /// External paths are evaluated against the "external_directory" action (base policy allows).
     /// </summary>
-    public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null)
+    public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null) =>
+        CheckExternalDirectory(path, cwd, worktreeRoot, out _);
+
+    /// <summary>
+    /// Same as <see cref="CheckExternalDirectory(string, string, string?)"/>, also returning the
+    /// canonical link-resolved path so downstream permission/policy checks evaluate the true target
+    /// rather than an unresolved symlink path.
+    /// </summary>
+    public PermissionEffect CheckExternalDirectory(
+        string path,
+        string cwd,
+        string? worktreeRoot,
+        out string canonicalPath)
     {
+        canonicalPath = path ?? string.Empty;
         if (string.IsNullOrWhiteSpace(path))
         {
             return PermissionEffect.Ask;
@@ -314,6 +360,7 @@ public sealed partial class PermissionEngine
         }
 
         fullPath = ResolveLinks(fullPath);
+        canonicalPath = fullPath;
         if (IsInside(fullPath, cwd, comparison) ||
             (!string.IsNullOrWhiteSpace(worktreeRoot) && IsInside(fullPath, worktreeRoot, comparison)))
         {
@@ -480,14 +527,9 @@ public sealed partial class PermissionEngine
     {
         try
         {
-            if (Path.IsPathRooted(path))
-            {
-                return Path.GetFullPath(path);
-            }
-
             if (!string.IsNullOrWhiteSpace(baseDirectory))
             {
-                return Path.GetFullPath(Path.Combine(baseDirectory, path));
+                return Path.GetFullPath(path, baseDirectory);
             }
 
             return Path.GetFullPath(path);
@@ -498,45 +540,66 @@ public sealed partial class PermissionEngine
         }
     }
 
-    private static string ResolveLinks(string fullPath)
+    internal static string ResolveLinks(string fullPath)
     {
+        const int maxLinkHops = 32;
         try
         {
-            var current = fullPath;
-            var suffix = new Stack<string>();
-            while (!string.IsNullOrEmpty(current) && !File.Exists(current) && !Directory.Exists(current))
+            var current = Path.GetFullPath(fullPath);
+            for (var hop = 0; hop < maxLinkHops; hop++)
             {
-                var parent = Path.GetDirectoryName(current);
-                if (string.IsNullOrEmpty(parent) || parent == current)
+                var root = Path.GetPathRoot(current);
+                if (string.IsNullOrEmpty(root))
                 {
-                    break;
+                    return current;
                 }
 
-                var name = Path.GetFileName(current);
-                if (!string.IsNullOrEmpty(name))
+                var relative = current[root.Length..];
+                var segments = relative.Split(
+                    [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                    StringSplitOptions.RemoveEmptyEntries);
+
+                var prefix = root;
+                var redirected = false;
+                for (var i = 0; i < segments.Length; i++)
                 {
-                    suffix.Push(name);
+                    prefix = Path.Combine(prefix, segments[i]);
+                    if (!File.Exists(prefix) && !Directory.Exists(prefix))
+                    {
+                        // Append remaining non-existent segments as-is.
+                        for (var j = i + 1; j < segments.Length; j++)
+                        {
+                            prefix = Path.Combine(prefix, segments[j]);
+                        }
+
+                        return Path.GetFullPath(prefix);
+                    }
+
+                    var target = File.ResolveLinkTarget(prefix, returnFinalTarget: true);
+                    if (target is not null &&
+                        !string.Equals(target.FullName, prefix, OperatingSystem.IsWindows()
+                            ? StringComparison.OrdinalIgnoreCase
+                            : StringComparison.Ordinal))
+                    {
+                        var rebuilt = target.FullName;
+                        for (var j = i + 1; j < segments.Length; j++)
+                        {
+                            rebuilt = Path.Combine(rebuilt, segments[j]);
+                        }
+
+                        current = Path.GetFullPath(rebuilt);
+                        redirected = true;
+                        break;
+                    }
                 }
 
-                current = parent;
-            }
-
-            if (!string.IsNullOrEmpty(current) && (File.Exists(current) || Directory.Exists(current)))
-            {
-                var target = File.ResolveLinkTarget(current, returnFinalTarget: true);
-                if (target is not null)
+                if (!redirected)
                 {
-                    current = target.FullName;
+                    return Path.GetFullPath(prefix);
                 }
             }
 
-            while (suffix.Count > 0)
-            {
-                current = Path.Combine(current, suffix.Pop());
-            }
-
-            var resolved = Path.GetFullPath(current);
-            return resolved;
+            return current;
         }
         catch
         {
@@ -556,6 +619,8 @@ public sealed partial class PermissionEngine
         {
             return false;
         }
+
+        resolvedRoot = ResolveLinks(resolvedRoot);
 
         var normalizedPath = NormalizeSlashes(fullPath).TrimEnd('/').AsSpan();
         var normalizedRoot = NormalizeSlashes(resolvedRoot).TrimEnd('/').AsSpan();

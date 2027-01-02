@@ -110,7 +110,9 @@ public sealed class SessionLock : IDisposable
             try
             {
                 var bytes = Utf8NoBom.GetBytes(Serialize(info));
-                using (var stream = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                // Share Read so concurrent inspectors can read the complete payload instead of
+                // hitting a sharing violation and mistaking a fresh lock for a corrupt one.
+                using (var stream = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                 {
                     stream.Write(bytes, 0, bytes.Length);
                     stream.Flush(flushToDisk: true);
@@ -128,10 +130,31 @@ public sealed class SessionLock : IDisposable
                 return false;
             }
 
-            var existing = ReadLockFile(lockPath);
-            if (existing is not null && !IsStale(existing, DateTimeOffset.UtcNow, staleTimeout))
+            var readState = TryReadLockFile(lockPath, out var existing);
+            if (readState == LockReadState.Valid && existing is not null && !IsStale(existing, DateTimeOffset.UtcNow, staleTimeout))
             {
                 return false;
+            }
+
+            if (readState == LockReadState.Missing)
+            {
+                continue;
+            }
+
+            if (readState == LockReadState.TransientOrEmpty)
+            {
+                // Another process may have just created the file and not finished writing its bytes.
+                // Never steal a brand-new empty/transient lock; back off briefly and re-inspect.
+                if (IsFreshUnreadableLock(lockPath) && attempt < 7)
+                {
+                    Thread.Sleep(15);
+                    continue;
+                }
+
+                if (IsFreshUnreadableLock(lockPath))
+                {
+                    return false;
+                }
             }
 
             // Stale or corrupt lock: atomically move it aside to a unique tombstone instead of an
@@ -377,35 +400,76 @@ public sealed class SessionLock : IDisposable
         }
     }
 
-    private static SessionLockInfo? ReadLockFile(string lockPath)
+    private enum LockReadState
     {
+        Missing,
+        TransientOrEmpty,
+        Corrupt,
+        Valid,
+    }
+
+    private static bool IsFreshUnreadableLock(string lockPath)
+    {
+        try
+        {
+            if (!File.Exists(lockPath))
+            {
+                return false;
+            }
+
+            var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath);
+            return age < TimeSpan.FromSeconds(2);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static LockReadState TryReadLockFile(string lockPath, out SessionLockInfo? info)
+    {
+        info = null;
         string text;
         try
         {
             if (!File.Exists(lockPath))
             {
-                return null;
+                return LockReadState.Missing;
             }
 
-            // Allow concurrent atomic replace while reading; the old or new line is always complete.
             using var stream = new FileStream(
                 lockPath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
+            using var reader = new StreamReader(stream, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
             text = reader.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return LockReadState.Missing;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return LockReadState.TransientOrEmpty;
         }
 
         if (string.IsNullOrWhiteSpace(text))
         {
-            return null;
+            return LockReadState.TransientOrEmpty;
         }
 
+        info = ParseLockText(text);
+        return info is not null ? LockReadState.Valid : LockReadState.Corrupt;
+    }
+
+    private static SessionLockInfo? ReadLockFile(string lockPath)
+    {
+        return TryReadLockFile(lockPath, out var info) == LockReadState.Valid ? info : null;
+    }
+
+    private static SessionLockInfo? ParseLockText(string text)
+    {
         try
         {
             using var doc = JsonDocument.Parse(text);
@@ -415,18 +479,14 @@ public sealed class SessionLock : IDisposable
                 return null;
             }
 
-            if (!root.TryGetProperty("pid", out var pidProp) || !pidProp.TryGetInt32(out var pid))
+            if (!root.TryGetProperty("pid", out var pidEl) || pidEl.ValueKind != JsonValueKind.Number || !pidEl.TryGetInt32(out var pid))
             {
                 return null;
             }
 
-            if (!root.TryGetProperty("startedAt", out var startedProp) || startedProp.ValueKind != JsonValueKind.String)
-            {
-                return null;
-            }
-
-            if (!DateTimeOffset.TryParse(
-                    startedProp.GetString(),
+            if (!root.TryGetProperty("startedAt", out var startedEl) || startedEl.ValueKind != JsonValueKind.String ||
+                !DateTimeOffset.TryParse(
+                    startedEl.GetString(),
                     CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
                     out var startedAt))
@@ -434,11 +494,11 @@ public sealed class SessionLock : IDisposable
                 return null;
             }
 
-            var host = root.TryGetProperty("host", out var hostProp) && hostProp.ValueKind == JsonValueKind.String
-                ? hostProp.GetString() ?? string.Empty
+            var host = root.TryGetProperty("host", out var hostEl) && hostEl.ValueKind == JsonValueKind.String
+                ? hostEl.GetString() ?? string.Empty
                 : string.Empty;
-            var sessionId = root.TryGetProperty("sessionId", out var sessionProp) && sessionProp.ValueKind == JsonValueKind.String
-                ? sessionProp.GetString() ?? string.Empty
+            var sessionId = root.TryGetProperty("sessionId", out var sidEl) && sidEl.ValueKind == JsonValueKind.String
+                ? sidEl.GetString() ?? string.Empty
                 : string.Empty;
             return new SessionLockInfo(pid, TruncateToMilliseconds(startedAt), host, sessionId);
         }

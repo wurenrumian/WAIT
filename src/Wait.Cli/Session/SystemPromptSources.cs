@@ -116,8 +116,15 @@ public static class SystemPromptSources
         }
 
         // 3. Explicit instructions config patterns (after discovered files, config order).
+        // Under --untrusted-project, skip any file that resolves inside the untrusted workspace so
+        // a user-level relative glob (e.g. "CLAUDE.md" or "docs/*.md") cannot pull project files.
         if (config.Instructions is { Count: > 0 })
         {
+            var normalizedCwd = Path.TrimEndingDirectorySeparator(PermissionEngine.ResolveLinks(fullCwd));
+            var pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
             foreach (var pattern in config.Instructions)
             {
                 if (string.IsNullOrWhiteSpace(pattern))
@@ -128,6 +135,11 @@ public static class SystemPromptSources
                 var matched = false;
                 foreach (var file in ExpandInstructionPattern(pattern, fullCwd, home))
                 {
+                    if (untrustedProject && IsPathInsideDirectory(file, normalizedCwd, pathComparison))
+                    {
+                        continue;
+                    }
+
                     matched = true;
                     if (TryReadText(file) is { } content && content.Trim().Length > 0)
                     {
@@ -135,7 +147,7 @@ public static class SystemPromptSources
                     }
                 }
 
-                if (!matched)
+                if (!matched && !untrustedProject)
                 {
                     onWarning?.Invoke($"instructions pattern matched no files: {pattern}");
                 }
@@ -199,6 +211,32 @@ public static class SystemPromptSources
     }
 
     // ------------------------------------------------------------------ path ordering
+
+    private static bool IsPathInsideDirectory(string filePath, string normalizedRoot, StringComparison comparison)
+    {
+        try
+        {
+            var resolved = Path.TrimEndingDirectorySeparator(PermissionEngine.ResolveLinks(Path.GetFullPath(filePath)));
+            if (resolved.Equals(normalizedRoot, comparison))
+            {
+                return true;
+            }
+
+            if (normalizedRoot.Length == 0)
+            {
+                return true;
+            }
+
+            return resolved.Length > normalizedRoot.Length &&
+                   resolved.StartsWith(normalizedRoot, comparison) &&
+                   (resolved[normalizedRoot.Length] == Path.DirectorySeparatorChar ||
+                    resolved[normalizedRoot.Length] == Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return true;
+        }
+    }
 
     /// <summary>Directories from the outermost ancestor down to cwd (home boundary excluded).</summary>
     private static List<string> AncestorDirectories(string fullCwd, string? home)

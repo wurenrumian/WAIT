@@ -26,8 +26,7 @@ public static class ConfigCommand
             case "dump":
                 return RunDump(args[1..], stdout, stderr);
             case "schema":
-                stdout.WriteLine(ConfigLoader.GenerateSchema());
-                return 0;
+                return RunSchema(args[1..], stdout, stderr);
             default:
                 stderr.WriteLine($"error: unknown subcommand: {args[0]}");
                 PrintUsage(stderr);
@@ -35,11 +34,31 @@ public static class ConfigCommand
         }
     }
 
+    private static int RunSchema(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        foreach (var arg in args)
+        {
+            if (CliOptionParser.IsHelp(arg))
+            {
+                PrintUsage(stdout);
+                return 0;
+            }
+
+            stderr.WriteLine($"error: unknown option: {arg}");
+            PrintUsage(stderr);
+            return 2;
+        }
+
+        stdout.WriteLine(ConfigLoader.GenerateSchema());
+        return 0;
+    }
+
     private static int RunDump(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var json = false;
         string? configPath = null;
         string? cwd = null;
+        var untrustedProject = false;
         var optionsEnded = false;
 
         for (var i = 0; i < args.Length; i++)
@@ -85,12 +104,21 @@ public static class ConfigCommand
                 continue;
             }
 
+            if (!optionsEnded && arg == "--untrusted-project")
+            {
+                untrustedProject = true;
+                continue;
+            }
+
             stderr.WriteLine($"error: unknown option: {arg}");
             PrintUsage(stderr);
             return 2;
         }
 
-        var result = ConfigLoader.Load(new ConfigLoadOptions(Cwd: cwd, OverlayPath: configPath));
+        var result = ConfigLoader.Load(new ConfigLoadOptions(
+            Cwd: cwd,
+            OverlayPath: configPath,
+            UntrustedProject: untrustedProject));
         RedactSecrets(result);
 
         if (json)

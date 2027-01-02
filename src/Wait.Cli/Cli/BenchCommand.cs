@@ -828,6 +828,13 @@ public static class BenchCommand
                     $"    image[{image.Index}]: {image.Width}x{image.Height} bytes={image.Bytes}");
             }
         }
+
+        if (metrics.CodeCalls is { } codeCalls)
+        {
+            output.WriteLine(
+                $"  metrics: codeCalls={codeCalls} statements={metrics.Statements} " +
+                $"baselineWorkingSetMb={metrics.BaselineWorkingSetMb?.ToString("F2", CultureInfo.InvariantCulture) ?? "n/a"}");
+        }
     }
 
     private sealed record BenchOptions(IReadOnlyList<string> Scenarios, bool Json, bool Quick);

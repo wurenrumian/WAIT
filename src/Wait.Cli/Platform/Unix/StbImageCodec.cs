@@ -57,6 +57,30 @@ public sealed class StbImageCodec : IImageCodec
         LastResizeScaleCount = 0;
         LastResizeEncodeCount = 0;
 
+        const int maxSourceDimension = 32_768;
+        const long maxSourcePixels = 100_000_000L;
+        try
+        {
+            using var probeStream = new MemoryStream(source, writable: false);
+            var info = ImageInfo.FromStream(probeStream);
+            if (info is { Width: > 0, Height: > 0 } &&
+                (info.Value.Width > maxSourceDimension ||
+                 info.Value.Height > maxSourceDimension ||
+                 (long)info.Value.Width * info.Value.Height > maxSourcePixels))
+            {
+                throw new InvalidOperationException(
+                    $"Image dimensions {info.Value.Width}x{info.Value.Height} exceed safety limits.");
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall through to full decode error reporting below.
+        }
+
         ImageResult decoded;
         try
         {
@@ -70,6 +94,14 @@ public sealed class StbImageCodec : IImageCodec
         if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0 || decoded.Data is null)
         {
             throw new InvalidOperationException("Image has invalid dimensions.");
+        }
+
+        if (decoded.Width > maxSourceDimension ||
+            decoded.Height > maxSourceDimension ||
+            (long)decoded.Width * decoded.Height > maxSourcePixels)
+        {
+            throw new InvalidOperationException(
+                $"Image dimensions {decoded.Width}x{decoded.Height} exceed safety limits.");
         }
 
         LastResizeDecodeCount = 1;
@@ -242,7 +274,7 @@ public sealed class StbImageCodec : IImageCodec
                         wy = 1.0;
                     }
 
-                    var rowOffset = sy * srcWidth * 4;
+                    var rowOffset = checked(sy * srcWidth * 4);
                     for (var sx = xStart; sx <= xEnd; sx++)
                     {
                         var wx = Math.Min(sx + 1.0, sx1) - Math.Max(sx, sx0);

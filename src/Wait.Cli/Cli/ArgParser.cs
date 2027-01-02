@@ -20,7 +20,8 @@ public sealed record ParsedCli(
     bool MemoryJson = false,
     string? Error = null,
     string? ConfigPath = null,
-    bool UntrustedProject = false);
+    bool UntrustedProject = false,
+    bool ShowHelp = false);
 
 public static class ArgParser
 {
@@ -31,6 +32,7 @@ public static class ArgParser
         var memoryJson = false;
         string? configPath = null;
         var untrustedProject = false;
+        var showHelp = false;
 
         if (args.Length == 0)
         {
@@ -133,6 +135,12 @@ public static class ArgParser
                 continue;
             }
 
+            if (CliOptionParser.IsHelp(arg))
+            {
+                showHelp = true;
+                continue;
+            }
+
             if (arg == "--untrusted-project")
             {
                 untrustedProject = true;
@@ -150,6 +158,7 @@ public static class ArgParser
             memoryJson,
             Error: error,
             ConfigPath: configPath,
-            UntrustedProject: untrustedProject);
+            UntrustedProject: untrustedProject,
+            ShowHelp: showHelp);
     }
 }

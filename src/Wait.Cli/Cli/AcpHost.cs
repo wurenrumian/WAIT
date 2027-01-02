@@ -115,8 +115,8 @@ public static class AcpHost
                             FileStore = fileStore,
                             Permissions = configResult.Permissions,
                             Shell = ShellResolver.Resolve(config.Shell ?? new ShellConfig()),
-                            Skills = SkillLoader.DiscoverFromConfig(config),
-                            Commands = CommandLoader.DiscoverFromConfig(config),
+                            Skills = SkillLoader.DiscoverFromConfig(config, cwd),
+                            Commands = CommandLoader.DiscoverFromConfig(config, cwd),
                             UntrustedProject = parsed.UntrustedProject,
                         };
                     }

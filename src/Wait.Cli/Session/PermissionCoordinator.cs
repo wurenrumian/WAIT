@@ -39,6 +39,18 @@ public sealed class PermissionCoordinator
     public PermissionEffect CheckExternalDirectory(string path, string cwd, string? worktreeRoot = null) =>
         _engine.CheckExternalDirectory(path, cwd, worktreeRoot);
 
+    /// <summary>Same as <see cref="CheckExternalDirectory(string, string, string?)"/>, returning the link-resolved target path.</summary>
+    public PermissionEffect CheckExternalDirectory(
+        string path,
+        string cwd,
+        out string canonicalPath,
+        string? worktreeRoot = null) =>
+        _engine.CheckExternalDirectory(path, cwd, worktreeRoot, out canonicalPath);
+
+    /// <summary>Evaluates static permission and hard-deny policy rules without prompting the host.</summary>
+    public PermissionEffect EvaluateStatic(string action, string resource) =>
+        _engine.Evaluate(action, resource);
+
     internal static string CacheKey(string action, string toolName) => action + "\u0000" + toolName;
 
     public async Task<PermissionOutcomeKind> AuthorizeAsync(

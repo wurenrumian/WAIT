@@ -43,6 +43,7 @@ public sealed class ImagePipeline
             return result;
         }
 
+        List<string>? warnings = null;
         foreach (var image in images)
         {
             if (image.Data is not { Length: > 0 })
@@ -51,21 +52,34 @@ public sealed class ImagePipeline
                 continue;
             }
 
-            var needsResize = image.Data.Length > _options.MaxBytes;
-            if (!needsResize)
+            try
             {
-                var (width, height) = _codec.GetDimensions(image.Data, image.MimeType);
-                needsResize = width > _options.MaxDimension || height > _options.MaxDimension;
-            }
+                var needsResize = image.Data.Length > _options.MaxBytes;
+                if (!needsResize)
+                {
+                    var (width, height) = _codec.GetDimensions(image.Data, image.MimeType);
+                    needsResize = width > _options.MaxDimension || height > _options.MaxDimension;
+                }
 
-            if (!needsResize)
+                if (!needsResize)
+                {
+                    result.Add(image);
+                    continue;
+                }
+
+                var resized = _codec.ResizeToFit(image.Data, image.MimeType, _options.MaxDimension, _options.MaxBytes);
+                result.Add(new ImagePart(resized.MimeType, resized.Data, image.Ref));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                result.Add(image);
-                continue;
+                warnings ??= [];
+                warnings.Add($"Skipped unreadable/unsupported image ({image.MimeType}, {image.Data.Length} bytes): {ex.Message}");
             }
+        }
 
-            var resized = _codec.ResizeToFit(image.Data, image.MimeType, _options.MaxDimension, _options.MaxBytes);
-            result.Add(new ImagePart(resized.MimeType, resized.Data, image.Ref));
+        if (warnings is { Count: > 0 })
+        {
+            warning = string.Join("; ", warnings);
         }
 
         return result;

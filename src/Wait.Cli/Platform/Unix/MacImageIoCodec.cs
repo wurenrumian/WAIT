@@ -20,6 +20,9 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
     private const int CgInterpolationHigh = 3;
 
     private const int MinDimension = 256;
+    private const int MaxSourceDimension = 32_768;
+    private const long MaxSourcePixels = 100_000_000L;
+    private const int MaxEncodedBytes = 64 * 1024 * 1024;
     private static readonly int[] Qualities = { 85, 60, 40 };
 
     private static readonly Lazy<ImageIoConstants> Constants = new(LoadConstants, LazyThreadSafetyMode.ExecutionAndPublication);
@@ -139,6 +142,25 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                 throw new InvalidOperationException("CGImageSourceCreateWithData failed.");
             }
 
+            var constants = Constants.Value;
+            if (constants.PixelWidth != IntPtr.Zero && constants.PixelHeight != IntPtr.Zero)
+            {
+                var props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, IntPtr.Zero);
+                try
+                {
+                    if (props != IntPtr.Zero
+                        && TryReadCfInt32(props, constants.PixelWidth, out var propW)
+                        && TryReadCfInt32(props, constants.PixelHeight, out var propH))
+                    {
+                        ValidateSourceDimensions(propW, propH);
+                    }
+                }
+                finally
+                {
+                    if (props != IntPtr.Zero) CFRelease(props);
+                }
+            }
+
             sourceImage = CGImageSourceCreateImageAtIndex(imageSource, 0, IntPtr.Zero);
             if (sourceImage == IntPtr.Zero)
             {
@@ -147,12 +169,16 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
 
             LastResizeDecodeCount = 1;
 
-            var sourceWidth = (int)CGImageGetWidth(sourceImage);
-            var sourceHeight = (int)CGImageGetHeight(sourceImage);
-            if (sourceWidth <= 0 || sourceHeight <= 0)
+            var rawWidth = CGImageGetWidth(sourceImage);
+            var rawHeight = CGImageGetHeight(sourceImage);
+            if (rawWidth == 0 || rawHeight == 0 || rawWidth > MaxSourceDimension || rawHeight > MaxSourceDimension)
             {
-                throw new InvalidOperationException("Image has invalid dimensions.");
+                throw new InvalidOperationException($"Image dimensions {rawWidth}x{rawHeight} are invalid or exceed limits.");
             }
+
+            var sourceWidth = (int)rawWidth;
+            var sourceHeight = (int)rawHeight;
+            ValidateSourceDimensions(sourceWidth, sourceHeight);
 
             colorSpace = CGColorSpaceCreateDeviceRGB();
             if (colorSpace == IntPtr.Zero)
@@ -299,7 +325,14 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                 {
                     var key = qualityKey;
                     var val = qualityNum;
-                    options = CFDictionaryCreate(IntPtr.Zero, &key, &val, 1, IntPtr.Zero, IntPtr.Zero);
+                    var callbacks = Constants.Value;
+                    options = CFDictionaryCreate(
+                        IntPtr.Zero,
+                        &key,
+                        &val,
+                        1,
+                        callbacks.DictKeyCallBacks,
+                        callbacks.DictValueCallBacks);
                 }
             }
 
@@ -309,11 +342,18 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                 throw new InvalidOperationException("CGImageDestinationFinalize failed.");
             }
 
-            var length = (int)CFDataGetLength(mutableData);
-            if (length <= 0)
+            var rawLength = CFDataGetLength(mutableData);
+            if (rawLength <= 0)
             {
                 return Array.Empty<byte>();
             }
+
+            if (rawLength > MaxEncodedBytes)
+            {
+                throw new InvalidOperationException($"Encoded JPEG exceeded {MaxEncodedBytes} byte limit.");
+            }
+
+            var length = (int)rawLength;
 
             var result = new byte[length];
             var ptr = CFDataGetBytePtr(mutableData);
@@ -384,22 +424,55 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
         return (scaledWidth, maxDimension);
     }
 
+    private static void ValidateSourceDimensions(int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+        {
+            throw new InvalidOperationException("Image has invalid dimensions.");
+        }
+
+        if (width > MaxSourceDimension || height > MaxSourceDimension || (long)width * height > MaxSourcePixels)
+        {
+            throw new InvalidOperationException(
+                $"Image dimensions {width}x{height} exceed the {MaxSourceDimension}px / {MaxSourcePixels} pixel safety limit.");
+        }
+    }
+
     private readonly record struct ImageIoConstants(
         IntPtr CompressionQuality,
         IntPtr PixelWidth,
-        IntPtr PixelHeight);
+        IntPtr PixelHeight,
+        IntPtr DictKeyCallBacks,
+        IntPtr DictValueCallBacks);
 
     private static ImageIoConstants LoadConstants()
     {
-        if (!NativeLibrary.TryLoad(ImageIoLib, out var lib))
+        var compressionQuality = IntPtr.Zero;
+        var pixelWidth = IntPtr.Zero;
+        var pixelHeight = IntPtr.Zero;
+        if (NativeLibrary.TryLoad(ImageIoLib, out var imageIo))
         {
-            return default;
+            compressionQuality = ReadExportedPtr(imageIo, "kCGImageDestinationLossyCompressionQuality");
+            pixelWidth = ReadExportedPtr(imageIo, "kCGImagePropertyPixelWidth");
+            pixelHeight = ReadExportedPtr(imageIo, "kCGImagePropertyPixelHeight");
+        }
+
+        // kCFTypeDictionary*CallBacks are exported C structs (NOT pointers to structs): pass the
+        // symbol address itself directly to CFDictionaryCreate.
+        var keyCallBacks = IntPtr.Zero;
+        var valueCallBacks = IntPtr.Zero;
+        if (NativeLibrary.TryLoad(CoreFoundationLib, out var cf))
+        {
+            NativeLibrary.TryGetExport(cf, "kCFTypeDictionaryKeyCallBacks", out keyCallBacks);
+            NativeLibrary.TryGetExport(cf, "kCFTypeDictionaryValueCallBacks", out valueCallBacks);
         }
 
         return new ImageIoConstants(
-            ReadExportedPtr(lib, "kCGImageDestinationLossyCompressionQuality"),
-            ReadExportedPtr(lib, "kCGImagePropertyPixelWidth"),
-            ReadExportedPtr(lib, "kCGImagePropertyPixelHeight"));
+            compressionQuality,
+            pixelWidth,
+            pixelHeight,
+            keyCallBacks,
+            valueCallBacks);
     }
 
     private static IntPtr ReadExportedPtr(IntPtr lib, string symbol)

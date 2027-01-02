@@ -27,10 +27,11 @@ internal static class ShellCommandPolicy
     }
 
     /// <summary>
-    /// Returns the segment with leading POSIX-style <c>NAME=value</c> assignments removed
-    /// (<c>FOO=1 npm test</c> -&gt; <c>npm test</c>), or null when nothing is stripped. Used only to
-    /// detect deny/ask restrictions; it never widens an allow. Quoted or non-literal assignment
-    /// values are left untouched.
+    /// Returns the segment with leading POSIX-style <c>NAME=value</c> assignments (including
+    /// quoted values) or leading compound prefixes (<c>{ </c>, <c>! </c>) removed
+    /// (<c>FOO=1 npm test</c> -&gt; <c>npm test</c>, <c>A='' rm -rf /</c> -&gt; <c>rm -rf /</c>),
+    /// or null when nothing is stripped. Used only to detect deny/ask restrictions; it never
+    /// widens an allow.
     /// </summary>
     public static string? StripLeadingAssignments(string segment)
     {
@@ -43,13 +44,27 @@ internal static class ShellCommandPolicy
         var stripped = false;
         while (i < segment.Length)
         {
-            var tokenStart = i;
-            while (i < segment.Length && !char.IsWhiteSpace(segment[i]))
+            while (i < segment.Length && char.IsWhiteSpace(segment[i]))
             {
                 i++;
             }
 
-            if (!IsAssignment(segment.AsSpan(tokenStart, i - tokenStart)))
+            if (i >= segment.Length)
+            {
+                break;
+            }
+
+            // Strip leading compound-block / negation prefixes like "{ rm -rf /; }" or "! rm -rf /".
+            if ((segment[i] is '{' or '!') &&
+                (i + 1 < segment.Length && char.IsWhiteSpace(segment[i + 1])))
+            {
+                stripped = true;
+                i++;
+                continue;
+            }
+
+            var tokenStart = i;
+            if (!TryConsumeAssignment(segment, ref i))
             {
                 if (!stripped)
                 {
@@ -61,24 +76,98 @@ internal static class ShellCommandPolicy
             }
 
             stripped = true;
-            while (i < segment.Length && char.IsWhiteSpace(segment[i]))
-            {
-                i++;
-            }
         }
 
         return null;
     }
 
-    private static bool IsAssignment(ReadOnlySpan<char> token)
+    /// <summary>
+    /// Quote-blind fallback splitter used ONLY when <see cref="Parsed.Uncertain"/> is true and
+    /// ONLY to detect hard <c>deny</c> rules (never to widen <c>allow</c>). Splits on shell control
+    /// operators regardless of quoting so backslash/backtick quote desynchronization cannot hide a
+    /// denied command.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractUncertainDenyFragments(string command)
     {
-        var eq = token.IndexOf('=');
-        if (eq <= 0)
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return [];
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var results = new List<string>();
+        var start = 0;
+
+        void AddSlice(int end)
+        {
+            if (results.Count >= MaxCandidates)
+            {
+                return;
+            }
+
+            var slice = command[start..end].Trim();
+            if (slice.Length == 0)
+            {
+                return;
+            }
+
+            if (seen.Add(slice))
+            {
+                results.Add(slice);
+            }
+
+            // Also strip balanced or stray wrapping quotes / braces around the fragment.
+            var trimmed = slice.Trim('"', '\'', '`', '{', '}', '(', ')').Trim();
+            if (trimmed.Length > 0 && results.Count < MaxCandidates && seen.Add(trimmed))
+            {
+                results.Add(trimmed);
+            }
+        }
+
+        for (var i = 0; i < command.Length; i++)
+        {
+            var c = command[i];
+            if (c is ';' or '\n' or '\r' or '(' or ')' or '`' or '|' or '&')
+            {
+                AddSlice(i);
+                if (c is '|' or '&' && i + 1 < command.Length && command[i + 1] == c)
+                {
+                    i++;
+                }
+
+                start = i + 1;
+            }
+        }
+
+        AddSlice(command.Length);
+        return results;
+    }
+
+    private static bool TryConsumeAssignment(string segment, ref int index)
+    {
+        var start = index;
+        var eq = -1;
+        for (var j = start; j < segment.Length; j++)
+        {
+            var c = segment[j];
+            if (char.IsWhiteSpace(c))
+            {
+                break;
+            }
+
+            if (c == '=')
+            {
+                eq = j;
+                break;
+            }
+        }
+
+        if (eq <= start)
         {
             return false;
         }
 
-        var name = token[..eq];
+        var name = segment.AsSpan(start, eq - start);
         if (!char.IsLetter(name[0]) && name[0] != '_')
         {
             return false;
@@ -92,14 +181,60 @@ internal static class ShellCommandPolicy
             }
         }
 
-        foreach (var c in token[(eq + 1)..])
+        var i = eq + 1;
+        var quote = '\0';
+        while (i < segment.Length)
         {
-            if (c is '"' or '\'' or '`' or '$' or '(' or ')')
+            var c = segment[i];
+            if (quote != '\0')
+            {
+                if (quote == '"' && c == '\\' && i + 1 < segment.Length)
+                {
+                    i += 2;
+                    continue;
+                }
+
+                if (c == quote)
+                {
+                    quote = '\0';
+                }
+
+                i++;
+                continue;
+            }
+
+            if (char.IsWhiteSpace(c))
+            {
+                break;
+            }
+
+            if (c is '"' or '\'')
+            {
+                quote = c;
+                i++;
+                continue;
+            }
+
+            if (c == '\\' && i + 1 < segment.Length)
+            {
+                i += 2;
+                continue;
+            }
+
+            if (c is '`' or '$' or '(' or ')')
             {
                 return false;
             }
+
+            i++;
         }
 
+        if (quote != '\0')
+        {
+            return false;
+        }
+
+        index = i;
         return true;
     }
 
@@ -249,6 +384,34 @@ internal static class ShellCommandPolicy
 
             switch (c)
             {
+                case '\\':
+                    if (i + 1 < text.Length)
+                    {
+                        var next = text[i + 1];
+                        if (next == '\\')
+                        {
+                            segment.Append("\\\\");
+                            i += 2;
+                            continue;
+                        }
+
+                        if (next is '"' or '\'')
+                        {
+                            // In POSIX shells, \" or \' is a literal quote that does NOT start a
+                            // quoted span; treat it as literal and mark Uncertain so auto-allow
+                            // never trusts shell-dependent escaping while subsequent control
+                            // operators (e.g. "; rm -rf /") are still split as candidates.
+                            builder.Uncertain = true;
+                            segment.Append('\\');
+                            segment.Append(next);
+                            i += 2;
+                            continue;
+                        }
+                    }
+
+                    segment.Append(c);
+                    i++;
+                    continue;
                 case '\'':
                 case '"':
                     quote = c;

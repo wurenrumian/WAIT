@@ -22,8 +22,8 @@ public static class CommandLoader
     public static IReadOnlyList<CommandInfo> Discover(IEnumerable<string> roots) => Discover(roots, null);
 
     /// <summary>Discovers directory commands and applies config-level OpenCode <c>command</c> definitions.</summary>
-    public static IReadOnlyList<CommandInfo> DiscoverFromConfig(WaitConfig? config) =>
-        config is null ? [] : Discover(config.Commands ?? [], config.Command);
+    public static IReadOnlyList<CommandInfo> DiscoverFromConfig(WaitConfig? config, string? cwd = null) =>
+        config is null ? [] : Discover(config.Commands ?? [], config.Command, cwd);
 
     /// <summary>
     /// Discovers markdown commands under <paramref name="roots"/> and merges the OpenCode
@@ -32,12 +32,13 @@ public static class CommandLoader
     /// </summary>
     public static IReadOnlyList<CommandInfo> Discover(
         IEnumerable<string> roots,
-        IReadOnlyDictionary<string, CommandConfig>? configCommands)
+        IReadOnlyDictionary<string, CommandConfig>? configCommands,
+        string? cwd = null)
     {
         var results = new List<CommandInfo>();
         if (roots is not null)
         {
-            DiscoverRoots(roots, results);
+            DiscoverRoots(roots, results, cwd);
         }
 
         if (configCommands is { Count: > 0 })
@@ -48,7 +49,7 @@ public static class CommandLoader
         return results;
     }
 
-    private static void DiscoverRoots(IEnumerable<string> roots, List<CommandInfo> results)
+    private static void DiscoverRoots(IEnumerable<string> roots, List<CommandInfo> results, string? cwd)
     {
         if (roots is null)
         {
@@ -66,7 +67,9 @@ public static class CommandLoader
             string fullRoot;
             try
             {
-                fullRoot = Path.GetFullPath(root);
+                fullRoot = string.IsNullOrWhiteSpace(cwd)
+                    ? Path.GetFullPath(root)
+                    : Path.GetFullPath(root, cwd);
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {

@@ -297,12 +297,29 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
             WriteSimpleMessage(writer, "system", request.SystemPrompt);
         }
 
+        // OpenAI Chat Completions requires every tool result message for an assistant turn to
+        // appear contiguously before any follow-up user message. Accumulate tool-result images
+        // across consecutive Tool messages and flush them once after the group ends.
+        List<ImagePart>? pendingToolImages = null;
+
+        void FlushPendingToolImages()
+        {
+            if (pendingToolImages is not { Count: > 0 })
+            {
+                return;
+            }
+
+            WriteToolImagesUserMessage(writer, pendingToolImages);
+            pendingToolImages = null;
+        }
+
         foreach (var message in request.Messages)
         {
             switch (message.Role)
             {
                 case ChatRole.System:
                 {
+                    FlushPendingToolImages();
                     var text = ProviderJsonHelpers.JoinText(message.Parts);
                     if (!string.IsNullOrEmpty(text))
                     {
@@ -314,20 +331,24 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
 
                 case ChatRole.User:
                 {
-                    WriteToolResults(writer, message.Parts);
+                    WriteToolResults(writer, message.Parts, ref pendingToolImages);
+                    FlushPendingToolImages();
                     WriteUserContent(writer, message.Parts);
                     break;
                 }
 
                 case ChatRole.Assistant:
+                    FlushPendingToolImages();
                     WriteAssistantMessage(writer, message.Parts);
                     break;
 
                 case ChatRole.Tool:
-                    WriteToolResults(writer, message.Parts);
+                    WriteToolResults(writer, message.Parts, ref pendingToolImages);
                     break;
             }
         }
+
+        FlushPendingToolImages();
     }
 
     private static void WriteSimpleMessage(Utf8JsonWriter writer, string role, string content)
@@ -338,9 +359,11 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
         writer.WriteEndObject();
     }
 
-    private static void WriteToolResults(Utf8JsonWriter writer, IReadOnlyList<ContentPart> parts)
+    private static void WriteToolResults(
+        Utf8JsonWriter writer,
+        IReadOnlyList<ContentPart> parts,
+        ref List<ImagePart>? pendingImages)
     {
-        List<ImagePart>? images = null;
         foreach (var part in parts)
         {
             if (part is not ToolResultPart result)
@@ -356,18 +379,16 @@ internal sealed class OpenAiCompletionsClient(HttpClient http, TimeProvider time
 
             if (result.Images is { Count: > 0 })
             {
-                images ??= [];
-                images.AddRange(result.Images);
+                pendingImages ??= [];
+                pendingImages.AddRange(result.Images);
             }
         }
+    }
 
-        if (images is not { Count: > 0 })
-        {
-            return;
-        }
-
-        // Chat Completions tool messages are text-only; follow them with image content in a
-        // user message so vision models still see screenshots returned by tools.
+    private static void WriteToolImagesUserMessage(Utf8JsonWriter writer, List<ImagePart> images)
+    {
+        // Chat Completions tool messages are text-only; follow the full tool-result block with
+        // image content in a user message so vision models still see screenshots returned by tools.
         writer.WriteStartObject();
         writer.WriteString("role", "user");
         writer.WritePropertyName("content");

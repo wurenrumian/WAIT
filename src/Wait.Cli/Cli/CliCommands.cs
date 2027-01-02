@@ -1,3 +1,4 @@
+using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 
 namespace Wait.Cli.Cli;
@@ -19,13 +20,12 @@ public static class CliHelp
         output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
         output.WriteLine("Usage:");
         output.WriteLine("  w8 acp [--config <path>] [--untrusted-project] [--trace-file <path>] [--trace-stderr]");
-        output.WriteLine("  w8 config dump [--json] [--config <path>] [--cwd <path>]");
+        output.WriteLine("  w8 config dump [--json] [--config <path>] [--cwd <path>] [--untrusted-project]");
         output.WriteLine("  w8 config schema");
-        output.WriteLine("  w8 doctor");
+        output.WriteLine("  w8 doctor [--config <path>] [--untrusted-project]");
         output.WriteLine("  w8 memory [--json]");
-        output.WriteLine("  w8 bench [all|idle|text|images|codemode] [--json] [--quick]");
+        output.WriteLine("  w8 bench <all|idle|text|images|codemode> [--json] [--quick]");
         output.WriteLine("  w8 session list|show|export|rename|rm|prune|check|search [options] (w8 session --help)");
-        output.WriteLine("  w8 session --help");
         output.WriteLine("  w8 --version");
     }
 }
@@ -75,6 +75,12 @@ public sealed class MemoryCliCommand : ICliCommand
             return Task.FromResult(2);
         }
 
+        if (parsed.ShowHelp)
+        {
+            CliHelp.Print(stdout, new OrcaAcpDialect());
+            return Task.FromResult(0);
+        }
+
         return Task.FromResult(MemoryCommand.Run(stdout, parsed.MemoryJson));
     }
 }
@@ -94,7 +100,16 @@ public sealed class DoctorCliCommand : ICliCommand
             return Task.FromResult(2);
         }
 
-        return Task.FromResult(DoctorCommand.Run(stdout));
+        if (parsed.ShowHelp)
+        {
+            CliHelp.Print(stdout, new OrcaAcpDialect());
+            return Task.FromResult(0);
+        }
+
+        ConfigLoadOptions? options = parsed.ConfigPath is not null || parsed.UntrustedProject
+            ? new ConfigLoadOptions(OverlayPath: parsed.ConfigPath, UntrustedProject: parsed.UntrustedProject)
+            : null;
+        return Task.FromResult(DoctorCommand.Run(stdout, options));
     }
 }
 
@@ -112,6 +127,12 @@ public sealed class VersionCliCommand : ICliCommand
         {
             stderr.WriteLine(parsed.Error);
             return Task.FromResult(2);
+        }
+
+        if (parsed.ShowHelp)
+        {
+            CliHelp.Print(stdout, new OrcaAcpDialect());
+            return Task.FromResult(0);
         }
 
         stdout.WriteLine(new OrcaAcpDialect().AdvertisedVersion);
@@ -154,6 +175,12 @@ public sealed class AcpCliCommand : ICliCommand
         {
             stderr.WriteLine(parsed.Error);
             return 2;
+        }
+
+        if (parsed.ShowHelp)
+        {
+            CliHelp.Print(stdout, dialect);
+            return 0;
         }
 
         return await AcpHost.RunAsync(parsed, dialect, stderr).ConfigureAwait(false);

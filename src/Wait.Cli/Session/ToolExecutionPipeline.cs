@@ -104,6 +104,76 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
 
         var action = tool.PermissionAction;
         var resource = tool.PermissionResource(args, _session.Cwd);
+        var permAction = action;
+        var permResource = resource;
+
+        var externalTarget = ExternalDirectoryTarget(action, resource, args);
+        string? resolvedWaitSessionPath = null;
+        if (externalTarget is not null &&
+            externalTarget.StartsWith("wait://", StringComparison.OrdinalIgnoreCase))
+        {
+            resolvedWaitSessionPath = ResolveCrossWorkspaceWaitSessionPath(externalTarget);
+            externalTarget = resolvedWaitSessionPath;
+        }
+
+        PermissionEffect external;
+        string canonicalExternalPath = externalTarget ?? string.Empty;
+        if (externalTarget is null)
+        {
+            external = PermissionEffect.Allow;
+        }
+        else
+        {
+            external = _permissions.CheckExternalDirectory(externalTarget, _session.Cwd, out canonicalExternalPath);
+        }
+
+        // For file actions, evaluate the canonical link-resolved path whenever it escapes cwd or
+        // resolves a symlink to a different location so symlink targets cannot bypass read/edit
+        // deny rules or hard-deny policies. Preserve the tool's raw resource string otherwise.
+        var useCanonicalForAction = false;
+        if (externalTarget is not null &&
+            resolvedWaitSessionPath is null &&
+            action is "read" or "edit" &&
+            !string.IsNullOrEmpty(canonicalExternalPath))
+        {
+            if (external != PermissionEffect.Allow)
+            {
+                useCanonicalForAction = true;
+            }
+            else
+            {
+                try
+                {
+                    var unresolved = Path.GetFullPath(externalTarget, _session.Cwd);
+                    var comparison = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    useCanonicalForAction = !string.Equals(unresolved, canonicalExternalPath, comparison);
+                }
+                catch
+                {
+                    useCanonicalForAction = true;
+                }
+            }
+        }
+
+        var effectiveActionResource = useCanonicalForAction ? canonicalExternalPath : resource;
+
+        // Fail fast on static Deny BEFORE preparing a tool plan (which reads target files from disk).
+        if (external == PermissionEffect.Deny)
+        {
+            var denied = $"Permission denied: external_directory {canonicalExternalPath}";
+            await CompleteToolCallAsync(toolCall, denied, isError: true, images: null, rawOutput: null, ct, inputLocations).ConfigureAwait(false);
+            return new ToolExecutionOutcome(denied, IsError: true);
+        }
+
+        if (_permissions.EvaluateStatic(action, effectiveActionResource) == PermissionEffect.Deny)
+        {
+            var denied = $"Permission denied: {action} {effectiveActionResource}";
+            await CompleteToolCallAsync(toolCall, denied, isError: true, images: null, rawOutput: null, ct, inputLocations).ConfigureAwait(false);
+            return new ToolExecutionOutcome(denied, IsError: true);
+        }
+
         var plan = PrepareToolPlan(tool, args);
         var previewDiffs = plan?.Diffs;
         var permissionCall = new AcpPermissionToolCall(
@@ -114,34 +184,14 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             rawInput,
             BuildToolContent(null, previewDiffs),
             ToAcpLocations(inputLocations));
-        var permAction = action;
-        var permResource = resource;
 
         PermissionOutcomeKind outcome;
         try
         {
-            var externalTarget = ExternalDirectoryTarget(action, resource, args);
-            var external = externalTarget is null
-                || externalTarget.StartsWith("wait://", StringComparison.OrdinalIgnoreCase)
-                ? PermissionEffect.Allow
-                : _permissions.CheckExternalDirectory(externalTarget, _session.Cwd);
             if (external != PermissionEffect.Allow)
             {
-                var fullPath = externalTarget!;
-                if (!fullPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
-                {
-                    try
-                    {
-                        fullPath = Path.GetFullPath(Path.Combine(_session.Cwd, fullPath));
-                    }
-                    catch (Exception)
-                    {
-                        fullPath = externalTarget!;
-                    }
-                }
-
                 permAction = "external_directory";
-                permResource = fullPath;
+                permResource = canonicalExternalPath;
                 outcome = await _permissions.AuthorizeAsync(
                     permAction,
                     permResource,
@@ -153,10 +203,10 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
                 if (outcome == PermissionOutcomeKind.Allow)
                 {
                     permAction = action;
-                    permResource = resource;
+                    permResource = effectiveActionResource;
                     outcome = await _permissions.AuthorizeAsync(
                         action,
-                        resource,
+                        effectiveActionResource,
                         toolCall.Name,
                         permissionCall,
                         AskHostAsync,
@@ -166,9 +216,11 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
             }
             else
             {
+                permAction = action;
+                permResource = effectiveActionResource;
                 outcome = await _permissions.AuthorizeAsync(
                     action,
-                    resource,
+                    effectiveActionResource,
                     toolCall.Name,
                     permissionCall,
                     AskHostAsync,
@@ -586,6 +638,62 @@ public sealed class ToolExecutionPipeline : IToolExecutionPipeline
         try
         {
             return planned.PreparePlan(args, _session.Cwd);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private string? ResolveCrossWorkspaceWaitSessionPath(string rawUri)
+    {
+        if (string.IsNullOrWhiteSpace(_session.LogsDirectory))
+        {
+            return null;
+        }
+
+        try
+        {
+            var logsDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_session.LogsDirectory));
+            var currentSessionDir = Path.GetDirectoryName(logsDir);
+            if (string.IsNullOrEmpty(currentSessionDir))
+            {
+                return null;
+            }
+
+            var sessionRoot = Path.GetDirectoryName(currentSessionDir);
+            if (string.IsNullOrEmpty(sessionRoot))
+            {
+                return null;
+            }
+
+            var resolved = SessionSelector.Resolve(rawUri, sessionRoot, _session.SessionId);
+            if (resolved.Status != SessionSelectorStatus.Ok)
+            {
+                return null;
+            }
+
+            var file = SessionStore.FindSessionFile(sessionRoot, resolved.SessionId);
+            if (string.IsNullOrEmpty(file))
+            {
+                return null;
+            }
+
+            var targetDir = Path.GetDirectoryName(Path.GetFullPath(file));
+            if (string.IsNullOrEmpty(targetDir))
+            {
+                return null;
+            }
+
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(targetDir),
+                Path.TrimEndingDirectorySeparator(currentSessionDir),
+                comparison)
+                ? null
+                : file;
         }
         catch (Exception)
         {

@@ -487,7 +487,7 @@ public static partial class ConfigLoader
 
     private static WaitConfig DeserializeSections(Dictionary<string, object?> merged, List<string> warnings)
     {
-        var result = new WaitConfig();
+        var validTree = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var (key, value) in merged)
         {
             try
@@ -504,7 +504,7 @@ public static partial class ConfigLoader
                 var section = JsonSerializer.Deserialize(buffer.WrittenSpan, WaitJsonContext.Compact.WaitConfig);
                 if (section is not null)
                 {
-                    MergeSection(result, section);
+                    validTree[key] = value;
                 }
             }
             catch (JsonException ex)
@@ -513,34 +513,19 @@ public static partial class ConfigLoader
             }
         }
 
-        return result;
-    }
+        if (validTree.Count == 0)
+        {
+            return new WaitConfig();
+        }
 
-    private static void MergeSection(WaitConfig target, WaitConfig section)
-    {
-        target.Schema ??= section.Schema;
-        target.Model ??= section.Model;
-        target.DefaultAgent ??= section.DefaultAgent;
-        target.Agents ??= section.Agents;
-        target.Permissions ??= section.Permissions;
-        target.Mcp ??= section.Mcp;
-        target.Compaction ??= section.Compaction;
-        target.Instructions ??= section.Instructions;
-        target.Skills ??= section.Skills;
-        target.SkillsOptions ??= section.SkillsOptions;
-        target.Commands ??= section.Commands;
-        target.Command ??= section.Command;
-        target.Shell ??= section.Shell;
-        target.ToolOutput ??= section.ToolOutput;
-        target.Images ??= section.Images;
-        target.CodeMode ??= section.CodeMode;
-        target.Providers ??= section.Providers;
-        target.Models ??= section.Models;
-        target.Websearch ??= section.Websearch;
-        target.Sessions ??= section.Sessions;
-        target.Context ??= section.Context;
-        target.Runtime ??= section.Runtime;
-        target.Retry ??= section.Retry;
+        var combined = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(combined))
+        {
+            WriteValue(writer, validTree);
+        }
+
+        return JsonSerializer.Deserialize(combined.WrittenSpan, WaitJsonContext.Compact.WaitConfig)
+               ?? new WaitConfig();
     }
 
     private static void WriteValue(Utf8JsonWriter writer, object? value)

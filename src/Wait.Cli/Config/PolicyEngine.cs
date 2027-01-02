@@ -57,26 +57,26 @@ public sealed class PolicyEngine
         }
 
         var normalizedAction = NormalizeSlashes(action ?? string.Empty);
-        var normalizedResource = NormalizeSlashes(resource ?? string.Empty);
+        var rawResource = resource ?? string.Empty;
 
         if (!IsShell(normalizedAction))
         {
-            return EvaluateResource(normalizedAction, normalizedResource) == PolicyEffect.Deny;
+            return EvaluateResource(normalizedAction, NormalizeSlashes(rawResource)) == PolicyEffect.Deny;
         }
 
-        if (EvaluateResource(normalizedAction, normalizedResource) == PolicyEffect.Deny)
+        if (EvaluateResource(normalizedAction, rawResource) == PolicyEffect.Deny)
         {
             return true;
         }
 
-        var strippedWhole = ShellCommandPolicy.StripLeadingAssignments(normalizedResource);
+        var strippedWhole = ShellCommandPolicy.StripLeadingAssignments(rawResource);
         if (strippedWhole is not null &&
             EvaluateResource(normalizedAction, strippedWhole) == PolicyEffect.Deny)
         {
             return true;
         }
 
-        var parsed = ShellCommandPolicy.Parse(normalizedResource);
+        var parsed = ShellCommandPolicy.Parse(rawResource);
         foreach (var candidate in parsed.Candidates)
         {
             if (EvaluateResource(normalizedAction, candidate) == PolicyEffect.Deny)
@@ -88,6 +88,23 @@ public sealed class PolicyEngine
             if (stripped is not null && EvaluateResource(normalizedAction, stripped) == PolicyEffect.Deny)
             {
                 return true;
+            }
+        }
+
+        if (parsed.Uncertain)
+        {
+            foreach (var fragment in ShellCommandPolicy.ExtractUncertainDenyFragments(rawResource))
+            {
+                if (EvaluateResource(normalizedAction, fragment) == PolicyEffect.Deny)
+                {
+                    return true;
+                }
+
+                var stripped = ShellCommandPolicy.StripLeadingAssignments(fragment);
+                if (stripped is not null && EvaluateResource(normalizedAction, stripped) == PolicyEffect.Deny)
+                {
+                    return true;
+                }
             }
         }
 

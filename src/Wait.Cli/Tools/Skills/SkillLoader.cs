@@ -16,14 +16,17 @@ public static class SkillLoader
     public static IReadOnlyList<SkillInfo> Discover(IEnumerable<string> roots) => Discover(roots, null);
 
     /// <summary>Discovers skills using a loaded config's paths and OpenCode skill switches.</summary>
-    public static IReadOnlyList<SkillInfo> DiscoverFromConfig(WaitConfig? config) =>
-        config is null ? [] : Discover(config.Skills ?? [], config.SkillsOptions);
+    public static IReadOnlyList<SkillInfo> DiscoverFromConfig(WaitConfig? config, string? cwd = null) =>
+        config is null ? [] : Discover(config.Skills ?? [], config.SkillsOptions, cwd);
 
     /// <summary>
     /// Discovers skills under configured roots, honoring OpenCode <c>skills.disable</c>,
     /// <c>skills.enabled</c> (allow-list) and per-skill <c>disable</c> overrides.
     /// </summary>
-    public static IReadOnlyList<SkillInfo> Discover(IEnumerable<string> roots, SkillsOptionsConfig? options)
+    public static IReadOnlyList<SkillInfo> Discover(
+        IEnumerable<string> roots,
+        SkillsOptionsConfig? options,
+        string? cwd = null)
     {
         var results = new List<SkillInfo>();
         if (roots is null || options?.Disable == true)
@@ -45,7 +48,9 @@ public static class SkillLoader
             string fullRoot;
             try
             {
-                fullRoot = Path.GetFullPath(root);
+                fullRoot = string.IsNullOrWhiteSpace(cwd)
+                    ? Path.GetFullPath(root)
+                    : Path.GetFullPath(root, cwd);
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {

@@ -105,12 +105,29 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             try
             {
                 await Task.WhenAll(stdoutTask, stderrTask)
-                    .WaitAsync(TimeSpan.FromSeconds(2))
+                    .WaitAsync(TimeSpan.FromMilliseconds(250))
                     .ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // A background descendant in the child's process group is still holding stdout/stderr
+                // open after the main shell exited (e.g. "sleep 60 &"). Kill the group so we never
+                // leak orphan descendants or pinned pipe-reader threads.
+                await child.TerminateOrphanGroupAsync().ConfigureAwait(false);
+                try
+                {
+                    await Task.WhenAll(stdoutTask, stderrTask)
+                        .WaitAsync(TimeSpan.FromSeconds(2))
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Pipes may still be held open by an unkillable descendant; do not block the tool call.
+                }
             }
             catch
             {
-                // Pipes may still be held open by an unkillable descendant; do not block the tool call.
+                // Ignore read cancellation/IO errors during shutdown.
             }
 
             return new ProcessRunResult(
@@ -165,6 +182,7 @@ public sealed partial class PosixProcessRunner : IProcessRunner
         var argvBuffer = IntPtr.Zero;
         var envpBuffer = IntPtr.Zero;
 
+        var spawnedPid = 0;
         try
         {
             if (redirectStdinPipe)
@@ -268,6 +286,8 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                 throw new Win32Exception(rc, $"Failed to start process '{fileName}' (errno {rc}).");
             }
 
+            spawnedPid = pid;
+
             // Close child-side ends in parent; ownership of parent-side ends transfers to PosixChildProcess.
             CloseFd(ref stdinRead);
             CloseFd(ref stdoutWrite);
@@ -283,6 +303,13 @@ public sealed partial class PosixProcessRunner : IProcessRunner
         }
         catch
         {
+            if (spawnedPid > 0)
+            {
+                _ = KillNative(-spawnedPid, SigKill);
+                _ = KillNative(spawnedPid, SigKill);
+                _ = WaitPid(spawnedPid, out _, 0);
+            }
+
             CloseFd(ref stdinRead);
             CloseFd(ref stdinWrite);
             CloseFd(ref stdoutRead);
@@ -645,16 +672,30 @@ public sealed partial class PosixProcessRunner : IProcessRunner
             SafeDisposeStream(StandardError);
         }
 
+        private readonly object _reapLock = new();
+
+        public async Task TerminateOrphanGroupAsync()
+        {
+            // Called only when pipes remain open after exit, proving a member of pgid == _pid is
+            // still alive (so the kernel cannot have reused _pid for an unrelated process group).
+            _ = KillNative(-_pid, SigTerm);
+            await Task.Delay(100).ConfigureAwait(false);
+            _ = KillNative(-_pid, SigKill);
+        }
+
         private void SignalGroup(int signal)
         {
-            if (Volatile.Read(ref _reaped) != 0)
+            lock (_reapLock)
             {
-                return;
-            }
+                if (Volatile.Read(ref _reaped) != 0)
+                {
+                    return;
+                }
 
-            // Negative PID targets the entire process group whose pgid == _pid.
-            _ = KillNative(-_pid, signal);
-            _ = KillNative(_pid, signal);
+                // Negative PID targets the entire process group whose pgid == _pid.
+                _ = KillNative(-_pid, signal);
+                _ = KillNative(_pid, signal);
+            }
         }
 
         private int Reap()
@@ -665,8 +706,12 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                 if (res == _pid)
                 {
                     var code = DecodeWaitStatus(status);
-                    Volatile.Write(ref _exitCode, code);
-                    Volatile.Write(ref _reaped, 1);
+                    lock (_reapLock)
+                    {
+                        Volatile.Write(ref _exitCode, code);
+                        Volatile.Write(ref _reaped, 1);
+                    }
+
                     return code;
                 }
 
@@ -679,8 +724,12 @@ public sealed partial class PosixProcessRunner : IProcessRunner
                     }
                 }
 
-                Volatile.Write(ref _exitCode, -1);
-                Volatile.Write(ref _reaped, 1);
+                lock (_reapLock)
+                {
+                    Volatile.Write(ref _exitCode, -1);
+                    Volatile.Write(ref _reaped, 1);
+                }
+
                 return -1;
             }
         }

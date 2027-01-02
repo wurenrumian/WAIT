@@ -241,7 +241,7 @@ internal static partial class ProviderErrorParser
             || (errorCode is not null && errorCode.Contains("auth", StringComparison.OrdinalIgnoreCase));
 
         return new ProviderRequestException(
-            message ?? "Provider stream error",
+            ScrubSecrets(message ?? "Provider stream error", apiKey: null),
             statusCode: numericStatus,
             errorCode: errorCode,
             retryable: retryable,

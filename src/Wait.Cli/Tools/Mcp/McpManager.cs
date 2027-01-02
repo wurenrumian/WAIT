@@ -231,7 +231,7 @@ public sealed class McpManager : IAsyncDisposable
             manager.StartReaper();
             return manager;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch
         {
             foreach (var outcome in outcomes)
             {

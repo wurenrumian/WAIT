@@ -255,7 +255,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     /// <summary>Ask mode forces approval for every mutating/executing tool while read/search/fetch stay auto-allowed.</summary>
     private bool ForceAsk(string action) =>
         ModeId == SessionModes.Ask &&
-        action is not ("read" or "glob" or "grep" or "mcp_search" or "webfetch" or "websearch" or "compact");
+        action is not ("read" or "glob" or "grep" or "webfetch" or "websearch" or "compact");
     public string Cwd { get; }
     public string SessionDirectory => _store.SessionDirectory;
     public string? ModelId => _modelId.Length == 0 ? _modelId : ModelSelection.AcpId(_model!, _variantName);
@@ -309,13 +309,16 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         _titleSet = !string.IsNullOrEmpty(store.Header.Title);
         Cwd = store.Cwd;
         _overflow = new OverflowStore(store.LogsDirectory);
-        var permissions = new PermissionCoordinator(
-            services.Permissions,
-            new AlwaysAllowStore(
+        var approvalsStore = services.UntrustedProject
+            ? AlwaysAllowStore.None
+            : new AlwaysAllowStore(
                 Cwd,
                 services.ApprovalsPath ?? AlwaysAllowStore.ResolveDefaultPath(),
                 services.FileStore,
-                services.Trace));
+                services.Trace);
+        var permissions = new PermissionCoordinator(
+            services.Permissions,
+            approvalsStore);
         var truncator = new ToolOutputTruncator(services.Config.ToolOutput!, _overflow);
         _images = new ImagePipeline(services.Config.Images!, services.ImageCodec);
         _planner = new ReductionPlanner(services.Config, _overflow);
@@ -764,6 +767,12 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
                     _svc.Trace,
                     _svc.McpOptions,
                     ct).ConfigureAwait(false);
+                if (IsClosing)
+                {
+                    await created.DisposeAsync().ConfigureAwait(false);
+                    throw new OperationCanceledException("Session is closing.");
+                }
+
                 _mcp = created;
 
                 var codeMode = _svc.Config.CodeMode ?? new CodeModeConfig();
@@ -1242,7 +1251,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             }
 
             // Execute tool calls sequentially, preserving tool_use/tool_result pairing.
-            var toolEntriesBefore = _store.SnapshotEntries().Length;
+            var toolEntriesBefore = _store.EntryCount;
             try
             {
                 for (var i = 0; i < toolCalls.Count; i++)
@@ -1256,6 +1265,13 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
             {
                 // Cancellation can land after some tool_result entries were written; synthesize
                 // results for every remaining tool call so the next request keeps valid pairing.
+                await _toolPipeline.SynthesizeCancelledResultsAsync(toolCalls, toolEntriesBefore).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // Never leave unpaired tool_use entries on an unexpected tool pipeline failure.
+                _svc.Trace.Log("error", $"unexpected tool pipeline exception: {ex.Message}");
                 await _toolPipeline.SynthesizeCancelledResultsAsync(toolCalls, toolEntriesBefore).ConfigureAwait(false);
                 throw;
             }
