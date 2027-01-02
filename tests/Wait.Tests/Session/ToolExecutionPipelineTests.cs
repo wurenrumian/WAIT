@@ -18,7 +18,8 @@ public sealed class ToolExecutionPipelineTests : IDisposable
 
     public ToolExecutionPipelineTests()
     {
-        _tempRoot = Path.Combine(Path.GetTempPath(), "w8-tool-pipeline-" + Guid.NewGuid().ToString("N"));
+        _tempRoot = PermissionEngine.ResolveLinks(
+            Path.Combine(Path.GetTempPath(), "w8-tool-pipeline-" + Guid.NewGuid().ToString("N")));
         Directory.CreateDirectory(_tempRoot);
     }
 

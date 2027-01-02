@@ -155,6 +155,27 @@ internal static class ProcessTestUtil
 {
     public static bool IsProcessAlive(int pid)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            // A zombie still has a /proc entry but is dead; container PID 1 may not reap orphans.
+            try
+            {
+                var stat = File.ReadAllText($"/proc/{pid}/stat");
+                var closeParen = stat.LastIndexOf(')');
+                if (closeParen >= 0 && closeParen + 2 < stat.Length && stat[closeParen + 2] is 'Z' or 'X' or 'x')
+                {
+                    return false;
+                }
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
         try
         {
             using var process = Process.GetProcessById(pid);

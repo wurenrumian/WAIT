@@ -19,12 +19,14 @@ namespace Wait.Tests.Session;
 
 public sealed class Wave9UrgentFixesTests : IDisposable
 {
-    private readonly string _root = Path.Combine(
-        Path.GetTempPath(),
-        "w8-wave9-" + Guid.NewGuid().ToString("N")[..12]);
+    private readonly string _root;
 
     public Wave9UrgentFixesTests()
     {
+        // Resolve symlinked temp roots (macOS /var -> /private/var) so lexical and canonical paths agree.
+        _root = PermissionEngine.ResolveLinks(Path.Combine(
+            Path.GetTempPath(),
+            "w8-wave9-" + Guid.NewGuid().ToString("N")[..12]));
         Directory.CreateDirectory(_root);
     }
 
