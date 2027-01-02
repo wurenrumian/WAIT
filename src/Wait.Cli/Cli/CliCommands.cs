@@ -20,6 +20,8 @@ public static class CliHelp
         output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
         output.WriteLine("Usage:");
         output.WriteLine("  w8 acp [--config <path>] [--untrusted-project] [--trace-file <path>] [--trace-stderr]");
+        output.WriteLine("  w8 serve [--addr 127.0.0.1:8787] [--token <value|env:VAR>] [--allow-remote] [--permission-mode interactive|allow-all|deny-ask]");
+        output.WriteLine("  w8 run [<prompt>] [--format text|json|jsonl] [--session <id>] [--model <id>] [--permission-mode default|allow-all|deny-ask|interactive]");
         output.WriteLine("  w8 config dump [--json] [--config <path>] [--cwd <path>] [--untrusted-project]");
         output.WriteLine("  w8 config schema");
         output.WriteLine("  w8 doctor [--config <path>] [--untrusted-project]");
@@ -161,6 +163,26 @@ public sealed class HelpCliCommand : ICliCommand
     }
 }
 
+public sealed class ServeCliCommand : ICliCommand
+{
+    public string Name => "serve";
+
+    public bool Matches(string[] args) => args.Length > 0 && args[0] == "serve";
+
+    public Task<int> ExecuteAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default) =>
+        ServeCommand.RunAsync(args[1..], stdout, stderr, ct);
+}
+
+public sealed class RunCliCommand : ICliCommand
+{
+    public string Name => "run";
+
+    public bool Matches(string[] args) => args.Length > 0 && args[0] == "run";
+
+    public Task<int> ExecuteAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct = default) =>
+        RunCommand.RunAsync(args[1..], stdout, stderr, ct);
+}
+
 public sealed class AcpCliCommand : ICliCommand
 {
     public string Name => "acp";
@@ -195,6 +217,8 @@ public static class CliDispatcher
         new ConfigCliCommand(),
         new BenchCliCommand(),
         new SessionCliCommand(),
+        new ServeCliCommand(),
+        new RunCliCommand(),
         new AcpCliCommand(),
         new MemoryCliCommand(),
         new DoctorCliCommand(),

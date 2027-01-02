@@ -40,7 +40,7 @@ public static class AcpHost
 
         JsonRpcPeer? peer = null;
         IAcpSessionDispatcher? sessions = null;
-        ModelRouter? router = null;
+        SessionWorkspaceFactory? workspaceFactory = null;
         NdjsonTransport? transport = null;
         var sessionsShutdown = false;
         SessionPruneOptions? pruneOptions = null;
@@ -68,60 +68,15 @@ public static class AcpHost
                 else
                 {
                     var startCwd = Directory.GetCurrentDirectory();
-                    var processRunner = PlatformServices.CreateProcessRunner();
-                    var fileStore = PlatformServices.CreateAtomicFileStore();
-                    var imageCodec = PlatformServices.CreateImageCodec();
-                    var searchEngine = PlatformServices.CreateSearchEngine();
-                    var sharedRouter = new ModelRouter();
-                    router = sharedRouter;
+                    workspaceFactory = new SessionWorkspaceFactory(
+                        dialect,
+                        trace,
+                        new WorkspaceFactoryOptions(
+                            OverlayConfigPath: parsed.ConfigPath,
+                            UntrustedProject: parsed.UntrustedProject),
+                        compat: compat);
 
-                    SessionServices BuildWorkspaceServices(string cwd)
-                    {
-                        var configResult = ConfigLoader.Load(new ConfigLoadOptions(
-                            Cwd: cwd,
-                            OverlayPath: parsed.ConfigPath,
-                            UntrustedProject: parsed.UntrustedProject));
-                        foreach (var warning in configResult.Warnings)
-                        {
-                            trace.Log("config", warning);
-                        }
-
-                        var config = configResult.Config;
-                        var registry = new ToolRegistry();
-                        BuiltinTools.RegisterAll(
-                            registry,
-                            config,
-                            processRunner,
-                            fileStore,
-                            imageCodec,
-                            searchEngine,
-                            SessionStore.ResolveRoot(null));
-
-                        trace.Log(
-                            "config",
-                            $"cwd={cwd} layers=[{string.Join(", ", configResult.Sources.Select(s => $"{s.Layer}:{s.Path}"))}] models={configResult.Catalog.Models.Count} defaultModel={configResult.Catalog.DefaultModelId ?? "(none)"} warnings={configResult.Warnings.Count}");
-
-                        return new SessionServices
-                        {
-                            Dialect = dialect,
-                            Config = config,
-                            Catalog = configResult.Catalog,
-                            Compat = compat,
-                            Trace = trace,
-                            Router = sharedRouter,
-                            BuiltinTools = registry,
-                            ProcessRunner = processRunner,
-                            ImageCodec = imageCodec,
-                            FileStore = fileStore,
-                            Permissions = configResult.Permissions,
-                            Shell = ShellResolver.Resolve(config.Shell ?? new ShellConfig()),
-                            Skills = SkillLoader.DiscoverFromConfig(config, cwd),
-                            Commands = CommandLoader.DiscoverFromConfig(config, cwd),
-                            UntrustedProject = parsed.UntrustedProject,
-                        };
-                    }
-
-                    var services = BuildWorkspaceServices(startCwd);
+                    var services = workspaceFactory.Build(startCwd);
                     var config = services.Config;
                     shutdownTimeout = TimeSpan.FromMilliseconds(config.Runtime?.ShutdownTimeoutMs ?? RuntimeConfig.DefaultShutdownTimeoutMs);
 
@@ -137,7 +92,7 @@ public static class AcpHost
                             TrashRetentionDays: sessionsConfig.TrashRetentionDays);
                     }
 
-                    sessions = new SessionManager(services, BuildWorkspaceServices);
+                    sessions = new SessionManager(services, workspaceFactory.Build);
                     peer = new JsonRpcPeer(transport, trace, sessions.HandleRequestAsync, sessions.HandleNotification);
                     sessions.AttachPeer(peer);
                 }
@@ -304,7 +259,7 @@ public static class AcpHost
                 }
             }
 
-            router?.Dispose();
+            workspaceFactory?.Dispose();
 
             if (pruneTask is not null)
             {

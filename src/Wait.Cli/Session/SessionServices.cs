@@ -37,6 +37,9 @@ public sealed class SessionServices
     /// <summary>--untrusted-project: ignore project-supplied config, skills, commands, instructions and prompts.</summary>
     public bool UntrustedProject { get; init; }
 
+    /// <summary>When true, do not read or write the persisted always-allow approvals store (e.g. ephemeral headless runs).</summary>
+    public bool DisablePersistedApprovals { get; init; }
+
     /// <summary>Optional MCP manager options (tests inject HTTP handlers/clocks; production uses defaults).</summary>
     public McpManagerOptions? McpOptions { get; init; }
 

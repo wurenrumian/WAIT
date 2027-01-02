@@ -258,6 +258,10 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         action is not ("read" or "glob" or "grep" or "webfetch" or "websearch" or "compact");
     public string Cwd { get; }
     public string SessionDirectory => _store.SessionDirectory;
+    public string FilePath => _store.FilePath;
+    public string? Title => _store.Header.Title;
+    public string? Effort => _effort;
+    public DateTimeOffset LastActivityAt => _lastActivityAt;
     public string? ModelId => _modelId.Length == 0 ? _modelId : ModelSelection.AcpId(_model!, _variantName);
     public ModelCatalog Catalog => _svc.Catalog;
     public IReadOnlyList<ReductionEntry> Reductions => _store.Reductions;
@@ -309,7 +313,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
         _titleSet = !string.IsNullOrEmpty(store.Header.Title);
         Cwd = store.Cwd;
         _overflow = new OverflowStore(store.LogsDirectory);
-        var approvalsStore = services.UntrustedProject
+        var approvalsStore = services.UntrustedProject || services.DisablePersistedApprovals
             ? AlwaysAllowStore.None
             : new AlwaysAllowStore(
                 Cwd,
