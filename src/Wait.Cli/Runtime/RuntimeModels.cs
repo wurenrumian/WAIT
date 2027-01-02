@@ -195,6 +195,169 @@ public sealed class ActionResultDto
     public string? Message { get; init; }
 }
 
+public sealed class ConfigSourceDto
+{
+    public string Layer { get; init; } = string.Empty;
+    public string Path { get; init; } = string.Empty;
+}
+
+public sealed class ConfigInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public bool UntrustedProject { get; init; }
+    public IReadOnlyList<ConfigSourceDto> Sources { get; init; } = [];
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public string? DefaultModelId { get; init; }
+    public int ModelCount { get; init; }
+    public int ProviderCount { get; init; }
+    public int McpServerCount { get; init; }
+    public string ShellKind { get; init; } = string.Empty;
+    public string ShellPath { get; init; } = string.Empty;
+}
+
+public sealed class ConfigValidateRequestDto
+{
+    public string? Cwd { get; set; }
+    public bool Strict { get; set; }
+}
+
+public sealed class ConfigValidateResponseDto
+{
+    public bool Ok { get; init; }
+    public bool Strict { get; init; }
+    public string Cwd { get; init; } = string.Empty;
+    public IReadOnlyList<ConfigSourceDto> Sources { get; init; } = [];
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+    public IReadOnlyList<string> Errors { get; init; } = [];
+}
+
+public sealed class PermissionTestRequestDto
+{
+    public string? Action { get; set; }
+    public string? Resource { get; set; }
+    public string? Cwd { get; set; }
+    public string? Mode { get; set; }
+    public string? ToolName { get; set; }
+}
+
+public sealed class PermissionTestResponseDto
+{
+    public string Action { get; init; } = string.Empty;
+    public string Resource { get; init; } = string.Empty;
+    public string CanonicalPath { get; init; } = string.Empty;
+    public string Mode { get; init; } = string.Empty;
+    public string? ExternalDirectoryEffect { get; init; }
+    public string PermissionEffect { get; init; } = string.Empty;
+    public bool ForceAsk { get; init; }
+    public bool PersistedAllowed { get; init; }
+    public string FinalEffect { get; init; } = string.Empty;
+    public string Reason { get; init; } = string.Empty;
+}
+
+public sealed class ApprovalEntryDto
+{
+    public string Workspace { get; init; } = string.Empty;
+    public string Action { get; init; } = string.Empty;
+    public string Tool { get; init; } = string.Empty;
+}
+
+public sealed class ApprovalsListResponseDto
+{
+    public string Path { get; init; } = string.Empty;
+    public IReadOnlyList<ApprovalEntryDto> Entries { get; init; } = [];
+}
+
+public sealed class ApprovalsDeleteRequestDto
+{
+    public string? Workspace { get; set; }
+    public string? Action { get; set; }
+    public string? Tool { get; set; }
+    public bool All { get; set; }
+}
+
+public sealed class ApprovalsDeleteResponseDto
+{
+    public int Removed { get; init; }
+    public int Remaining { get; init; }
+}
+
+public sealed class McpServerInspectDto
+{
+    public string Name { get; init; } = string.Empty;
+    public string Transport { get; init; } = string.Empty;
+    public string? Url { get; init; }
+    public IReadOnlyList<string>? Command { get; init; }
+    public bool? Connected { get; init; }
+    public bool? Deferred { get; init; }
+    public int? ToolCount { get; init; }
+    public IReadOnlyList<string>? Tools { get; init; }
+    public long? ElapsedMs { get; init; }
+    public string? Error { get; init; }
+}
+
+public sealed class McpInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public bool Connected { get; init; }
+    public IReadOnlyList<McpServerInspectDto> Servers { get; init; } = [];
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+}
+
+public sealed class SkillInspectDto
+{
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public string Directory { get; init; } = string.Empty;
+    public string Path { get; init; } = string.Empty;
+}
+
+public sealed class SkillsInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public IReadOnlyList<SkillInspectDto> Skills { get; init; } = [];
+}
+
+public sealed class CommandInspectDto
+{
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public string FilePath { get; init; } = string.Empty;
+    public bool HasInlineTemplate { get; init; }
+    public string? Agent { get; init; }
+    public string? Model { get; init; }
+}
+
+public sealed class CommandsInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public IReadOnlyList<CommandInspectDto> Commands { get; init; } = [];
+}
+
+public sealed class ToolInspectDto
+{
+    public string Name { get; init; } = string.Empty;
+    public string PermissionAction { get; init; } = string.Empty;
+    public string Kind { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+}
+
+public sealed class ToolsInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public IReadOnlyList<ToolInspectDto> Tools { get; init; } = [];
+}
+
+public sealed class PromptInspectResponseDto
+{
+    public string Cwd { get; init; } = string.Empty;
+    public bool UntrustedProject { get; init; }
+    public long EstimatedTokens { get; init; }
+    public IReadOnlyList<string> ContextFiles { get; init; } = [];
+    public bool HasCustomSystemPrompt { get; init; }
+    public bool HasAppendPrompt { get; init; }
+    public string SystemPrompt { get; init; } = string.Empty;
+}
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -216,4 +379,23 @@ public sealed class ActionResultDto
 [JsonSerializable(typeof(SetEffortRequestDto))]
 [JsonSerializable(typeof(PermissionDecisionRequestDto))]
 [JsonSerializable(typeof(ActionResultDto))]
+[JsonSerializable(typeof(ConfigSourceDto))]
+[JsonSerializable(typeof(ConfigInspectResponseDto))]
+[JsonSerializable(typeof(ConfigValidateRequestDto))]
+[JsonSerializable(typeof(ConfigValidateResponseDto))]
+[JsonSerializable(typeof(PermissionTestRequestDto))]
+[JsonSerializable(typeof(PermissionTestResponseDto))]
+[JsonSerializable(typeof(ApprovalEntryDto))]
+[JsonSerializable(typeof(ApprovalsListResponseDto))]
+[JsonSerializable(typeof(ApprovalsDeleteRequestDto))]
+[JsonSerializable(typeof(ApprovalsDeleteResponseDto))]
+[JsonSerializable(typeof(McpServerInspectDto))]
+[JsonSerializable(typeof(McpInspectResponseDto))]
+[JsonSerializable(typeof(SkillInspectDto))]
+[JsonSerializable(typeof(SkillsInspectResponseDto))]
+[JsonSerializable(typeof(CommandInspectDto))]
+[JsonSerializable(typeof(CommandsInspectResponseDto))]
+[JsonSerializable(typeof(ToolInspectDto))]
+[JsonSerializable(typeof(ToolsInspectResponseDto))]
+[JsonSerializable(typeof(PromptInspectResponseDto))]
 internal partial class RuntimeJsonContext : JsonSerializerContext;

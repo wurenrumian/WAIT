@@ -75,17 +75,30 @@ public sealed class SessionWorkspaceFactory : IDisposable
 
     public string ResolveSessionRoot() => SessionStore.ResolveRoot(_options.SessionRootOverride);
 
+    public string ResolveApprovalsPath() => _options.ApprovalsPath ?? AlwaysAllowStore.ResolveDefaultPath();
+
+    public IAtomicFileStore FileStore => _fileStore;
+
+    public ConfigLoadResult LoadConfig(string cwd)
+    {
+        var effectiveCwd = string.IsNullOrWhiteSpace(cwd)
+            ? Directory.GetCurrentDirectory()
+            : Path.GetFullPath(cwd);
+
+        return ConfigLoader.Load(new ConfigLoadOptions(
+            Cwd: effectiveCwd,
+            OverlayPath: _options.OverlayConfigPath,
+            OmpAgentDir: _options.OmpAgentDir,
+            UntrustedProject: _options.UntrustedProject));
+    }
+
     public SessionServices Build(string cwd)
     {
         var effectiveCwd = string.IsNullOrWhiteSpace(cwd)
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(cwd);
 
-        var configResult = ConfigLoader.Load(new ConfigLoadOptions(
-            Cwd: effectiveCwd,
-            OverlayPath: _options.OverlayConfigPath,
-            OmpAgentDir: _options.OmpAgentDir,
-            UntrustedProject: _options.UntrustedProject));
+        var configResult = LoadConfig(effectiveCwd);
 
         foreach (var warning in configResult.Warnings)
         {

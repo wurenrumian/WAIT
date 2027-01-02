@@ -154,7 +154,84 @@ public sealed class AlwaysAllowStore
         }
     }
 
-    private List<AlwaysAllowEntry> ReadEntries(string path)
+    /// <summary>Lists persisted approval entries, optionally filtered to a single normalized workspace.</summary>
+    public static IReadOnlyList<AlwaysAllowEntry> ListAll(string? path = null, string? workspaceFilter = null)
+    {
+        var effectivePath = string.IsNullOrWhiteSpace(path) ? ResolveDefaultPath() : path;
+        var normalizedFilter = NormalizeWorkspace(workspaceFilter);
+        lock (SaveGate)
+        {
+            var entries = ReadEntriesStatic(effectivePath, trace: null);
+            if (normalizedFilter is null)
+            {
+                return entries;
+            }
+
+            return entries.Where(e => WorkspaceComparer.Equals(e.Workspace, normalizedFilter)).ToList();
+        }
+    }
+
+    /// <summary>
+    /// Removes persisted approval entries matching the provided filter (or all entries when
+    /// <paramref name="all"/> is true) and returns <c>(Removed, Remaining)</c>.
+    /// </summary>
+    public static (int Removed, int Remaining) Revoke(
+        string? path,
+        string? workspace,
+        string? action,
+        string? tool,
+        bool all,
+        IAtomicFileStore? fileStore = null,
+        TraceLogger? trace = null)
+    {
+        var effectivePath = string.IsNullOrWhiteSpace(path) ? ResolveDefaultPath() : path;
+        var normalizedWorkspace = NormalizeWorkspace(workspace);
+
+        lock (SaveGate)
+        {
+            var entries = ReadEntriesStatic(effectivePath, trace);
+            var before = entries.Count;
+            if (all)
+            {
+                entries.Clear();
+            }
+            else
+            {
+                entries.RemoveAll(e =>
+                    (normalizedWorkspace is null || WorkspaceComparer.Equals(e.Workspace, normalizedWorkspace)) &&
+                    (string.IsNullOrWhiteSpace(action) || e.Action.Equals(action.Trim(), StringComparison.OrdinalIgnoreCase)) &&
+                    (string.IsNullOrWhiteSpace(tool) || e.Tool.Equals(tool.Trim(), StringComparison.OrdinalIgnoreCase)));
+            }
+
+            var removed = before - entries.Count;
+            if (removed > 0)
+            {
+                var directory = Path.GetDirectoryName(effectivePath);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                var json = JsonSerializer.Serialize(
+                    new AlwaysAllowFile(CurrentVersion, entries),
+                    WaitJsonContext.Default.AlwaysAllowFile);
+                if (fileStore is not null)
+                {
+                    fileStore.WriteAllText(effectivePath, json);
+                }
+                else
+                {
+                    File.WriteAllText(effectivePath, json);
+                }
+            }
+
+            return (removed, entries.Count);
+        }
+    }
+
+    private List<AlwaysAllowEntry> ReadEntries(string path) => ReadEntriesStatic(path, _trace);
+
+    private static List<AlwaysAllowEntry> ReadEntriesStatic(string path, TraceLogger? trace)
     {
         var entries = new List<AlwaysAllowEntry>();
         try
@@ -192,7 +269,7 @@ public sealed class AlwaysAllowStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            _trace?.Log("permission", $"always-allow store read failed ({path}): {ex.Message}");
+            trace?.Log("permission", $"always-allow store read failed ({path}): {ex.Message}");
         }
 
         return entries;

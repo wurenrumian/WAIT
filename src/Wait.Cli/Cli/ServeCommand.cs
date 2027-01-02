@@ -398,9 +398,15 @@ public static class ServeCommand
         output.WriteLine("  --trace-file <path>           Write diagnostic trace to file");
         output.WriteLine("  --trace-stderr                Echo diagnostic trace to stderr");
         output.WriteLine();
-        output.WriteLine("Control plane & event receiver endpoints:");
+        output.WriteLine("Control plane, introspection & event receiver endpoints:");
         output.WriteLine("  GET    /health");
         output.WriteLine("  GET    /v1/models[?cwd=...]");
+        output.WriteLine("  GET    /v1/config[?cwd=...]");
+        output.WriteLine("  POST   /v1/config/validate");
+        output.WriteLine("  POST   /v1/permissions/test");
+        output.WriteLine("  GET    /v1/permissions/approvals[?workspace=...]");
+        output.WriteLine("  DELETE /v1/permissions/approvals");
+        output.WriteLine("  GET    /v1/inspect/{mcp[?connect=true]|skills|commands|tools|prompt}[?cwd=...]");
         output.WriteLine("  GET    /v1/events[?sessionId=...]          (SSE event receiver plane)");
         output.WriteLine("  GET    /v1/sessions");
         output.WriteLine("  POST   /v1/sessions");

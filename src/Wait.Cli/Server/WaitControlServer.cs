@@ -62,6 +62,93 @@ public sealed class WaitControlServer : IAsyncDisposable
                 return;
             }
 
+            if (req.Method == "GET" && path == "/v1/config")
+            {
+                req.Query.TryGetValue("cwd", out var cwd);
+                var info = _host.InspectConfig(cwd);
+                await WriteJsonAsync(ctx, 200, info, RuntimeJsonContext.Default.ConfigInspectResponseDto, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (req.Method == "POST" && path == "/v1/config/validate")
+            {
+                var body = DeserializeOptional(req.Body, RuntimeJsonContext.Default.ConfigValidateRequestDto);
+                var result = _host.ValidateConfig(body?.Cwd, body?.Strict ?? false);
+                await WriteJsonAsync(ctx, 200, result, RuntimeJsonContext.Default.ConfigValidateResponseDto, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (req.Method == "POST" && path == "/v1/permissions/test")
+            {
+                var body = DeserializeRequired(req.Body, RuntimeJsonContext.Default.PermissionTestRequestDto);
+                var result = _host.TestPermission(body);
+                await WriteJsonAsync(ctx, 200, result, RuntimeJsonContext.Default.PermissionTestResponseDto, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/v1/permissions/approvals")
+            {
+                if (req.Method == "GET")
+                {
+                    req.Query.TryGetValue("workspace", out var workspace);
+                    var list = _host.ListApprovals(workspace);
+                    await WriteJsonAsync(ctx, 200, list, RuntimeJsonContext.Default.ApprovalsListResponseDto, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (req.Method == "DELETE")
+                {
+                    var body = DeserializeRequired(req.Body, RuntimeJsonContext.Default.ApprovalsDeleteRequestDto);
+                    var deleted = _host.DeleteApprovals(body);
+                    await WriteJsonAsync(ctx, 200, deleted, RuntimeJsonContext.Default.ApprovalsDeleteResponseDto, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteErrorAsync(ctx, 405, "method_not_allowed", $"Method {req.Method} not allowed on /v1/permissions/approvals.", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (req.Method == "GET" && path.StartsWith("/v1/inspect/", StringComparison.Ordinal))
+            {
+                req.Query.TryGetValue("cwd", out var cwd);
+                var topic = path["/v1/inspect/".Length..];
+                switch (topic)
+                {
+                    case "mcp":
+                    {
+                        var connect = req.Query.TryGetValue("connect", out var connFlag) &&
+                                      connFlag.Equals("true", StringComparison.OrdinalIgnoreCase);
+                        var mcp = await _host.InspectMcpAsync(cwd, connect, ct).ConfigureAwait(false);
+                        await WriteJsonAsync(ctx, 200, mcp, RuntimeJsonContext.Default.McpInspectResponseDto, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    case "skills":
+                    {
+                        var skills = _host.InspectSkills(cwd);
+                        await WriteJsonAsync(ctx, 200, skills, RuntimeJsonContext.Default.SkillsInspectResponseDto, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    case "commands":
+                    {
+                        var commands = _host.InspectCommands(cwd);
+                        await WriteJsonAsync(ctx, 200, commands, RuntimeJsonContext.Default.CommandsInspectResponseDto, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    case "tools":
+                    {
+                        var tools = _host.InspectTools(cwd);
+                        await WriteJsonAsync(ctx, 200, tools, RuntimeJsonContext.Default.ToolsInspectResponseDto, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    case "prompt":
+                    {
+                        var prompt = _host.InspectPrompt(cwd);
+                        await WriteJsonAsync(ctx, 200, prompt, RuntimeJsonContext.Default.PromptInspectResponseDto, ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+            }
+
             if (req.Method == "GET" && path == "/v1/events")
             {
                 req.Query.TryGetValue("sessionId", out var filter);

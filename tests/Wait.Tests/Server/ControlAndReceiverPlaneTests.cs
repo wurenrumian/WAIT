@@ -425,7 +425,6 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
             var types = lines
                 .Select(static line => JsonDocument.Parse(line).RootElement.GetProperty("type").GetString())
                 .ToArray();
-            Assert.Contains("session_loaded", types);
             Assert.Contains("turn_started", types);
             Assert.Contains("text_delta", types);
             Assert.Contains("turn_completed", types);
@@ -437,7 +436,205 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
         {
             var exit = await CliDispatcher.RunAsync(["run", "--help"], stdout, stderr);
             Assert.Equal(0, exit);
-            Assert.Contains("w8 run", stdout.ToString());
+            Assert.Contains("--attach", stdout.ToString());
         }
+    }
+
+    [Fact]
+    public async Task ControlServer_GovernanceAndInspectEndpoints_ReturnStructuredRuntimeState()
+    {
+        var skillDir = Path.Combine(_cwd, ".wait", "skills", "demo-skill");
+        var cmdDir = Path.Combine(_cwd, ".wait", "commands");
+        Directory.CreateDirectory(skillDir);
+        Directory.CreateDirectory(cmdDir);
+        File.WriteAllText(Path.Combine(skillDir, "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill\n---\nbody");
+        File.WriteAllText(Path.Combine(cmdDir, "ping.md"), "say pong");
+        File.WriteAllText(Path.Combine(_cwd, "AGENTS.md"), "Always be concise.");
+
+        var cfgPath = Path.Combine(_root, "inspect-config.jsonc");
+        File.WriteAllText(
+            cfgPath,
+            """
+            {
+              "model": "fake/m1",
+              "policies": [
+                { "action": "tool.use", "resource": "shell:rm *", "effect": "deny" }
+              ],
+              "commands": [".wait/commands"],
+              "skills": [".wait/skills"],
+              "mcp": {
+                "servers": {
+                  "demo": { "type": "remote", "url": "http://127.0.0.1:9999/mcp" }
+                }
+              },
+              "provider": {
+                "fake": {
+                  "api": "openai-completions",
+                  "baseURL": "http://127.0.0.1:1/v1",
+                  "auth": "none",
+                  "models": {
+                    "m1": { "name": "M1", "limit": { "context": 32000, "output": 2048 } }
+                  }
+                }
+              }
+            }
+            """);
+
+        // Pre-seed one persisted approval to verify GET + DELETE /v1/permissions/approvals.
+        var approvalsStore = new AlwaysAllowStore(_cwd, _approvalsPath, fileStore: null, trace: null);
+        approvalsStore.Save("shell", "shell");
+
+        using var trace = new TraceLogger(null);
+        using var factory = CreateFactory(cfgPath, trace, ephemeral: false);
+        await using var host = new WaitRuntimeHost(factory, defaultCwd: _cwd);
+        await using var server = new WaitControlServer(host, IPAddress.Loopback, port: 0, bearerToken: null, trace: trace);
+        server.Start();
+
+        using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+
+        // GET /v1/config & POST /v1/config/validate
+        using (var cfgResp = await http.GetAsync($"/v1/config?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, cfgResp.StatusCode);
+            using var doc = JsonDocument.Parse(await cfgResp.Content.ReadAsStringAsync());
+            Assert.Equal("fake/m1", doc.RootElement.GetProperty("defaultModelId").GetString());
+            Assert.True(doc.RootElement.GetProperty("mcpServerCount").GetInt32() >= 1);
+        }
+
+        using (var valResp = await http.PostAsync(
+                   "/v1/config/validate",
+                   new StringContent($$"""{"cwd":{{JsonSerializer.Serialize(_cwd)}},"strict":false}""", Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.OK, valResp.StatusCode);
+            using var doc = JsonDocument.Parse(await valResp.Content.ReadAsStringAsync());
+            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        }
+
+        // POST /v1/permissions/test (policy deny + ask mode)
+        using (var permDeny = await http.PostAsync(
+                   "/v1/permissions/test",
+                   new StringContent($$"""{"action":"shell","resource":"rm -rf /","cwd":{{JsonSerializer.Serialize(_cwd)}}}""", Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.OK, permDeny.StatusCode);
+            using var doc = JsonDocument.Parse(await permDeny.Content.ReadAsStringAsync());
+            Assert.Equal("deny", doc.RootElement.GetProperty("finalEffect").GetString());
+        }
+
+        using (var permAsk = await http.PostAsync(
+                   "/v1/permissions/test",
+                   new StringContent($$"""{"action":"edit","resource":"a.txt","cwd":{{JsonSerializer.Serialize(_cwd)}},"mode":"ask"}""", Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.OK, permAsk.StatusCode);
+            using var doc = JsonDocument.Parse(await permAsk.Content.ReadAsStringAsync());
+            Assert.Equal("ask", doc.RootElement.GetProperty("finalEffect").GetString());
+            Assert.True(doc.RootElement.GetProperty("forceAsk").GetBoolean());
+        }
+
+        // GET & DELETE /v1/permissions/approvals
+        using (var listApp = await http.GetAsync($"/v1/permissions/approvals?workspace={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, listApp.StatusCode);
+            using var doc = JsonDocument.Parse(await listApp.Content.ReadAsStringAsync());
+            Assert.Equal(1, doc.RootElement.GetProperty("entries").GetArrayLength());
+        }
+
+        using (var delReq = new HttpRequestMessage(HttpMethod.Delete, "/v1/permissions/approvals")
+               {
+                   Content = new StringContent($$"""{"workspace":{{JsonSerializer.Serialize(_cwd)}}}""", Encoding.UTF8, "application/json"),
+               })
+        using (var delApp = await http.SendAsync(delReq))
+        {
+            Assert.Equal(HttpStatusCode.OK, delApp.StatusCode);
+            using var doc = JsonDocument.Parse(await delApp.Content.ReadAsStringAsync());
+            Assert.Equal(1, doc.RootElement.GetProperty("removed").GetInt32());
+            Assert.Equal(0, doc.RootElement.GetProperty("remaining").GetInt32());
+        }
+
+        // GET /v1/inspect/{mcp,skills,commands,tools,prompt}
+        using (var mcpResp = await http.GetAsync($"/v1/inspect/mcp?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, mcpResp.StatusCode);
+            using var doc = JsonDocument.Parse(await mcpResp.Content.ReadAsStringAsync());
+            Assert.False(doc.RootElement.GetProperty("connected").GetBoolean());
+            Assert.Contains(
+                doc.RootElement.GetProperty("servers").EnumerateArray(),
+                s => s.GetProperty("name").GetString() == "demo");
+        }
+
+        using (var skillsResp = await http.GetAsync($"/v1/inspect/skills?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, skillsResp.StatusCode);
+            using var doc = JsonDocument.Parse(await skillsResp.Content.ReadAsStringAsync());
+            Assert.Contains(doc.RootElement.GetProperty("skills").EnumerateArray(), s => s.GetProperty("name").GetString() == "demo-skill");
+        }
+
+        using (var cmdResp = await http.GetAsync($"/v1/inspect/commands?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, cmdResp.StatusCode);
+            using var doc = JsonDocument.Parse(await cmdResp.Content.ReadAsStringAsync());
+            Assert.Contains(doc.RootElement.GetProperty("commands").EnumerateArray(), c => c.GetProperty("name").GetString() == "ping");
+        }
+
+        using (var toolsResp = await http.GetAsync($"/v1/inspect/tools?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, toolsResp.StatusCode);
+            using var doc = JsonDocument.Parse(await toolsResp.Content.ReadAsStringAsync());
+            Assert.Contains(doc.RootElement.GetProperty("tools").EnumerateArray(), t => t.GetProperty("name").GetString() == "read");
+        }
+
+        using (var promptResp = await http.GetAsync($"/v1/inspect/prompt?cwd={Uri.EscapeDataString(_cwd)}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, promptResp.StatusCode);
+            using var doc = JsonDocument.Parse(await promptResp.Content.ReadAsStringAsync());
+            Assert.True(doc.RootElement.GetProperty("estimatedTokens").GetInt64() > 0);
+            Assert.Contains("Always be concise.", doc.RootElement.GetProperty("systemPrompt").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task RunCommand_AttachToRunningServe_StreamsAndApprovesOverNetwork()
+    {
+        await using var fakeModel = new FakeModelServer();
+        var writtenFile = Path.Combine(_cwd, "attached-write.txt");
+        fakeModel.EnqueueSse(FakeModelServer.ToolCallResponse(
+            "call_att_1",
+            "write",
+            JsonSerializer.Serialize(new { path = writtenFile, content = "from --attach" })));
+        fakeModel.EnqueueSse(FakeModelServer.TextResponse("Attached run complete."));
+
+        var cfg = WriteOverlayConfig(fakeModel.BaseUrl);
+        using var trace = new TraceLogger(null);
+        using var factory = CreateFactory(cfg, trace);
+        await using var host = new WaitRuntimeHost(factory, defaultCwd: _cwd, permissionMode: RuntimePermissionMode.Interactive);
+        await using var server = new WaitControlServer(host, IPAddress.Loopback, port: 0, bearerToken: "attach-secret", trace: trace);
+        server.Start();
+
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        using var stdin = new StringReader(string.Empty);
+
+        var exit = await RunCommand.RunAsync(
+            [
+                "--attach", server.BaseUrl,
+                "--token", "attach-secret",
+                "--dir", _cwd,
+                "--mode", "ask",
+                "--permission-mode", "allow-all",
+                "--format", "json",
+                "create the file",
+            ],
+            stdout,
+            stderr,
+            stdin,
+            interactive: false,
+            workspaceFactoryOverride: null);
+
+        Assert.Equal(0, exit);
+        using var doc = JsonDocument.Parse(stdout.ToString());
+        Assert.Equal("end_turn", doc.RootElement.GetProperty("stopReason").GetString());
+        Assert.Equal("Attached run complete.", doc.RootElement.GetProperty("text").GetString());
+        Assert.Equal(1, doc.RootElement.GetProperty("toolCalls").GetInt32());
+        Assert.True(File.Exists(writtenFile));
+        Assert.Equal("from --attach", File.ReadAllText(writtenFile));
     }
 }

@@ -33,7 +33,7 @@ public sealed partial class SessionRuntime : IAsyncDisposable, IToolExecutionSes
     /// agent.&lt;name&gt;.tools (map switches or legacy allow-list) narrows the session tool registry:
     /// removed tools are neither declared to the model nor callable by name from code-mode.
     /// </summary>
-    private static void ApplyActiveAgentToolSwitches(ToolRegistry registry, AgentConfig? agent)
+    internal static void ApplyActiveAgentToolSwitches(ToolRegistry registry, AgentConfig? agent)
     {
         if (agent is null)
         {

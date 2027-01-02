@@ -1,16 +1,23 @@
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Runtime;
+using Wait.Cli.Server;
 using Wait.Cli.Session;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Cli;
 
 /// <summary>
-/// Standalone headless CLI execution entry (<c>w8 run</c>) built on the ACP-free
-/// <see cref="WaitRuntimeHost"/> control plane and <see cref="RuntimeEventHub"/> receiver plane.
+/// Thin headless CLI client (<c>w8 run</c>) built on top of WAIT's HTTP/SSE network contract
+/// (<see cref="WaitControlServer"/> + <see cref="WaitControlClient"/>).
+/// With <c>--attach &lt;url&gt;</c> (or <c>WAIT_SERVER_URL</c>), it connects directly to a running
+/// <c>w8 serve</c> instance; without <c>--attach</c>, it spins up an ephemeral in-process loopback
+/// server (<c>127.0.0.1:0</c>) for the lifetime of the run so local and remote execution share the
+/// exact same protocol path.
 /// </summary>
 public static class RunCommand
 {
@@ -31,6 +38,8 @@ public static class RunCommand
         CancellationToken ct = default)
     {
         var expanded = CliOptionParser.ExpandInlineValues(args);
+        string? attachUrl = Environment.GetEnvironmentVariable("WAIT_SERVER_URL");
+        string? tokenSpec = Environment.GetEnvironmentVariable("WAIT_SERVER_TOKEN");
         string? cwd = null;
         string? configPath = null;
         string? sessionId = null;
@@ -67,7 +76,33 @@ public static class RunCommand
                 return 0;
             }
 
-            if (CliOptionParser.TryConsumeValue(expanded, ref i, "--cwd", out var cwdValue))
+            if (CliOptionParser.TryConsumeValue(expanded, ref i, "--attach", out var attachValue) ||
+                CliOptionParser.TryConsumeValue(expanded, ref i, "--server", out attachValue))
+            {
+                if (string.IsNullOrWhiteSpace(attachValue))
+                {
+                    stderr.WriteLine("error: --attach requires a server URL (e.g. http://127.0.0.1:8787).");
+                    return 2;
+                }
+
+                attachUrl = attachValue.Trim();
+                continue;
+            }
+
+            if (CliOptionParser.TryConsumeValue(expanded, ref i, "--token", out var tokenValue))
+            {
+                if (string.IsNullOrWhiteSpace(tokenValue))
+                {
+                    stderr.WriteLine("error: --token requires a value or env:VAR_NAME.");
+                    return 2;
+                }
+
+                tokenSpec = tokenValue.Trim();
+                continue;
+            }
+
+            if (CliOptionParser.TryConsumeValue(expanded, ref i, "--cwd", out var cwdValue) ||
+                CliOptionParser.TryConsumeValue(expanded, ref i, "--dir", out cwdValue))
             {
                 if (string.IsNullOrWhiteSpace(cwdValue))
                 {
@@ -225,10 +260,30 @@ public static class RunCommand
             return 2;
         }
 
+        string? bearerToken = null;
+        if (!string.IsNullOrWhiteSpace(tokenSpec))
+        {
+            if (tokenSpec.StartsWith("env:", StringComparison.OrdinalIgnoreCase))
+            {
+                var envName = tokenSpec["env:".Length..].Trim();
+                bearerToken = Environment.GetEnvironmentVariable(envName);
+                if (string.IsNullOrEmpty(bearerToken))
+                {
+                    stderr.WriteLine($"error: environment variable '{envName}' for --token is unset or empty.");
+                    return 2;
+                }
+            }
+            else
+            {
+                bearerToken = tokenSpec;
+            }
+        }
+
+        var isAttached = !string.IsNullOrWhiteSpace(attachUrl);
         var effectiveCwd = string.IsNullOrWhiteSpace(cwd)
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(cwd);
-        if (!Directory.Exists(effectiveCwd))
+        if (!isAttached && !Directory.Exists(effectiveCwd))
         {
             stderr.WriteLine($"error: working directory does not exist: {effectiveCwd}");
             return 2;
@@ -238,67 +293,85 @@ public static class RunCommand
         {
             "allow-all" => RuntimePermissionMode.AllowAll,
             "deny-ask" => RuntimePermissionMode.DenyAsk,
-            "interactive" => RuntimePermissionMode.Interactive,
+            "interactive" => isInteractive ? RuntimePermissionMode.Interactive : RuntimePermissionMode.DenyAsk,
             _ => isInteractive ? RuntimePermissionMode.Interactive : RuntimePermissionMode.DenyAsk,
         };
 
-        Func<PendingPermissionDto, CancellationToken, Task<string>>? interactiveHandler = null;
-        if (resolvedPermMode == RuntimePermissionMode.Interactive)
-        {
-            if (!isInteractive)
-            {
-                resolvedPermMode = RuntimePermissionMode.DenyAsk;
-            }
-            else
-            {
-                interactiveHandler = (req, _) =>
-                {
-                    stderr.Write($"\n[permission] {req.Title ?? req.Kind ?? req.ToolCallId} — allow? [y/N/a]: ");
-                    stderr.Flush();
-                    var answer = Console.In.ReadLine()?.Trim().ToLowerInvariant();
-                    var decision = answer switch
-                    {
-                        "y" or "yes" => "allow_once",
-                        "a" or "always" => "allow_always",
-                        _ => "reject_once",
-                    };
-                    return Task.FromResult(decision);
-                };
-            }
-        }
-
         TraceLogger? ownedTrace = null;
         SessionWorkspaceFactory? ownedFactory = null;
-        SessionWorkspaceFactory factory;
-        if (workspaceFactoryOverride is not null)
-        {
-            factory = workspaceFactoryOverride;
-        }
-        else
-        {
-            ownedTrace = new TraceLogger(traceFile, traceStderr);
-            ownedFactory = new SessionWorkspaceFactory(
-                new OrcaAcpDialect(),
-                ownedTrace,
-                new WorkspaceFactoryOptions(
-                    OverlayConfigPath: configPath,
-                    UntrustedProject: untrustedProject,
-                    DisablePersistedApprovals: ephemeral));
-            factory = ownedFactory;
-        }
+        WaitRuntimeHost? ephemeralHost = null;
+        WaitControlServer? ephemeralServer = null;
 
         try
         {
-            await using var host = new WaitRuntimeHost(
-                factory,
-                defaultCwd: effectiveCwd,
-                permissionMode: resolvedPermMode,
-                interactivePermissionHandler: interactiveHandler);
+            string targetUrl;
+            string? targetToken;
+            if (isAttached)
+            {
+                targetUrl = attachUrl!;
+                targetToken = bearerToken;
+            }
+            else
+            {
+                SessionWorkspaceFactory factory;
+                if (workspaceFactoryOverride is not null)
+                {
+                    factory = workspaceFactoryOverride;
+                }
+                else
+                {
+                    ownedTrace = new TraceLogger(traceFile, traceStderr);
+                    ownedFactory = new SessionWorkspaceFactory(
+                        new OrcaAcpDialect(),
+                        ownedTrace,
+                        new WorkspaceFactoryOptions(
+                            OverlayConfigPath: configPath,
+                            UntrustedProject: untrustedProject,
+                            DisablePersistedApprovals: ephemeral));
+                    factory = ownedFactory;
+                }
 
+                // Ephemeral in-process loopback server uses interactive brokerage so permission
+                // decisions travel over the exact same HTTP/SSE flow as --attach mode.
+                var ephemeralToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+                ephemeralHost = new WaitRuntimeHost(
+                    factory,
+                    defaultCwd: effectiveCwd,
+                    permissionMode: RuntimePermissionMode.Interactive);
+                ephemeralServer = new WaitControlServer(
+                    ephemeralHost,
+                    IPAddress.Loopback,
+                    port: 0,
+                    bearerToken: ephemeralToken,
+                    trace: factory.Trace);
+                ephemeralServer.Start();
+
+                targetUrl = ephemeralServer.BaseUrl;
+                targetToken = ephemeralToken;
+            }
+
+            using var client = new WaitControlClient(targetUrl, targetToken);
             using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            string? activeSessionId = null;
+
             ConsoleCancelEventHandler cancelHandler = (_, e) =>
             {
                 e.Cancel = true;
+                var sid = activeSessionId;
+                if (!string.IsNullOrEmpty(sid))
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await client.CancelTurnAsync(sid, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+                    }, CancellationToken.None);
+                }
+
                 try
                 {
                     turnCts.Cancel();
@@ -309,74 +382,100 @@ public static class RunCommand
             };
             Console.CancelKeyPress += cancelHandler;
 
-            using var subscription = host.Events.Subscribe();
-            var wroteText = false;
-            var eventPump = Task.Run(async () =>
-            {
-                await foreach (var evt in subscription.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
-                {
-                    if (format == "jsonl")
-                    {
-                        stdout.WriteLine(JsonSerializer.Serialize(evt, RuntimeJsonContext.Default.RuntimeEvent));
-                        stdout.Flush();
-                    }
-                    else if (format == "text")
-                    {
-                        switch (evt.Type)
-                        {
-                            case "text_delta" when !string.IsNullOrEmpty(evt.Text):
-                                stdout.Write(evt.Text);
-                                stdout.Flush();
-                                wroteText = true;
-                                break;
-                            case "tool_call":
-                                stderr.WriteLine($"[tool] {evt.Title ?? evt.Kind ?? evt.ToolCallId}");
-                                stderr.Flush();
-                                break;
-                            case "tool_call_update" when evt.Status is "failed":
-                                stderr.WriteLine($"[tool failed] {evt.ToolCallId}: {evt.Text}");
-                                stderr.Flush();
-                                break;
-                        }
-                    }
-
-                    if (evt.Type is "turn_completed" or "turn_failed")
-                    {
-                        break;
-                    }
-                }
-            }, CancellationToken.None);
-
             try
             {
                 SessionSnapshotDto snapshot;
                 if (!string.IsNullOrEmpty(sessionId))
                 {
-                    snapshot = await host.LoadSessionAsync(new LoadSessionOptions(sessionId, effectiveCwd), turnCts.Token).ConfigureAwait(false);
+                    snapshot = await client.LoadSessionAsync(
+                        sessionId,
+                        new LoadSessionRequestDto { Cwd = cwd is null ? null : effectiveCwd },
+                        turnCts.Token).ConfigureAwait(false);
                     if (!string.IsNullOrEmpty(mode))
                     {
-                        snapshot = host.SetMode(snapshot.SessionId, mode);
+                        snapshot = await client.SetModeAsync(snapshot.SessionId, mode, turnCts.Token).ConfigureAwait(false);
                     }
 
                     if (!string.IsNullOrEmpty(model))
                     {
-                        snapshot = host.SetModel(snapshot.SessionId, model);
+                        snapshot = await client.SetModelAsync(snapshot.SessionId, model, turnCts.Token).ConfigureAwait(false);
                     }
 
                     if (!string.IsNullOrEmpty(effort))
                     {
-                        snapshot = host.SetEffort(snapshot.SessionId, effort);
+                        snapshot = await client.SetEffortAsync(snapshot.SessionId, effort, turnCts.Token).ConfigureAwait(false);
                     }
                 }
                 else
                 {
-                    snapshot = await host.OpenSessionAsync(
-                        new OpenSessionOptions(effectiveCwd, model, mode, effort),
+                    snapshot = await client.OpenSessionAsync(
+                        new OpenSessionRequestDto
+                        {
+                            Cwd = effectiveCwd,
+                            Model = model,
+                            Mode = mode,
+                            Effort = effort,
+                        },
                         turnCts.Token).ConfigureAwait(false);
                 }
 
-                var response = await host.PromptAsync(snapshot.SessionId, prompt, images: null, turnCts.Token).ConfigureAwait(false);
-                await eventPump.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+                activeSessionId = snapshot.SessionId;
+                var wroteText = false;
+
+                var response = await client.StreamPromptAsync(
+                    snapshot.SessionId,
+                    new PromptRequestDto { Prompt = prompt },
+                    evt =>
+                    {
+                        if (format == "jsonl")
+                        {
+                            stdout.WriteLine(JsonSerializer.Serialize(evt, RuntimeJsonContext.Default.RuntimeEvent));
+                            stdout.Flush();
+                        }
+                        else if (format == "text")
+                        {
+                            switch (evt.Type)
+                            {
+                                case "text_delta" when !string.IsNullOrEmpty(evt.Text):
+                                    stdout.Write(evt.Text);
+                                    stdout.Flush();
+                                    wroteText = true;
+                                    break;
+                                case "tool_call":
+                                    stderr.WriteLine($"[tool] {evt.Title ?? evt.Kind ?? evt.ToolCallId}");
+                                    stderr.Flush();
+                                    break;
+                                case "tool_call_update" when evt.Status is "failed":
+                                    stderr.WriteLine($"[tool failed] {evt.ToolCallId}: {evt.Text}");
+                                    stderr.Flush();
+                                    break;
+                            }
+                        }
+                    },
+                    (permEvt, _) =>
+                    {
+                        if (resolvedPermMode == RuntimePermissionMode.AllowAll)
+                        {
+                            return Task.FromResult("allow_once");
+                        }
+
+                        if (resolvedPermMode == RuntimePermissionMode.DenyAsk || !isInteractive)
+                        {
+                            return Task.FromResult("reject_once");
+                        }
+
+                        stderr.Write($"\n[permission] {permEvt.Title ?? permEvt.Kind ?? permEvt.ToolCallId} — allow? [y/N/a]: ");
+                        stderr.Flush();
+                        var answer = Console.In.ReadLine()?.Trim().ToLowerInvariant();
+                        var decision = answer switch
+                        {
+                            "y" or "yes" => "allow_once",
+                            "a" or "always" => "allow_always",
+                            _ => "reject_once",
+                        };
+                        return Task.FromResult(decision);
+                    },
+                    turnCts.Token).ConfigureAwait(false);
 
                 if (format == "text")
                 {
@@ -401,21 +500,28 @@ public static class RunCommand
                 stderr.WriteLine($"error ({ex.Code}): {ex.Message}");
                 return ex.StatusCode is 400 ? 2 : 1;
             }
+            catch (HttpRequestException ex)
+            {
+                stderr.WriteLine($"error (connection_failed): failed to reach WAIT server '{targetUrl}': {ex.Message}");
+                return 1;
+            }
             finally
             {
                 Console.CancelKeyPress -= cancelHandler;
-                await host.ShutdownAsync(TimeSpan.FromMilliseconds(RuntimeConfig.DefaultShutdownTimeoutMs)).ConfigureAwait(false);
-                try
-                {
-                    await eventPump.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                }
             }
         }
         finally
         {
+            if (ephemeralServer is not null)
+            {
+                await ephemeralServer.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (ephemeralHost is not null)
+            {
+                await ephemeralHost.ShutdownAsync(TimeSpan.FromMilliseconds(RuntimeConfig.DefaultShutdownTimeoutMs)).ConfigureAwait(false);
+            }
+
             ownedFactory?.Dispose();
             ownedTrace?.Dispose();
         }
@@ -445,8 +551,10 @@ public static class RunCommand
         output.WriteLine("  <stdin> | w8 run [options] [<prompt>]");
         output.WriteLine();
         output.WriteLine("Options:");
-        output.WriteLine("  --cwd <dir>                   Working directory (default: current directory)");
-        output.WriteLine("  --config <path>               Overlay config.jsonc path");
+        output.WriteLine("  --attach <url>                Attach to a running 'w8 serve' (or WAIT_SERVER_URL)");
+        output.WriteLine("  --token <value|env:VAR>       Bearer token for --attach (or WAIT_SERVER_TOKEN)");
+        output.WriteLine("  --cwd, --dir <dir>            Working directory (default: current directory)");
+        output.WriteLine("  --config <path>               Overlay config.jsonc path (local ephemeral mode)");
         output.WriteLine("  --session <id>                Resume an existing session");
         output.WriteLine("  --model <id[:variant]>        Select model for this run");
         output.WriteLine("  --effort <level>              Select reasoning effort");

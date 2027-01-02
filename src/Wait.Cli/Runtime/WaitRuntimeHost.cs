@@ -13,7 +13,7 @@ namespace Wait.Cli.Runtime;
 /// or policy-driven permission brokerage, and the broadcast <see cref="RuntimeEventHub"/>.
 /// Used by <c>w8 serve</c> (HTTP/SSE), <c>w8 run</c> (headless CLI), and in-process callers.
 /// </summary>
-public sealed class WaitRuntimeHost : IAsyncDisposable
+public sealed partial class WaitRuntimeHost : IAsyncDisposable
 {
     private readonly SessionWorkspaceFactory _workspaceFactory;
     private readonly string _defaultCwd;
