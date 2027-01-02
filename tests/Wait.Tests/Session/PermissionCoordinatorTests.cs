@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Wait.Cli.Config;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Protocol;
 using Wait.Cli.Session;
 using Wait.Tests.Platform;
@@ -21,8 +21,8 @@ public sealed class PermissionCoordinatorTests
     private static PermissionEngine ShellAskEngine() =>
         Engine(new PermissionRule("shell", "*", PermissionEffect.Ask));
 
-    private static AlwaysAllowStore Store(TempDirectory temp, string workspace, string fileName, Win32AtomicFileStore? fileStore = null) =>
-        new(workspace, Path.Combine(temp.Root, fileName), fileStore ?? new Win32AtomicFileStore(), trace: null);
+    private static AlwaysAllowStore Store(TempDirectory temp, string workspace, string fileName, AtomicFileStore? fileStore = null) =>
+        new(workspace, Path.Combine(temp.Root, fileName), fileStore ?? new AtomicFileStore(), trace: null);
 
     [Fact]
     public async Task AllowAlways_PersistsAcrossCoordinators_ForWorkspace()
@@ -31,7 +31,7 @@ public sealed class PermissionCoordinatorTests
         var workspace = Path.Combine(temp.Root, "project");
         Directory.CreateDirectory(workspace);
         var storePath = Path.Combine(temp.Root, "user", "always-allow.json");
-        var fileStore = new Win32AtomicFileStore();
+        var fileStore = new AtomicFileStore();
         var first = new PermissionCoordinator(
             ShellAskEngine(),
             new AlwaysAllowStore(workspace, storePath, fileStore, trace: null));
@@ -78,7 +78,7 @@ public sealed class PermissionCoordinatorTests
         Directory.CreateDirectory(Path.Combine(workspaceA, ".wait"));
         Directory.CreateDirectory(workspaceB);
         var storePath = Path.Combine(temp.Root, "user", "always-allow.json");
-        var fileStore = new Win32AtomicFileStore();
+        var fileStore = new AtomicFileStore();
 
         // A repository-provided legacy grant must not authorize anything.
         File.WriteAllText(
@@ -135,7 +135,7 @@ public sealed class PermissionCoordinatorTests
         var storePath = Path.Combine(temp.Root, "always-allow.json");
         var first = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var denied = await first.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
             (_, _) => Select("reject_always"), CancellationToken.None);
@@ -144,7 +144,7 @@ public sealed class PermissionCoordinatorTests
 
         var second = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var asked = false;
         var outcome = await second.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
@@ -169,7 +169,7 @@ public sealed class PermissionCoordinatorTests
         var ruleAllow = Engine(new PermissionRule("shell", "*", PermissionEffect.Allow));
         var first = new PermissionCoordinator(
             ruleAllow,
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
 
         var outcome = await first.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
@@ -189,7 +189,7 @@ public sealed class PermissionCoordinatorTests
         // New session: ask mode must prompt again.
         var second = new PermissionCoordinator(
             ruleAllow,
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var asked = false;
         var next = await second.AuthorizeAsync(
             "shell", "echo three", "shell", ToolCall(),
@@ -214,7 +214,7 @@ public sealed class PermissionCoordinatorTests
 
         var fullMode = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         await fullMode.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
             (_, _) => Select("allow_always"), CancellationToken.None);
@@ -236,7 +236,7 @@ public sealed class PermissionCoordinatorTests
 
         var askMode = new PermissionCoordinator(
             Engine(new PermissionRule("shell", "*", PermissionEffect.Allow)),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var asked = false;
         var outcome = await askMode.AuthorizeAsync(
             "shell", "echo two", "shell", ToolCall(),
@@ -258,7 +258,7 @@ public sealed class PermissionCoordinatorTests
         var workspace = Path.Combine(temp.Root, "project");
         Directory.CreateDirectory(workspace);
         var storePath = Path.Combine(temp.Root, "always-allow.json");
-        var fileStore = new Win32AtomicFileStore();
+        var fileStore = new AtomicFileStore();
         var first = new PermissionCoordinator(
             ShellAskEngine(),
             new AlwaysAllowStore(workspace, storePath, fileStore, trace: null));
@@ -293,7 +293,7 @@ public sealed class PermissionCoordinatorTests
 
         var coordinator = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var outcome = await coordinator.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
             (_, _) => Select("allow_always"), CancellationToken.None);
@@ -303,7 +303,7 @@ public sealed class PermissionCoordinatorTests
         Assert.Single(doc.RootElement.GetProperty("entries").EnumerateArray());
         var reloaded = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         Assert.Equal(PermissionOutcomeKind.Allow, await reloaded.AuthorizeAsync(
             "shell", "echo two", "shell", ToolCall(),
             (_, _) => throw new InvalidOperationException("Persisted allow should not ask the host."),
@@ -325,7 +325,7 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(
                 workspace,
                 Path.Combine(blocker, "always-allow.json"),
-                new Win32AtomicFileStore(),
+                new AtomicFileStore(),
                 trace: null));
         var outcome = await coordinator.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
@@ -344,7 +344,7 @@ public sealed class PermissionCoordinatorTests
 
         var fullMode = new PermissionCoordinator(
             ShellAskEngine(),
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         await fullMode.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
             (_, _) => Select("allow_always"), CancellationToken.None);
@@ -360,7 +360,7 @@ public sealed class PermissionCoordinatorTests
             policies);
         var coordinator = new PermissionCoordinator(
             engine,
-            new AlwaysAllowStore(workspace, storePath, new Win32AtomicFileStore(), trace: null));
+            new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
 
         // Saved approval does not override a policy deny; echo is explicitly re-allowed by policy,
         // then falls back to the permission rule (allow).

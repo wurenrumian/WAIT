@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using Wait.Cli.Config;
+using Wait.Cli.Platform;
 using Wait.Cli.Platform.Windows;
 using Xunit;
 
@@ -22,6 +23,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_EchoReturnsZeroAndStdout()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
         var lines = new List<string>();
@@ -39,6 +41,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_TimeoutKillsProcessAndReturnsPromptly()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
         var stopwatch = Stopwatch.StartNew();
@@ -54,6 +57,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_CancellationKillsProcess()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
         using var cts = new CancellationTokenSource();
@@ -71,6 +75,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_PreCancelledTokenReturnsImmediately()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
         using var cts = new CancellationTokenSource();
@@ -85,6 +90,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_CancellationKillsGrandchildTree()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = AutoPlan();
         using var temp = new TempDirectory("w8-tree-");
@@ -188,6 +194,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task StartProcess_StreamsOutputAndKillTerminates()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
 
@@ -211,6 +218,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task ChildProcess_DisposeAsync_KillsImmediatelyWithoutWaitingTwoSeconds()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
 
@@ -235,6 +243,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_DoesNotConsumeParentStdin()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var plan = ShellResolver.Resolve(new ShellConfig { Kind = "powershell" });
 
@@ -256,6 +265,7 @@ public sealed class Win32JobProcessRunnerTests
     [Fact]
     public async Task RunShellAsync_TimeoutDuringHeavyOutput_NoBuilderCorruption()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var runner = new Win32JobProcessRunner();
         var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
         var plan = new ShellPlan("cmd", cmd, ["/d", "/s", "/c"], 1000);

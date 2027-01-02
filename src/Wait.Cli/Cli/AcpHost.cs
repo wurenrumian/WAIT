@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;
@@ -68,10 +68,10 @@ public static class AcpHost
                 else
                 {
                     var startCwd = Directory.GetCurrentDirectory();
-                    var processRunner = new Win32JobProcessRunner();
-                    var fileStore = new Win32AtomicFileStore();
-                    var imageCodec = new Win32WicImageCodec();
-                    var searchEngine = new ManagedSearchEngine();
+                    var processRunner = PlatformServices.CreateProcessRunner();
+                    var fileStore = PlatformServices.CreateAtomicFileStore();
+                    var imageCodec = PlatformServices.CreateImageCodec();
+                    var searchEngine = PlatformServices.CreateSearchEngine();
                     var sharedRouter = new ModelRouter();
                     router = sharedRouter;
 

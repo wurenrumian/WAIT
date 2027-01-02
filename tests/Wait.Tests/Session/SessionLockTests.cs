@@ -3,7 +3,6 @@ using System.Globalization;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
 using Wait.Cli.Platform;
-using Wait.Cli.Platform.Windows;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;

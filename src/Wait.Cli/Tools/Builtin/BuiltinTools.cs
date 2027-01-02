@@ -1,6 +1,5 @@
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
-using Wait.Cli.Platform.Windows;
 
 namespace Wait.Cli.Tools.Builtin;
 

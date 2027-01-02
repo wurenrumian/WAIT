@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Wait.Cli.Config;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.Builtin;
 using Wait.Tests.Platform;
@@ -33,10 +33,10 @@ internal sealed class ToolHarness : IDisposable
         BuiltinTools.RegisterAll(
             Registry,
             Config,
-            new Win32JobProcessRunner(),
-            new Win32AtomicFileStore(),
-            new Win32WicImageCodec(),
-            new ManagedSearchEngine());
+            PlatformServices.CreateProcessRunner(),
+            PlatformServices.CreateAtomicFileStore(),
+            PlatformServices.CreateImageCodec(),
+            PlatformServices.CreateSearchEngine());
     }
 
     public string PathInCwd(string relative) =>

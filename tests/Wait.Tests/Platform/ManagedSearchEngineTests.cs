@@ -1,5 +1,5 @@
 using System.Text;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Xunit;
 
 namespace Wait.Tests.Platform;

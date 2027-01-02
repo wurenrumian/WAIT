@@ -14,7 +14,7 @@ public sealed class ShellToolTests
         var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
         return plan.Kind switch
         {
-            "git-bash" => "sleep 10",
+            "git-bash" or "bash" or "zsh" or "sh" => "sleep 10",
             "pwsh" or "powershell" => "Start-Sleep -Seconds 10",
             _ => "ping -n 20 127.0.0.1 >nul",
         };
@@ -25,7 +25,7 @@ public sealed class ShellToolTests
         var plan = Wait.Cli.Tools.Builtin.BuiltinTools.ResolveShell(new WaitConfig { Shell = new ShellConfig { Kind = "auto" } });
         return plan.Kind switch
         {
-            "git-bash" => "pwd",
+            "git-bash" or "bash" or "zsh" or "sh" => "pwd",
             "pwsh" or "powershell" => "(Get-Location).Path",
             _ => "cd",
         };

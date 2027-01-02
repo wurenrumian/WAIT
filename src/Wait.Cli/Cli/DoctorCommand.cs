@@ -1,6 +1,6 @@
 using System.Net;
 using Wait.Cli.Config;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 
 namespace Wait.Cli.Cli;
 

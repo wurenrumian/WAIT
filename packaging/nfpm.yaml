@@ -1,0 +1,34 @@
+# nFPM packaging manifest for WAIT (w8) — produces both .deb and .rpm from a single definition.
+# Required environment variables:
+#   WAIT_VERSION      SemVer without leading 'v' (e.g. 0.1.0)
+#   WAIT_ARCH         Target architecture: amd64 or arm64
+#   WAIT_BINARY_PATH  Path to published Linux NativeAOT `w8` binary
+
+name: wait
+arch: ${WAIT_ARCH}
+platform: linux
+version: ${WAIT_VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: "wurenrumian <https://github.com/wurenrumian/WAIT>"
+description: |
+  WAIT (w8) — pure ACP agent runtime.
+  Lightweight NativeAOT agent runtime with OpenCode-compatible config,
+  multi-provider streaming, MCP client, Jint code-mode, and layered context management.
+vendor: WAIT
+homepage: https://github.com/wurenrumian/WAIT
+license: MIT
+
+depends:
+  - ca-certificates
+
+contents:
+  - src: ${WAIT_BINARY_PATH}
+    dst: /usr/bin/w8
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/licenses/wait/LICENSE
+    file_info:
+      mode: 0644

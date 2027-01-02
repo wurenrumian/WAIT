@@ -12,6 +12,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void GetDimensions_ReadsPngHeaderDimensions()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateRgb(2000, 1200);
 
@@ -24,6 +25,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void ResizeToFit_DownscalesLargePngToMaxDimension_AndEncodesJpeg()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateRgb(2000, 1200);
 
@@ -42,6 +44,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void ResizeToFit_DoesNotUpscaleSmallPng()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateRgb(10, 8);
 
@@ -55,6 +58,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void ResizeToFit_ShrinksUntilUnderMaxBytes()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateNoise(400, 400);
         const int maxBytes = 40000;
@@ -72,6 +76,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void ResizeToFit_SingleQualitySuccess_DecodesAndScalesOnce()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateRgb(2000, 1200);
 
@@ -86,6 +91,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void ResizeToFit_QualityRetries_ReuseScaledBuffer()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var png = PngTestImage.CreateNoise(400, 400);
 
@@ -103,6 +109,7 @@ public sealed class Win32WicImageCodecTests
     [Fact]
     public void InvalidData_Throws()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var codec = new Win32WicImageCodec();
         var garbage = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
 

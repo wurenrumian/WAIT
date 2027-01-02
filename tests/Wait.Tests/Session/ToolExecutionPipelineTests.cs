@@ -319,7 +319,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
     public async Task ExecuteAsync_FileChangedWhileApprovalPending_ReturnsFileChangedAndKeepsExternalContent()
     {
         var registry = new ToolRegistry();
-        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.Windows.Win32AtomicFileStore()));
+        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.AtomicFileStore()));
         var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
         var host = new TestHost();
         var path = Path.Combine(_tempRoot, "planned.txt");
@@ -358,7 +358,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
     public async Task ExecuteAsync_PlannedEditCancelledAtApproval_DoesNotWrite()
     {
         var registry = new ToolRegistry();
-        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.Windows.Win32AtomicFileStore()));
+        registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.AtomicFileStore()));
         var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
         var host = new TestHost { PermissionOutcome = PermissionOutcomeKind.Cancelled };
         var path = Path.Combine(_tempRoot, "cancelled-plan.txt");

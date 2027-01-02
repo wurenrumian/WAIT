@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Wait.Cli.Config;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;
@@ -79,7 +79,7 @@ public sealed class SessionSelectorTests : IDisposable
         });
         CreateSession("s-other", store => store.AppendUserMessage("other session body"));
 
-        var tool = new ReadTool(_config, new Win32WicImageCodec(), SessionsRoot);
+        var tool = new ReadTool(_config, PlatformServices.CreateImageCodec(), SessionsRoot);
         var current = await tool.ExecuteAsync(
             Invocation("s-current", Args("""{"path":"wait://session/current"}""")),
             CancellationToken.None);
@@ -132,7 +132,7 @@ public sealed class SessionSelectorTests : IDisposable
         }
 
         // No explicit session root: root is derived from <root>/<cwd-dir>/logs.
-        var tool = new ReadTool(_config, new Win32WicImageCodec());
+        var tool = new ReadTool(_config, PlatformServices.CreateImageCodec());
         var result = await tool.ExecuteAsync(
             Invocation("s-logs", Args("""{"path":"wait://session/s-logs"}"""), logsDirectory),
             CancellationToken.None);
@@ -145,7 +145,7 @@ public sealed class SessionSelectorTests : IDisposable
     [Fact]
     public void Read_WaitUri_PermissionMetadataKeepsRawUri()
     {
-        var tool = new ReadTool(_config, new Win32WicImageCodec(), SessionsRoot);
+        var tool = new ReadTool(_config, PlatformServices.CreateImageCodec(), SessionsRoot);
         Assert.Equal("read", tool.PermissionAction);
         Assert.Equal("wait://session/current", tool.PermissionResource(Args("""{"path":"wait://session/current"}"""), Cwd));
         Assert.Equal("wait://session/abc-123", tool.PermissionResource(Args("""{"path":"wait://session/abc-123"}"""), Cwd));

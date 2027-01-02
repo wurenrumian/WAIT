@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Providers;
 using Wait.Cli.Protocol;
 using Wait.Cli.Session;
@@ -308,24 +308,21 @@ public sealed class GracefulShutdownTests
     [Fact]
     public async Task McpStdioChild_IsKilledWhenClientDisposed()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var temp = Path.Combine(Path.GetTempPath(), "w8-mcp-child-" + Guid.NewGuid().ToString("N")[..10]);
         Directory.CreateDirectory(temp);
         var pidFile = Path.Combine(temp, "child.pid");
-        var script = $"$PID | Set-Content -LiteralPath '{pidFile}'; Start-Sleep -Seconds 30";
-        var runner = new Win32JobProcessRunner();
+        var runner = PlatformServices.CreateProcessRunner();
         var trace = new TraceLogger(null);
         try
         {
+            string[] args = OperatingSystem.IsWindows()
+                ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $"$PID | Set-Content -LiteralPath '{pidFile}'; Start-Sleep -Seconds 30"]
+                : ["/bin/sh", "-c", $"echo $$ > '{pidFile}'; sleep 30"];
             var spec = new McpServerSpec(
                 "child-check",
                 IsRemote: false,
                 Url: null,
-                Args: ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                Args: args,
                 Environment: new Dictionary<string, string>(),
                 Headers: new Dictionary<string, string>(),
                 TimeoutMs: 5000);
@@ -599,10 +596,10 @@ public sealed class GracefulShutdownTests
                 OverlayPath: configPath,
                 OmpAgentDir: agentDir,
                 Env: new Dictionary<string, string>()));
-            var processRunner = new Win32JobProcessRunner();
-            var fileStore = new Win32AtomicFileStore();
-            var imageCodec = new Win32WicImageCodec();
-            var searchEngine = new ManagedSearchEngine();
+            var processRunner = PlatformServices.CreateProcessRunner();
+            var fileStore = PlatformServices.CreateAtomicFileStore();
+            var imageCodec = PlatformServices.CreateImageCodec();
+            var searchEngine = PlatformServices.CreateSearchEngine();
             var registry = new ToolRegistry();
             BuiltinTools.RegisterAll(registry, result.Config, processRunner, fileStore, imageCodec, searchEngine);
 

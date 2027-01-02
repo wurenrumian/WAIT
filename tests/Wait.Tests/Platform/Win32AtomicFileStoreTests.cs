@@ -1,5 +1,5 @@
 using System.Text;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Xunit;
 
 namespace Wait.Tests.Platform;
@@ -10,7 +10,7 @@ public sealed class Win32AtomicFileStoreTests
     public void WriteAllText_CreatesNestedDirectories_NoBom_AndOverwrites()
     {
         using var temp = new TempDirectory();
-        var store = new Win32AtomicFileStore();
+        var store = new AtomicFileStore();
         var path = temp.Combine("a", "b", "nested.txt");
 
         store.WriteAllText(path, "first");
@@ -32,7 +32,7 @@ public sealed class Win32AtomicFileStoreTests
     public void WriteAllBytes_WritesExactBytes()
     {
         using var temp = new TempDirectory();
-        var store = new Win32AtomicFileStore();
+        var store = new AtomicFileStore();
         var path = temp.Combine("bytes.bin");
         var payload = new byte[] { 0, 1, 2, 255, 254 };
 
@@ -45,7 +45,7 @@ public sealed class Win32AtomicFileStoreTests
     public void ReadAllTextOrNull_ReturnsNullWhenMissing()
     {
         using var temp = new TempDirectory();
-        var store = new Win32AtomicFileStore();
+        var store = new AtomicFileStore();
         Assert.Null(store.ReadAllTextOrNull(temp.Combine("missing.txt")));
     }
 
@@ -53,7 +53,7 @@ public sealed class Win32AtomicFileStoreTests
     public async Task ConcurrentWrites_LeaveCompleteContent()
     {
         using var temp = new TempDirectory();
-        var store = new Win32AtomicFileStore();
+        var store = new AtomicFileStore();
         var path = temp.Combine("concurrent.txt");
         var contents = Enumerable.Range(0, 8)
             .Select(i => new string((char)('a' + i), 4096) + i)

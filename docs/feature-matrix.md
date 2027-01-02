@@ -125,9 +125,9 @@ tags: [feature-matrix, roadmap]
 | NativeAOT win-x64 单文件发布（`out/win-x64/w8.exe`） | ✅ | 仅 Jint 内部 5 条 IL 告警（白名单），Wait.Cli 自身 0 告警；`models.<id>.vision`/`toolCall` 能力进入请求组装（vision=false 只投影发送视图不改存储；toolCall=false 不发 tools schema 并重建缓存） | T-0019 |
 | 内存基准四场景（idle/text/images/codemode，预算 40/200/120/30 MB） | ✅ | EXP-0001 实测全过 | T-0015 |
 | Win32 原语（Job Object 进程树、原子写、WIC 缩放、ManagedSearchEngine） | ✅ | `[DllImport]` + COM vtable；AOT 通过；ManagedSearchEngine `glob`/`grep` 改为按 ordinal 全路径有序的惰性 min-heap 枚举（小 `maxResults` 早停，保持忽略规则/二进制跳过/上下文行/顺序）；`SessionStore.OpenPath` 压缩重载一致性回归（标题/模型/effort/边界与管理员完整读取一致；压缩前历史峰值待先测量再优化） | T-0007/后续 |
-| 跨平台（Unix setsid/killpg/rename/图片编解码、X11/Wayland 无关） | ⬜ | v1 | T-0016 |
+| 跨平台原语与打包（Windows `.exe` setup + zip / Linux `.deb` + `.rpm` / macOS Apple Silicon `osx-arm64`） | ✅ | `PlatformServices` 工厂；Unix `PosixProcessRunner`（`posix_spawnp` + `POSIX_SPAWN_SETPGROUP` + `kill(-pgid)`）、`MacImageIoCodec`（ImageIO/CoreGraphics）、`StbImageCodec`（Linux 纯托管零 `.so` 依赖）、Unix `ShellResolver`（POSIX `$SHELL`→`bash`→`zsh`→`/bin/sh`）、`scripts/verify.sh`、Inno Setup `packaging/windows/wait.iss`、`packaging/nfpm.yaml`、三平台 CI + `release.yml`（AlmaLinux 9 glibc 2.34 基线容器） | T-0016 |
 | 按需 C++ 核心（C ABI，仅当基准超标） | ⬜ | 条件触发 | T-0008 |
-| `LICENSE` 定稿 | ⬜ | 待用户决定许可证 | T-0019 |
+| `LICENSE` 定稿 | ✅ | MIT（根 `LICENSE` + 插件 `package.json`/README 同步） | T-0019 |
 
 ## 8. 来源与任务索引
 

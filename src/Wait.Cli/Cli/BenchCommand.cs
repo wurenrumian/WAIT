@@ -5,7 +5,6 @@ using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Context;
 using Wait.Cli.Platform;
-using Wait.Cli.Platform.Windows;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;
@@ -487,7 +486,7 @@ public static class BenchCommand
                     pngPaths[i] = path;
                 }
 
-                var codec = new Win32WicImageCodec();
+                var codec = PlatformServices.CreateImageCodec();
                 var imageOptions = new ImagesConfig();
                 var pipeline = new ImagePipeline(imageOptions, codec);
 

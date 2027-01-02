@@ -26,9 +26,12 @@
 
 边界规则：若引入 C++ 核心库，只暴露纯 C ABI（UTF-8 `char*` + 长度 + 回调表），不跨层传协议对象；输出走回调/句柄流式回传；C++ 线程回调 C# 经 pinned delegate/GCHandle；每平台按 RID 打包。NativeAOT 不支持 C++/CLI，只走纯 C ABI + `LibraryImport`。
 
-## C# 直调 Win32 vs 独立 C++ 核心的取舍
+## C# 直调原生 API vs 独立 C++ 核心的取舍
 
-- v0（M0–M2）**先用纯 C# 10 NativeAOT + 直接 Win32 `LibraryImport`** 实现 Job Object 进程树管理、原子文件替换、WIC 图片解码缩放（避开 ImageSharp 的 Split License）以及 `SearchValues` / `[GeneratedRegex]` grep，省去早期 MSBuild + CMake + PCRE2 跨工具链磨合成本。
+- 全平台采用纯 C# (.NET 10 NativeAOT) + 按 OS 选择的原生/托管原语（`PlatformServices` 工厂，利用 `OperatingSystem.IsWindows()/IsMacOS()` 编译期裁剪，每个 RID 只保留自身后端）：
+  - **进程树 (`IProcessRunner`)**：Windows 走 Win32 Job Object（`Win32JobProcessRunner`）；Linux/macOS 走 `posix_spawnp` + `POSIX_SPAWN_SETPGROUP` 独立进程组 + `kill(-pgid, SIGTERM/SIGKILL)`（`PosixProcessRunner`）。
+  - **图片编解码 (`IImageCodec`)**：Windows 走 WIC（`Win32WicImageCodec`）；macOS 走原生 `ImageIO` + `CoreGraphics`（`MacImageIoCodec`，零外部依赖）；Linux 走纯托管 `StbImageSharp` + `StbImageWriteSharp` + 区域均值缩放（`StbImageCodec`，零 `.so` 依赖）。
+  - **原子写 (`IAtomicFileStore`)** 与 **搜索 (`ISearchEngine`)**：`AtomicFileStore`（Windows 带共享冲突重试，Unix 底层即原子 `rename(2)`）与 `ManagedSearchEngine`（跨平台纯托管）。
 - 关键热点统一抽象在 `IProcessRunner`、`ISearchEngine`、`IImageCodec` 接口后；跑完四场景内存/性能基准后，**仅把实测不达标的热点下沉到 C++**（或未来接 ConPTY 时启用）。
 - 协议、JSON/YAML、HTTP、策略、编排一律留在 C#。
 
@@ -43,8 +46,10 @@
 
 ## Shell 策略
 
-- `shell: "auto"` 默认（Windows）：`pwsh`（PATH 中或 `%ProgramFiles%\PowerShell\7\pwsh.exe`）→ Git Bash（固定探测 3 个 Git 路径，`bash --version` 含 `msys`/`cygwin`，排除 `System32\bash.exe` WSL 启动器；设 `MSYS_NO_PATHCONV=1`、`MSYS2_ARG_CONV_EXCL=*`）→ `powershell.exe`（PATH 中或 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`）→ `cmd`（ComSpec）。Linux/macOS `DetectAutoShell` 返回 `/bin/sh -c`（v0 `Resolve` 仍仅支持 Windows）。
-- 显式配置可指定 `cmd` / `powershell` / `pwsh` / `git-bash` / 绝对路径（`git-bash` 用同一套 3 路径探测，找不到报错要求设 `shell.path`）。
+- `shell: "auto"` 默认：
+  - **Windows**：`pwsh`（PATH 中或 `%ProgramFiles%\PowerShell\7\pwsh.exe`）→ Git Bash（固定探测 3 个 Git 路径，`bash --version` 含 `msys`/`cygwin`，排除 `System32\bash.exe` WSL 启动器；设 `MSYS_NO_PATHCONV=1`、`MSYS2_ARG_CONV_EXCL=*`）→ `powershell.exe`（PATH 中或 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`）→ `cmd`（ComSpec）。
+  - **Linux / macOS**：优先采用 POSIX 兼容的 `$SHELL`（`bash`/`zsh`/`sh`，自动跳过 `fish`/`csh` 等非 POSIX 交互 shell 以免命令语法炸裂），否则依次回落 `bash` → `zsh` → `/bin/sh`（`-c`）。
+- 显式配置可指定 Windows 的 `cmd` / `powershell` / `pwsh` / `git-bash`、Unix 的 `bash` / `zsh` / `sh` / `pwsh` 或任意绝对路径（`git-bash` 用同一套 3 路径探测，找不到报错要求设 `shell.path`）。
 - shell 权限规则对复合命令按段求值（见 [config-spec](./config-spec.md) 匹配算法）：在引号外切 `&&` `||` `;` `|` `&` 换行与括号，命令替换 `$(...)`/`@(...)`/`<(...)`/`>(...)`/反引号内的命令也单独求值；取最严（deny > ask > allow），allow 规则不能跨控制运算符整串放行；前导 `NAME=value` 赋值对 deny/ask 规则可见，但不会放宽 allow；无法可靠切分（未闭合引号/替换等）则降级 `Ask`。
 - 工具名 `shell`（不叫 bash）；system prompt 里声明当前 shell 种类，模型按对应语法写命令。
 - 无 PTY：管道执行一次性命令；PTY 留作以后需要交互式工具时再评估（C++ 核心接 ConPTY）。

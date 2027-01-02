@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Dialect;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;
@@ -138,10 +138,10 @@ public sealed class CodeModeSessionTests
                 Env: new Dictionary<string, string>()));
 
             var dialect = new OrcaAcpDialect();
-            var processRunner = new Win32JobProcessRunner();
-            var fileStore = new Win32AtomicFileStore();
-            var imageCodec = new Win32WicImageCodec();
-            var searchEngine = new ManagedSearchEngine();
+            var processRunner = PlatformServices.CreateProcessRunner();
+            var fileStore = PlatformServices.CreateAtomicFileStore();
+            var imageCodec = PlatformServices.CreateImageCodec();
+            var searchEngine = PlatformServices.CreateSearchEngine();
             var registry = new ToolRegistry();
             BuiltinTools.RegisterAll(registry, result.Config, processRunner, fileStore, imageCodec, searchEngine);
             var shell = ShellResolver.Resolve(result.Config.Shell ?? new ShellConfig());

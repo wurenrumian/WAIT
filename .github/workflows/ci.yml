@@ -7,6 +7,7 @@ on:
 
 jobs:
   windows:
+    name: Windows (win-x64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,10 +18,76 @@ jobs:
       - name: Verify (tests + NativeAOT publish + smoke)
         shell: pwsh
         run: ./scripts/verify.ps1
+      - name: Build Windows Setup (.exe) + portable zip
+        shell: pwsh
+        run: ./scripts/build-win-setup.ps1 -Version 1.0.0 -BinaryPath out/verify/win-x64/w8.exe -OutputDir out/release
       - name: Plugin tests
         run: node --test integrations/magpie-agent-wait/tests/agent.test.mjs
-      - name: Upload w8.exe
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: wait-win-x64
-          path: out/verify/win-x64/w8.exe
+          path: |
+            out/verify/win-x64/w8.exe
+            out/release/w8-setup-v1.0.0-win-x64.exe
+            out/release/w8-v1.0.0-win-x64.zip
+
+  linux:
+    name: Linux (linux-x64, .deb + .rpm)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NativeAOT & packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang zlib1g-dev rpm
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify (tests + NativeAOT publish + smoke)
+        run: |
+          chmod +x scripts/verify.sh
+          ./scripts/verify.sh linux-x64
+      - name: Install nFPM and build .deb + .rpm
+        env:
+          NFPM_VERSION: 2.41.2
+          WAIT_VERSION: 1.0.0
+          WAIT_ARCH: amd64
+          WAIT_BINARY_PATH: out/verify/linux-x64/w8
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" | tar -xz -C /tmp nfpm
+          mkdir -p out/release
+          /tmp/nfpm package --config packaging/nfpm.yaml --packager deb --target "out/release/wait_${WAIT_VERSION}_amd64.deb"
+          /tmp/nfpm package --config packaging/nfpm.yaml --packager rpm --target "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
+          dpkg-deb --info "out/release/wait_${WAIT_VERSION}_amd64.deb"
+          dpkg-deb --contents "out/release/wait_${WAIT_VERSION}_amd64.deb"
+          rpm -qpi "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
+          rpm -qpl "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wait-linux-x64
+          path: |
+            out/verify/linux-x64/w8
+            out/release/wait_1.0.0_amd64.deb
+            out/release/wait-1.0.0-1.x86_64.rpm
+
+  macos:
+    name: macOS Apple Silicon (osx-arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify (tests + NativeAOT publish + codesign + smoke)
+        run: |
+          chmod +x scripts/verify.sh
+          ./scripts/verify.sh osx-arm64
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wait-osx-arm64
+          path: out/verify/osx-arm64/w8

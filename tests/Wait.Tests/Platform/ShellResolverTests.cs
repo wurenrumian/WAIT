@@ -1,6 +1,6 @@
 using Wait.Cli.Cli;
 using Wait.Cli.Config;
-using Wait.Cli.Platform.Windows;
+using Wait.Cli.Platform;
 using Xunit;
 
 namespace Wait.Tests.Platform;
@@ -10,6 +10,7 @@ public sealed class ShellResolverTests
     [Fact]
     public void Resolve_Cmd_UsesDefaultsAndComspec()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var plan = ShellResolver.Resolve(new ShellConfig { Kind = "cmd", TimeoutMs = 5000 });
 
         Assert.Equal("cmd", plan.Kind);
@@ -21,6 +22,7 @@ public sealed class ShellResolverTests
     [Fact]
     public void Resolve_Cmd_HonorsExplicitPathAndArgs()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var plan = ShellResolver.Resolve(new ShellConfig
         {
             Kind = "cmd",
@@ -37,6 +39,7 @@ public sealed class ShellResolverTests
     [Fact]
     public void Resolve_PowerShellAndPwsh()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var ps = ShellResolver.Resolve(new ShellConfig { Kind = "powershell" });
         Assert.Equal("powershell", ps.Kind);
         Assert.Equal("powershell.exe", ps.FileName);
@@ -88,6 +91,7 @@ public sealed class ShellResolverTests
     [Fact]
     public void Resolve_GitBash_SetsMsysEnvironment()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var plan = ShellResolver.Resolve(new ShellConfig { Kind = "git-bash", Path = @"C:\fake\bash.exe" });
 
         Assert.Equal("git-bash", plan.Kind);
@@ -105,7 +109,14 @@ public sealed class ShellResolverTests
 
         Assert.Equal(detectedKind, plan.Kind);
         Assert.Equal(detectedPath, plan.FileName);
-        Assert.Contains(plan.Kind, new[] { "pwsh", "git-bash", "powershell", "cmd" });
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains(plan.Kind, new[] { "pwsh", "git-bash", "powershell", "cmd" });
+        }
+        else
+        {
+            Assert.Contains(plan.Kind, new[] { "bash", "zsh", "sh", "pwsh" });
+        }
     }
 
     [Fact]
@@ -313,5 +324,52 @@ public sealed class ShellResolverTests
         {
             Assert.False(ShellResolver.IsMsysGitBash(cmd));
         }
+    }
+
+    [Fact]
+    public void DetectAutoShellUnixCore_PrefersPosixEnvShell_SkipsFish_FallsBackToBashZshSh()
+    {
+        var existing = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "/bin/zsh",
+            "/bin/bash",
+            "/usr/bin/fish",
+        };
+
+        var fromZshEnv = ShellResolver.DetectAutoShellUnixCore(["/usr/bin"], "/bin/zsh", existing.Contains);
+        Assert.Equal(("zsh", "/bin/zsh"), fromZshEnv);
+
+        // Non-POSIX interactive shell like fish should be skipped for LLM shell compatibility.
+        var fromFishEnv = ShellResolver.DetectAutoShellUnixCore(["/usr/bin"], "/usr/bin/fish", existing.Contains);
+        Assert.Equal(("bash", "/bin/bash"), fromFishEnv);
+
+        var onlyZsh = new HashSet<string>(StringComparer.Ordinal) { "/bin/zsh" };
+        var fallbackZsh = ShellResolver.DetectAutoShellUnixCore([], null, onlyZsh.Contains);
+        Assert.Equal(("zsh", "/bin/zsh"), fallbackZsh);
+
+        var fallbackSh = ShellResolver.DetectAutoShellUnixCore([], null, static _ => false);
+        Assert.Equal(("sh", "/bin/sh"), fallbackSh);
+    }
+
+    [Fact]
+    public void Resolve_Unix_SupportsBashZshShAndCustom()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var sh = ShellResolver.Resolve(new ShellConfig { Kind = "sh", TimeoutMs = 4321 });
+        Assert.Equal("sh", sh.Kind);
+        Assert.Equal("/bin/sh", sh.FileName);
+        Assert.Equal(new[] { "-c" }, sh.PrefixArgs);
+        Assert.Equal(4321, sh.TimeoutMs);
+
+        var bash = ShellResolver.Resolve(new ShellConfig { Kind = "bash", Path = "/custom/bash" });
+        Assert.Equal("bash", bash.Kind);
+        Assert.Equal("/custom/bash", bash.FileName);
+        Assert.Equal(new[] { "-c" }, bash.PrefixArgs);
+
+        var custom = ShellResolver.Resolve(new ShellConfig { Kind = "/usr/bin/fish" });
+        Assert.Equal("custom", custom.Kind);
+        Assert.Equal("/usr/bin/fish", custom.FileName);
+        Assert.Equal(new[] { "-c" }, custom.PrefixArgs);
     }
 }

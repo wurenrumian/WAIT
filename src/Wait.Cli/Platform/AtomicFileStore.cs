@@ -1,12 +1,13 @@
 using System.Text;
 
-namespace Wait.Cli.Platform.Windows;
+namespace Wait.Cli.Platform;
 
 /// <summary>
 /// Atomic file replacement: write a unique temp file in the target directory, flush it, then
-/// atomically move it over the destination.
+/// atomically move it over the destination (<c>rename(2)</c> on Unix, replace-move with transient
+/// share-conflict retry on Windows).
 /// </summary>
-public sealed class Win32AtomicFileStore : IAtomicFileStore
+public sealed class AtomicFileStore : IAtomicFileStore
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -118,9 +119,9 @@ public sealed class Win32AtomicFileStore : IAtomicFileStore
                 File.Move(tempPath, destinationPath, overwrite: true);
                 return;
             }
-            catch (Exception ex) when (IsTransientShareConflict(ex) && attempt < maxAttempts)
+            catch (Exception ex) when (OperatingSystem.IsWindows() && IsTransientShareConflict(ex) && attempt < maxAttempts)
             {
-                // A concurrent writer may briefly hold the destination; retry only real sharing conflicts.
+                // A concurrent writer may briefly hold the destination; retry only real sharing conflicts on Windows.
                 Thread.Sleep(10);
             }
         }

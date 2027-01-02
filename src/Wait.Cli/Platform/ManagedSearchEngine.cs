@@ -4,7 +4,7 @@ using System.IO.Enumeration;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace Wait.Cli.Platform.Windows;
+namespace Wait.Cli.Platform;
 
 /// <summary>
 /// Managed glob/grep engine over a directory tree. Excludes build/VCS directories, honors a
@@ -35,7 +35,7 @@ public sealed class ManagedSearchEngine : ISearchEngine
     ];
 
     private static readonly ConcurrentDictionary<string, GitIgnoreCacheEntry> GitIgnoreCache =
-        new(StringComparer.OrdinalIgnoreCase);
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     public IReadOnlyList<string> Glob(
         string root,
