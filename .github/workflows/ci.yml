@@ -58,8 +58,13 @@ jobs:
         run: |
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" | tar -xz -C /tmp nfpm
           mkdir -p out/release
-          /tmp/nfpm package --config packaging/nfpm.yaml --packager deb --target "out/release/wait_${WAIT_VERSION}_amd64.deb"
-          /tmp/nfpm package --config packaging/nfpm.yaml --packager rpm --target "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
+          sed \
+            -e "s|\${WAIT_VERSION}|${WAIT_VERSION}|g" \
+            -e "s|\${WAIT_ARCH}|${WAIT_ARCH}|g" \
+            -e "s|\${WAIT_BINARY_PATH}|${WAIT_BINARY_PATH}|g" \
+            packaging/nfpm.yaml > /tmp/nfpm.yaml
+          /tmp/nfpm package --config /tmp/nfpm.yaml --packager deb --target "out/release/wait_${WAIT_VERSION}_amd64.deb"
+          /tmp/nfpm package --config /tmp/nfpm.yaml --packager rpm --target "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
           dpkg-deb --info "out/release/wait_${WAIT_VERSION}_amd64.deb"
           dpkg-deb --contents "out/release/wait_${WAIT_VERSION}_amd64.deb"
           rpm -qpi "out/release/wait-${WAIT_VERSION}-1.x86_64.rpm"
