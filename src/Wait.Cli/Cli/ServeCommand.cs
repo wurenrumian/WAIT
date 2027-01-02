@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
 using Wait.Cli.Config;
-using Wait.Cli.Dialect;
 using Wait.Cli.Runtime;
 using Wait.Cli.Server;
 using Wait.Cli.Session;
@@ -206,18 +205,17 @@ public static class ServeCommand
         }
 
         using var trace = new TraceLogger(traceFile, traceStderr);
-        var dialect = new OrcaAcpDialect();
         using var workspaceFactory = new SessionWorkspaceFactory(
-            dialect,
+            dialect: null,
             trace,
             new WorkspaceFactoryOptions(
                 OverlayConfigPath: configPath,
                 UntrustedProject: untrustedProject,
                 DisablePersistedApprovals: ephemeral));
 
-        var initialServices = workspaceFactory.Build(effectiveCwd);
+        var initialConfig = workspaceFactory.LoadConfig(effectiveCwd).Config;
         var shutdownTimeout = TimeSpan.FromMilliseconds(
-            initialServices.Config.Runtime?.ShutdownTimeoutMs ?? RuntimeConfig.DefaultShutdownTimeoutMs);
+            initialConfig.Runtime?.ShutdownTimeoutMs ?? RuntimeConfig.DefaultShutdownTimeoutMs);
 
         await using var host = new WaitRuntimeHost(
             workspaceFactory,

@@ -1,5 +1,3 @@
-using System.Globalization;
-
 namespace Wait.Cli.Context;
 
 /// <summary>
@@ -66,6 +64,4 @@ public static class TokenEstimator
 
         return total;
     }
-
-    public static string Format(int tokens) => tokens.ToString(CultureInfo.InvariantCulture);
 }

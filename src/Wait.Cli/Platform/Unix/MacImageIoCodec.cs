@@ -19,17 +19,13 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
     private const uint CgImageAlphaNoneSkipLast = 5;
     private const int CgInterpolationHigh = 3;
 
-    private const int MinDimension = 256;
-    private const int MaxSourceDimension = 32_768;
-    private const long MaxSourcePixels = 100_000_000L;
     private const int MaxEncodedBytes = 64 * 1024 * 1024;
-    private static readonly int[] Qualities = { 85, 60, 40 };
 
     private static readonly Lazy<ImageIoConstants> Constants = new(LoadConstants, LazyThreadSafetyMode.ExecutionAndPublication);
 
-    internal static int LastResizeDecodeCount;
-    internal static int LastResizeScaleCount;
-    internal static int LastResizeEncodeCount;
+    [ThreadStatic] internal static int LastResizeDecodeCount;
+    [ThreadStatic] internal static int LastResizeScaleCount;
+    [ThreadStatic] internal static int LastResizeEncodeCount;
 
     public (int Width, int Height) GetDimensions(byte[] source, string sourceMime)
     {
@@ -105,15 +101,7 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
             throw new ArgumentException("Image source is empty.", nameof(source));
         }
 
-        if (maxDimension <= 0)
-        {
-            maxDimension = 1568;
-        }
-
-        if (maxBytes <= 0)
-        {
-            maxBytes = 524288;
-        }
+        (maxDimension, maxBytes) = ImageResizePolicy.NormalizeLimits(maxDimension, maxBytes);
 
         LastResizeDecodeCount = 0;
         LastResizeScaleCount = 0;
@@ -152,7 +140,7 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                         && TryReadCfInt32(props, constants.PixelWidth, out var propW)
                         && TryReadCfInt32(props, constants.PixelHeight, out var propH))
                     {
-                        ValidateSourceDimensions(propW, propH);
+                        ImageResizePolicy.ValidateSourceDimensions(propW, propH);
                     }
                 }
                 finally
@@ -171,14 +159,14 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
 
             var rawWidth = CGImageGetWidth(sourceImage);
             var rawHeight = CGImageGetHeight(sourceImage);
-            if (rawWidth == 0 || rawHeight == 0 || rawWidth > MaxSourceDimension || rawHeight > MaxSourceDimension)
+            if (rawWidth == 0 || rawHeight == 0 || rawWidth > (nuint)ImageResizePolicy.MaxSourceDimension || rawHeight > (nuint)ImageResizePolicy.MaxSourceDimension)
             {
                 throw new InvalidOperationException($"Image dimensions {rawWidth}x{rawHeight} are invalid or exceed limits.");
             }
 
             var sourceWidth = (int)rawWidth;
             var sourceHeight = (int)rawHeight;
-            ValidateSourceDimensions(sourceWidth, sourceHeight);
+            ImageResizePolicy.ValidateSourceDimensions(sourceWidth, sourceHeight);
 
             colorSpace = CGColorSpaceCreateDeviceRGB();
             if (colorSpace == IntPtr.Zero)
@@ -189,7 +177,7 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
             utiJpeg = CreateCfString("public.jpeg");
             var qualityKey = Constants.Value.CompressionQuality;
 
-            var (width, height) = FitWithin(sourceWidth, sourceHeight, maxDimension);
+            var (width, height) = ImageResizePolicy.FitWithin(sourceWidth, sourceHeight, maxDimension);
             byte[]? last = null;
             var lastWidth = width;
             var lastHeight = height;
@@ -200,7 +188,7 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                 LastResizeScaleCount++;
                 try
                 {
-                    foreach (var quality in Qualities)
+                    foreach (var quality in ImageResizePolicy.Qualities)
                     {
                         var encoded = EncodeJpeg(scaledImage, utiJpeg, qualityKey, quality);
                         LastResizeEncodeCount++;
@@ -218,28 +206,7 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
                     CGImageRelease(scaledImage);
                 }
 
-                if (Math.Max(width, height) <= MinDimension)
-                {
-                    break;
-                }
-
-                var nextWidth = Math.Max(1, (int)Math.Round(width * 0.9));
-                var nextHeight = Math.Max(1, (int)Math.Round(height * 0.9));
-                if (Math.Max(nextWidth, nextHeight) < MinDimension)
-                {
-                    if (width >= height)
-                    {
-                        nextWidth = MinDimension;
-                        nextHeight = Math.Max(1, (int)Math.Round(height * (double)MinDimension / width));
-                    }
-                    else
-                    {
-                        nextHeight = MinDimension;
-                        nextWidth = Math.Max(1, (int)Math.Round(width * (double)MinDimension / height));
-                    }
-                }
-
-                if (nextWidth == width && nextHeight == height)
+                if (!ImageResizePolicy.TryStepDown(width, height, out var nextWidth, out var nextHeight))
                 {
                     break;
                 }
@@ -404,37 +371,6 @@ public sealed unsafe partial class MacImageIoCodec : IImageCodec
         finally
         {
             Marshal.ZeroFreeCoTaskMemUTF8(utf8);
-        }
-    }
-
-    private static (int Width, int Height) FitWithin(int width, int height, int maxDimension)
-    {
-        if (width <= maxDimension && height <= maxDimension)
-        {
-            return (width, height);
-        }
-
-        if (width >= height)
-        {
-            var scaled = Math.Max(1, (int)Math.Round(height * (double)maxDimension / width));
-            return (maxDimension, scaled);
-        }
-
-        var scaledWidth = Math.Max(1, (int)Math.Round(width * (double)maxDimension / height));
-        return (scaledWidth, maxDimension);
-    }
-
-    private static void ValidateSourceDimensions(int width, int height)
-    {
-        if (width <= 0 || height <= 0)
-        {
-            throw new InvalidOperationException("Image has invalid dimensions.");
-        }
-
-        if (width > MaxSourceDimension || height > MaxSourceDimension || (long)width * height > MaxSourcePixels)
-        {
-            throw new InvalidOperationException(
-                $"Image dimensions {width}x{height} exceed the {MaxSourceDimension}px / {MaxSourcePixels} pixel safety limit.");
         }
     }
 

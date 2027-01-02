@@ -250,7 +250,7 @@ internal sealed class FileMutationPlan : IToolPlan
             {
                 current = FileSnapshot.Read(_fullPath);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
                 return new ToolResult($"Failed to verify '{_rawPath}': {ex.Message}", IsError: true);
             }

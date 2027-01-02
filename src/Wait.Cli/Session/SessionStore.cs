@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Context;
 using Wait.Cli.Providers;
 using Wait.Cli.Transport;
 
@@ -488,6 +489,56 @@ public sealed partial class SessionStore : IDisposable
                     Command = string.IsNullOrEmpty(command) ? null : command,
                     Path = string.IsNullOrEmpty(path) ? null : path,
                 },
+        };
+        return AppendEntry(entry);
+    }
+
+    /// <summary>Records the accepted batch (identity only) before any run starts; progress is never logged.</summary>
+    public string AppendRunBatch(RunAcceptedRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var entry = new SessionLogEntry
+        {
+            Type = SessionEventTypes.RunBatch,
+            BatchId = record.BatchId,
+            TurnId = record.TurnId,
+            Runs = record.Runs
+                .Select(static run => new SessionRunRef { RunId = run.RunId, Name = run.Name, Agent = run.Agent })
+                .ToList(),
+        };
+        return AppendEntry(entry);
+    }
+
+    /// <summary>Records one run terminal state with a bounded summary and usage.</summary>
+    public string AppendRunTerminal(RunSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        string? summary = null;
+        if (snapshot.State == RunState.Completed && !string.IsNullOrEmpty(snapshot.Summary))
+        {
+            summary = snapshot.Summary.Length > 2048
+                ? SessionFormat.SafePrefix(snapshot.Summary, 2048) + "…"
+                : snapshot.Summary;
+        }
+
+        var entry = new SessionLogEntry
+        {
+            Type = SessionEventTypes.RunTerminal,
+            RunId = snapshot.RunId,
+            BatchId = snapshot.BatchId,
+            TurnId = snapshot.TurnId,
+            Name = snapshot.Name,
+            Agent = snapshot.Agent,
+            Status = snapshot.Status,
+            Reason = snapshot.Reason,
+            Error = snapshot.Error,
+            Summary = summary,
+            Usage = new SessionUsage
+            {
+                Input = snapshot.InputTokens,
+                Output = snapshot.OutputTokens,
+                TotalTokens = snapshot.InputTokens + snapshot.OutputTokens,
+            },
         };
         return AppendEntry(entry);
     }

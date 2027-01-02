@@ -99,7 +99,7 @@ public sealed class EditTool : IPlannedTool
         {
             baseline = FileSnapshot.Read(fullPath);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             error = $"Failed to read '{rawPath}': {ex.Message}";
             return false;

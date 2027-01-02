@@ -4,7 +4,6 @@ using Wait.Cli.Context;
 using Wait.Cli.Dialect;
 using Wait.Cli.Platform;
 using Wait.Cli.Protocol;
-using Wait.Cli.Providers;
 using Wait.Cli.Session;
 using Wait.Cli.Tools;
 using Wait.Cli.Tools.Mcp;
@@ -38,9 +37,9 @@ public sealed class ToolExecutionPipelineTests : IDisposable
     private sealed class TestHost : ISessionHostSink
     {
         public List<AcpSessionUpdate> Updates { get; } = [];
-        public List<AcpToolCallUpdate> ToolUpdates { get; } = [];
-        public List<RequestPermissionParams> PermissionRequests { get; } = [];
-        public PermissionOutcomeKind PermissionOutcome { get; set; } = PermissionOutcomeKind.Allow;
+        public List<ToolUpdate> ToolUpdates { get; } = [];
+        public List<ToolApprovalRequest> PermissionRequests { get; } = [];
+        public PermissionChoice Choice { get; set; } = PermissionChoice.AllowOnce;
 
         public ValueTask SendUpdateAsync(string sessionId, AcpSessionUpdate update, CancellationToken ct)
         {
@@ -48,7 +47,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
             return ValueTask.CompletedTask;
         }
 
-        public ValueTask SendToolUpdateAsync(string sessionId, AcpToolCallUpdate update, CancellationToken ct)
+        public ValueTask SendToolUpdateAsync(string sessionId, ToolUpdate update, CancellationToken ct)
         {
             ToolUpdates.Add(update);
             return ValueTask.CompletedTask;
@@ -56,7 +55,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
 
         public Func<Task>? OnPermission { get; set; }
 
-        public async Task<RequestPermissionResponse> RequestPermissionAsync(RequestPermissionParams request, CancellationToken ct)
+        public async Task<PermissionChoice> RequestPermissionAsync(ToolApprovalRequest request, CancellationToken ct)
         {
             PermissionRequests.Add(request);
             if (OnPermission is not null)
@@ -64,13 +63,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
                 await OnPermission().ConfigureAwait(false);
             }
 
-            var outcome = PermissionOutcome switch
-            {
-                PermissionOutcomeKind.Allow => new AcpPermissionOutcome("selected", "allow_once"),
-                PermissionOutcomeKind.Deny => new AcpPermissionOutcome("selected", "reject_once"),
-                _ => new AcpPermissionOutcome("cancelled"),
-            };
-            return new RequestPermissionResponse(outcome);
+            return Choice;
         }
     }
 
@@ -82,34 +75,22 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         public bool AskMode { get; init; }
         public List<(string CallId, string ToolName, string Output, bool IsError)> Results { get; } = [];
         public List<string> Starts { get; } = [];
-        public List<string> Pending { get; } = [];
-        public List<bool> UsageUpdates { get; } = [];
-        public int ActivityMarks { get; private set; }
         public IReadOnlyList<string> WrittenToolResults { get; init; } = [];
 
         public bool ForceAsk(string action) => AskMode;
 
-        public void MarkActivity() => ActivityMarks++;
-
-        public void AddPendingToolCall(string callId, string toolName) => Pending.Add(callId);
-
-        public void RemovePendingToolCall(string callId) => Pending.Remove(callId);
-
-        public void AppendToolExecutionStart(string callId, string toolName, long startedAt, string? command, string? path) =>
-            Starts.Add(callId);
-
-        public void AppendToolResult(string callId, string toolName, string output, bool isError, IReadOnlyList<ImagePart>? images) =>
-            Results.Add((callId, toolName, output, isError));
-
-        public int SnapshotEntryCount() => 0;
-
-        public IReadOnlyList<string> GetWrittenToolResultCallIds(int entriesBefore) => WrittenToolResults;
-
-        public Task SendUsageUpdateAsync(bool useEstimate, CancellationToken ct)
+        public void RecordToolStart(SessionToolCall toolCall, string? command, string? path)
         {
-            UsageUpdates.Add(useEstimate);
+            Starts.Add(toolCall.CallId);
+        }
+
+        public Task RecordToolResultAsync(SessionToolCall toolCall, ToolResult result, CancellationToken ct)
+        {
+            Results.Add((toolCall.CallId, toolCall.Name, result.Output, result.IsError));
             return Task.CompletedTask;
         }
+
+        public IReadOnlyList<string> GetWrittenToolResultCallIds(int entriesBefore) => WrittenToolResults;
 
         public CompactRequestResult RequestCompact(CompactRequestArgs request) =>
             new(true, "Compaction requested.");
@@ -209,12 +190,10 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         Assert.Equal(["c1"], session.Starts);
         var result = Assert.Single(session.Results);
         Assert.Equal(("c1", "read", "tool-output-c1", false), result);
-        Assert.Empty(session.Pending);
-        Assert.Equal([true], session.UsageUpdates);
-        Assert.Equal(1, session.ActivityMarks);
+        Assert.Same(outcome, host.ToolUpdates[^1].Result);
         Assert.Equal(
             ["tool_call", "tool_call_update", "tool_call_update"],
-            host.ToolUpdates.Select(u => u.SessionUpdate).ToArray());
+            host.ToolUpdates.Select(u => u.EventType).ToArray());
         Assert.Equal("pending", host.ToolUpdates[0].Status);
         Assert.Equal("in_progress", host.ToolUpdates[1].Status);
         Assert.Equal("completed", host.ToolUpdates[2].Status);
@@ -235,7 +214,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         var result = Assert.Single(session.Results);
         Assert.True(result.IsError);
         Assert.Equal("Unknown tool: missing", result.Output);
-        Assert.Equal(["tool_call", "tool_call_update"], host.ToolUpdates.Select(u => u.SessionUpdate).ToArray());
+        Assert.Equal(["tool_call", "tool_call_update"], host.ToolUpdates.Select(u => u.EventType).ToArray());
         Assert.Equal("failed", host.ToolUpdates[1].Status);
     }
 
@@ -263,7 +242,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
         var registry = new ToolRegistry();
         registry.Register(new FakeTool());
-        var hostCancelled = new TestHost { PermissionOutcome = PermissionOutcomeKind.Cancelled };
+        var hostCancelled = new TestHost { Choice = PermissionChoice.Cancelled };
         var cancelledSession = new TestSession { Cwd = _tempRoot, LogsDirectory = overflow.LogsDirectory };
         var cancelledPipeline = new ToolExecutionPipeline(
             registry,
@@ -349,7 +328,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         Assert.Contains("file_changed", outcome.Output);
         Assert.Equal("new", await File.ReadAllTextAsync(path));
         var perm = Assert.Single(host.PermissionRequests);
-        var diff = Assert.Single(perm.ToolCall.Content!, item => item.Type == "diff");
+        var diff = Assert.Single(perm.Diffs!);
         Assert.Equal("old", diff.OldText);
         Assert.Equal("changed", diff.NewText);
     }
@@ -360,7 +339,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         var registry = new ToolRegistry();
         registry.Register(new Wait.Cli.Tools.Builtin.EditTool(new Wait.Cli.Platform.AtomicFileStore()));
         var overflow = new OverflowStore(Path.Combine(_tempRoot, "logs"));
-        var host = new TestHost { PermissionOutcome = PermissionOutcomeKind.Cancelled };
+        var host = new TestHost { Choice = PermissionChoice.Cancelled };
         var path = Path.Combine(_tempRoot, "cancelled-plan.txt");
         await File.WriteAllTextAsync(path, "old");
 
@@ -413,6 +392,55 @@ public sealed class ToolExecutionPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task Subcall_DismissedApproval_FailsWithoutPersistingOrCancellingParent()
+    {
+        var (pipeline, host, session, _) = Build(new PermissionRule("mcp", "*", PermissionEffect.Ask));
+        host.Choice = PermissionChoice.Cancelled;
+        var result = await pipeline.ExecuteSubToolAsync("srv/tool", JsonElement.Parse("{}"), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Equal("[Permission request cancelled]", result.Output);
+        Assert.Equal(["pending", "failed"], host.ToolUpdates.Select(u => u.Status).ToArray());
+        Assert.Empty(session.Starts);
+        Assert.Empty(session.Results);
+    }
+
+    [Fact]
+    public async Task ExternalWrite_SecondApprovalDenied_ShowsSamePlanAndDoesNotWrite()
+    {
+        var cwd = Directory.CreateDirectory(Path.Combine(_tempRoot, "workspace")).FullName;
+        var path = Path.Combine(_tempRoot, "outside.txt");
+        var (pipeline, host, session, registry) = Build(
+            new PermissionRule("*", "*", PermissionEffect.Ask),
+            new TestSession { Cwd = cwd, LogsDirectory = Path.Combine(_tempRoot, "logs") });
+        registry.Register(new Wait.Cli.Tools.Builtin.WriteTool(new AtomicFileStore()));
+        host.OnPermission = () =>
+        {
+            if (host.PermissionRequests.Count == 2)
+            {
+                host.Choice = PermissionChoice.RejectOnce;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var result = await pipeline.ExecuteAsync(new SessionToolCall
+        {
+            CallId = "external-write",
+            Name = "write",
+            ArgumentsJson = JsonSerializer.Serialize(new { path, content = "new" }),
+        }, CancellationToken.None);
+
+        Assert.StartsWith("Permission denied: edit ", result.Output, StringComparison.Ordinal);
+        Assert.Equal(2, host.PermissionRequests.Count);
+        Assert.Equal("new", Assert.Single(host.PermissionRequests[0].Diffs!).NewText);
+        Assert.Same(host.PermissionRequests[0].Diffs, host.PermissionRequests[1].Diffs);
+        Assert.Empty(session.Starts);
+        Assert.True(Assert.Single(session.Results).IsError);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public async Task ExecuteSubToolAsync_NonMcpTool_ReturnsUnknownMcpErrorWithoutEvents()
     {
         var (pipeline, host, _, _) = Build();
@@ -440,7 +468,7 @@ public sealed class ToolExecutionPipelineTests : IDisposable
         Assert.Equal("mcp:v", outcome.Output);
         Assert.False(outcome.IsError);
         Assert.Empty(session.Results);
-        Assert.Equal(["tool_call", "tool_call_update", "tool_call_update"], host.ToolUpdates.Select(u => u.SessionUpdate).ToArray());
+        Assert.Equal(["tool_call", "tool_call_update", "tool_call_update"], host.ToolUpdates.Select(u => u.EventType).ToArray());
         Assert.StartsWith("call_", host.ToolUpdates[0].ToolCallId, StringComparison.Ordinal);
         Assert.Equal("completed", host.ToolUpdates[^1].Status);
     }

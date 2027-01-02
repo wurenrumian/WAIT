@@ -13,9 +13,6 @@ namespace Wait.Cli.Platform.Windows;
 /// </summary>
 public sealed unsafe class Win32WicImageCodec : IImageCodec
 {
-    private const int MinDimension = 256;
-    private static readonly int[] Qualities = { 85, 60, 40 };
-
     private static readonly Guid ClsidImagingFactory = new("cacaf262-9370-4615-a13b-9f5539da4c0a");
     private static readonly Guid IidImagingFactory = new("ec5ec8a9-c395-4314-9c77-54d7a935ff70");
     private static readonly Guid ContainerFormatJpeg = new("19e4a5aa-5662-4fc5-a0c0-1758028e1057");
@@ -26,10 +23,10 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
     private static readonly IntPtr Pixel24BgrPtr = AllocGuid(PixelFormat24BppBgr);
     private static readonly IntPtr Pixel32BgraPtr = AllocGuid(PixelFormat32BppBgra);
 
-    // Per-call work counters observable by tests (guards against per-quality re-decode regressions).
-    internal static int LastResizeDecodeCount;
-    internal static int LastResizeScaleCount;
-    internal static int LastResizeEncodeCount;
+    // Per-call work counters observable by tests (ThreadStatic so parallel tests cannot race).
+    [ThreadStatic] internal static int LastResizeDecodeCount;
+    [ThreadStatic] internal static int LastResizeScaleCount;
+    [ThreadStatic] internal static int LastResizeEncodeCount;
 
     public ResizedImage ResizeToFit(byte[] source, string sourceMime, int maxDimension, int maxBytes)
     {
@@ -38,15 +35,7 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
             throw new ArgumentException("Image source is empty.", nameof(source));
         }
 
-        if (maxDimension <= 0)
-        {
-            maxDimension = 1568;
-        }
-
-        if (maxBytes <= 0)
-        {
-            maxBytes = 524288;
-        }
+        (maxDimension, maxBytes) = ImageResizePolicy.NormalizeLimits(maxDimension, maxBytes);
 
         LastResizeDecodeCount = 0;
         LastResizeScaleCount = 0;
@@ -73,22 +62,9 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
             LastResizeDecodeCount = 1;
 
             GetFrameSize(frame, out var sourceWidth, out var sourceHeight);
-            if (sourceWidth == 0 || sourceHeight == 0)
-            {
-                throw new InvalidOperationException("Image has invalid dimensions.");
-            }
+            ImageResizePolicy.ValidateSourceDimensions(sourceWidth, sourceHeight);
 
-            const uint maxSourceDimension = 32_768;
-            const ulong maxSourcePixels = 100_000_000UL;
-            if (sourceWidth > maxSourceDimension ||
-                sourceHeight > maxSourceDimension ||
-                (ulong)sourceWidth * sourceHeight > maxSourcePixels)
-            {
-                throw new InvalidOperationException(
-                    $"Image dimensions {sourceWidth}x{sourceHeight} exceed safety limits.");
-            }
-
-            var (width, height) = FitWithin((int)sourceWidth, (int)sourceHeight, maxDimension);
+            var (width, height) = ImageResizePolicy.FitWithin((int)sourceWidth, (int)sourceHeight, maxDimension);
             byte[]? last = null;
             var lastWidth = width;
             var lastHeight = height;
@@ -99,7 +75,7 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
                 try
                 {
                     var bgrLength = DecodeScaledBgr(factory, frame, width, height, buffer);
-                    foreach (var quality in Qualities)
+                    foreach (var quality in ImageResizePolicy.Qualities)
                     {
                         var encoded = EncodeJpegFromBgr(factory, buffer, width, height, bgrLength, quality);
                         LastResizeEncodeCount++;
@@ -117,28 +93,7 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                if (Math.Max(width, height) <= MinDimension)
-                {
-                    break;
-                }
-
-                var nextWidth = Math.Max(1, (int)Math.Round(width * 0.9));
-                var nextHeight = Math.Max(1, (int)Math.Round(height * 0.9));
-                if (Math.Max(nextWidth, nextHeight) < MinDimension)
-                {
-                    if (width >= height)
-                    {
-                        nextWidth = MinDimension;
-                        nextHeight = Math.Max(1, (int)Math.Round(height * (double)MinDimension / width));
-                    }
-                    else
-                    {
-                        nextHeight = MinDimension;
-                        nextWidth = Math.Max(1, (int)Math.Round(width * (double)MinDimension / height));
-                    }
-                }
-
-                if (nextWidth == width && nextHeight == height)
+                if (!ImageResizePolicy.TryStepDown(width, height, out var nextWidth, out var nextHeight))
                 {
                     break;
                 }
@@ -210,25 +165,6 @@ public sealed unsafe class Win32WicImageCodec : IImageCodec
             {
                 CoUninitialize();
             }
-        }
-    }
-
-    private static (int Width, int Height) FitWithin(int width, int height, int maxDimension)
-    {
-        if (width <= maxDimension && height <= maxDimension)
-        {
-            return (width, height);
-        }
-
-        if (width >= height)
-        {
-            var scaled = Math.Max(1, (int)Math.Round(height * (double)maxDimension / width));
-            return (maxDimension, scaled);
-        }
-        else
-        {
-            var scaled = Math.Max(1, (int)Math.Round(width * (double)maxDimension / height));
-            return (scaled, maxDimension);
         }
     }
 

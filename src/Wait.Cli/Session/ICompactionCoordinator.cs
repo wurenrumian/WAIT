@@ -1,5 +1,4 @@
 using Wait.Cli.Config;
-using Wait.Cli.Context;
 
 namespace Wait.Cli.Session;
 
@@ -7,7 +6,6 @@ namespace Wait.Cli.Session;
 public enum CompactionTrigger
 {
     Auto,
-    Idle,
     Manual,
     Overflow,
     Incomplete,
@@ -24,14 +22,12 @@ public sealed record CompactionOptions(
 public sealed record CompactionOutcome(bool Applied, string? Reply, string? Error);
 
 /// <summary>
-/// Coordinates automatic context reduction, auto/idle/manual/manual compaction and background
+/// Coordinates automatic and manual compaction and background
 /// pre-summary. Extracted from <see cref="SessionRuntime"/>; holds only configuration, store,
 /// host sink and <see cref="SessionContextState"/>.
 /// </summary>
 public interface ICompactionCoordinator : IAsyncDisposable
 {
-    Task<List<MessageFingerprint>?> MaybeAutoReduceAsync(SessionContextState state, CancellationToken ct);
-
     Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CancellationToken ct);
 
     Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, string? focus, CancellationToken ct);
@@ -41,8 +37,6 @@ public interface ICompactionCoordinator : IAsyncDisposable
     void SchedulePreSummaryIfEligible(SessionContextState state);
 
     Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct);
-
-    Task<bool> MaybeRunIdleCompactionAsync(bool ignoreActiveTurn, CancellationToken ct);
 
     void CancelPreSummary(bool clearCache);
 }

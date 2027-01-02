@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Wait.Cli.Providers;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Tools.Mcp;
@@ -306,75 +307,37 @@ public sealed class HttpMcpClient : IMcpTransport
     {
         await using var raw = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using var stream = new CappedReadStream(raw, MaxResponseBytes);
-        using var reader = new StreamReader(
-            stream,
-            Utf8NoBom,
-            detectEncodingFromByteOrderMarks: false,
-            bufferSize: 4096,
-            leaveOpen: true);
-
-        var dataLines = new List<string>();
-        while (true)
+        var reader = new SseReader(stream, MaxResponseBytes, flushUnterminatedOnEof: true);
+        try
         {
-            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-            if (line is null)
+            await foreach (var ev in reader.ReadEventsAsync(ct).ConfigureAwait(false))
             {
-                if (TryTakeMatchingEvent(dataLines, expectedId, out var tailResult))
-                {
-                    return tailResult;
-                }
-
-                break;
-            }
-
-            if (line.Length == 0)
-            {
-                if (TryTakeMatchingEvent(dataLines, expectedId, out var result))
+                if (TryTakeMatchingEvent(ev.DataUtf8, expectedId, out var result))
                 {
                     return result;
                 }
-
-                dataLines.Clear();
-                continue;
             }
-
-            if (line[0] == ':')
-            {
-                continue;
-            }
-
-            var colon = line.IndexOf(':');
-            var field = colon < 0 ? line : line[..colon];
-            var value = colon < 0 ? string.Empty : line[(colon + 1)..];
-            if (value.StartsWith(' '))
-            {
-                value = value[1..];
-            }
-
-            if (field == "data")
-            {
-                dataLines.Add(value);
-            }
+        }
+        catch (ProviderRequestException ex)
+        {
+            throw new McpTransportException(ex.Message, ex);
         }
 
         throw new McpTransportException($"MCP SSE stream ended without a response to request id {expectedId}.");
     }
 
-    private static bool TryTakeMatchingEvent(List<string> dataLines, long expectedId, out JsonElement result)
+    private static bool TryTakeMatchingEvent(ReadOnlyMemory<byte> payload, long expectedId, out JsonElement result)
     {
         result = default;
-        if (dataLines.Count == 0)
+        if (payload.IsEmpty)
         {
             return false;
         }
 
-        var json = dataLines.Count == 1 ? dataLines[0] : string.Join('\n', dataLines);
-        dataLines.Clear();
-
         JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(json);
+            doc = JsonDocument.Parse(payload);
         }
         catch (JsonException)
         {

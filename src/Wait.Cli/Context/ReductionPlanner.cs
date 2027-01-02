@@ -16,39 +16,13 @@ public enum ShakeMode
 }
 
 /// <summary>
-/// Pure in-memory automatic reduction plan. <see cref="OverflowContents"/> is aligned with
-/// <see cref="Entries"/>; non-null slots are only written to the overflow store by
-/// <see cref="ReductionPlanner.MaterializeOverflow"/> after the cache gate allows the rewrite.
-/// </summary>
-public sealed record AutoReductionPlan(
-    IReadOnlyList<ReductionEntry> Entries,
-    IReadOnlyList<string?> OverflowContents)
-{
-    public long TotalSavingsTokens
-    {
-        get
-        {
-            long total = 0;
-            foreach (var entry in Entries)
-            {
-                total += Math.Max(0, entry.TokensBefore - entry.TokensAfter);
-            }
-
-            return total;
-        }
-    }
-}
-
-/// <summary>
-/// Layer-3/4 reduction planner. Pure planning: raw messages are never modified; each planned
+/// Layer-3/4 reduction planner. Raw messages are never modified; each planned
 /// <see cref="ReductionEntry"/> targets one message and is appended to the session log.
 /// </summary>
 public sealed partial class ReductionPlanner
 {
-    private const long AutoProtectRecentTokens = 40000;
-    private const long AutoMinSavingsTokens = CacheAwareGate.MinReductionSavingTokens;
+    private const decimal ColdResumeMinShare = 0.40m;
     private const long PruneThresholdTokens = 2000;
-    private const long AutoMinToolResultTokens = 50;
     private const string ElideReplacement = "[Uneventful result elided]";
 
     /// <summary>Tool-call arguments larger than this many UTF-8 bytes are folded in elide mode.</summary>
@@ -68,7 +42,6 @@ public sealed partial class ReductionPlanner
     private readonly OverflowStore _overflow;
     private readonly double _evictionStep;
     private readonly long _autoProtectRecentTokens;
-    private readonly long _autoMinSavingsTokens;
 
     public ReductionPlanner(WaitConfig config, OverflowStore overflow)
     {
@@ -76,11 +49,10 @@ public sealed partial class ReductionPlanner
         _overflow = overflow;
         _evictionStep = config?.Images?.EvictionStep ?? 0.25;
         var reduction = config?.Context?.Reduction;
-        _autoProtectRecentTokens = Math.Max(0, reduction?.ProtectRecentTokens ?? AutoProtectRecentTokens);
-        _autoMinSavingsTokens = Math.Max(0, reduction?.MinSavingTokens ?? AutoMinSavingsTokens);
+        _autoProtectRecentTokens = Math.Max(0, reduction?.ProtectRecentTokens ?? ReductionConfig.DefaultProtectRecentTokens);
     }
 
-    /// <summary>Manual <c>/shake</c> plan: bypasses the cache gate; respects recent-token protection.</summary>
+    /// <summary>Manual <c>/shake</c> plan: respects recent-token protection.</summary>
     public IReadOnlyList<ReductionEntry> PlanShake(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ReductionEntry> existingReductions,
@@ -90,96 +62,20 @@ public sealed partial class ReductionPlanner
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(existingReductions);
 
-        return PlanCore(
-            messages,
-            existingReductions,
-            mode,
-            Math.Max(0, protectRecentTokens),
-            auto: false,
-            materializeOverflow: true).Entries;
+        return PlanCore(messages, existingReductions, mode, Math.Max(0, protectRecentTokens), minimumSavings: 0);
     }
 
-    /// <summary>
-    /// Automatic plan (caller already passed the cache gate or is near the limit): same strategy as
-    /// <see cref="PlanShake"/>(All) with 40k protection, 20k minimum savings, and protected/small tool results skipped.
-    /// </summary>
-    public IReadOnlyList<ReductionEntry> PlanAuto(
+    /// <summary>Only cold-resume tool text is eligible. Count net savings before writing any spill files.</summary>
+    public IReadOnlyList<ReductionEntry> PlanColdResume(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ReductionEntry> existingReductions,
-        long contextWindow,
-        bool nearLimit)
+        long currentTokens)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(existingReductions);
-
-        _ = contextWindow;
-        _ = nearLimit;
-
-        return PlanCore(
-            messages,
-            existingReductions,
-            ShakeMode.All,
-            _autoProtectRecentTokens,
-            auto: true,
-            materializeOverflow: true).Entries;
-    }
-
-    /// <summary>
-    /// Pure in-memory automatic plan: identical selection/savings to <see cref="PlanAuto"/> but never
-    /// writes overflow logs. The caller runs the cache gate first and then calls
-    /// <see cref="MaterializeOverflow"/> only when the rewrite is allowed.
-    /// </summary>
-    public AutoReductionPlan ComputeAutoPlan(
-        IReadOnlyList<ChatMessage> messages,
-        IReadOnlyList<ReductionEntry> existingReductions,
-        long contextWindow,
-        bool nearLimit)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        ArgumentNullException.ThrowIfNull(existingReductions);
-
-        _ = contextWindow;
-        _ = nearLimit;
-
-        var (entries, overflows) = PlanCore(
-            messages,
-            existingReductions,
-            ShakeMode.All,
-            _autoProtectRecentTokens,
-            auto: true,
-            materializeOverflow: false);
-        return new AutoReductionPlan(entries, overflows);
-    }
-
-    /// <summary>Writes the overflow payloads of a computed plan and returns the final entries.</summary>
-    public IReadOnlyList<ReductionEntry> MaterializeOverflow(AutoReductionPlan plan)
-    {
-        ArgumentNullException.ThrowIfNull(plan);
-        if (plan.Entries.Count == 0)
-        {
-            return [];
-        }
-
-        var result = new List<ReductionEntry>(plan.Entries.Count);
-        for (var i = 0; i < plan.Entries.Count; i++)
-        {
-            var entry = plan.Entries[i];
-            var content = i < plan.OverflowContents.Count ? plan.OverflowContents[i] : null;
-            if (content is null)
-            {
-                result.Add(entry);
-                continue;
-            }
-
-            var reference = _overflow.Write(content);
-            result.Add(entry with
-            {
-                ReplacementRef = reference,
-                ReplacementText = $"[Output stored at {reference} - use read to retrieve]",
-            });
-        }
-
-        return result;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(currentTokens);
+        var minimumSavings = (long)Math.Ceiling(currentTokens * ColdResumeMinShare);
+        return PlanCore(messages, existingReductions, null, _autoProtectRecentTokens, minimumSavings);
     }
 
     /// <summary>
@@ -471,18 +367,17 @@ public sealed partial class ReductionPlanner
         return new ChatMessage(message.Id, message.Role, parts);
     }
 
-    private (List<ReductionEntry> Entries, List<string?> OverflowContents) PlanCore(
+    private List<ReductionEntry> PlanCore(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ReductionEntry> existingReductions,
-        ShakeMode mode,
+        ShakeMode? mode,
         long protectRecentTokens,
-        bool auto,
-        bool materializeOverflow)
+        long minimumSavings)
     {
         var count = messages.Count;
         if (count == 0)
         {
-            return ([], []);
+            return [];
         }
 
         var covered = CollectCovered(existingReductions);
@@ -517,7 +412,6 @@ public sealed partial class ReductionPlanner
             var message = messages[index];
             planned.Add(new PlannedReduction
             {
-                MessageIndex = index,
                 Kind = kind,
                 TargetId = message.Id,
                 ReplacementText = replacement,
@@ -534,11 +428,6 @@ public sealed partial class ReductionPlanner
             {
                 var message = messages[i];
                 if (message.Role != ChatRole.Tool || !CanPlan(i, CoveredContent))
-                {
-                    continue;
-                }
-
-                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
                 {
                     continue;
                 }
@@ -560,7 +449,7 @@ public sealed partial class ReductionPlanner
         }
 
         // Phase 2: large tool outputs -> overflow store.
-        if (mode == ShakeMode.All)
+        if (mode is null or ShakeMode.All)
         {
             for (var i = 0; i < count; i++)
             {
@@ -570,12 +459,8 @@ public sealed partial class ReductionPlanner
                     continue;
                 }
 
-                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
-                {
-                    continue;
-                }
-
-                if (ToolContentTokens(message) <= PruneThresholdTokens)
+                // A text replacement also removes attached images. Leave mixed results intact on resume.
+                if ((mode is null && HasImages(message)) || ToolContentTokens(message) <= PruneThresholdTokens)
                 {
                     continue;
                 }
@@ -585,10 +470,8 @@ public sealed partial class ReductionPlanner
                 var predictedReplacement = $"[Output stored at {predictedRef} - use read to retrieve]";
                 planned.Add(new PlannedReduction
                 {
-                    MessageIndex = i,
                     Kind = "prune",
                     TargetId = message.Id,
-                    PredictedRef = predictedRef,
                     OverflowContent = CollectToolContents(message),
                     TokensBefore = TokenEstimator.EstimateMessage(message),
                     TokensAfter = EstimateAfterToolReplace(message, predictedReplacement),
@@ -604,11 +487,6 @@ public sealed partial class ReductionPlanner
             {
                 var message = messages[i];
                 if (message.Role != ChatRole.Tool || !CanPlan(i, CoveredContent))
-                {
-                    continue;
-                }
-
-                if (auto && IsAutoSkippedTool(message, usesByCallId, pathByCallId))
                 {
                     continue;
                 }
@@ -642,7 +520,6 @@ public sealed partial class ReductionPlanner
 
                 planned.Add(new PlannedReduction
                 {
-                    MessageIndex = i,
                     Kind = "toolArgs",
                     TargetId = message.Id,
                     DropPartKinds = ["toolArguments"],
@@ -671,7 +548,6 @@ public sealed partial class ReductionPlanner
 
                 planned.Add(new PlannedReduction
                 {
-                    MessageIndex = i,
                     Kind = "thinking",
                     TargetId = message.Id,
                     DropPartKinds = ["thinking"],
@@ -700,7 +576,6 @@ public sealed partial class ReductionPlanner
 
                 planned.Add(new PlannedReduction
                 {
-                    MessageIndex = i,
                     Kind = "images",
                     TargetId = message.Id,
                     DropPartKinds = ["image"],
@@ -713,10 +588,10 @@ public sealed partial class ReductionPlanner
 
         if (planned.Count == 0)
         {
-            return ([], []);
+            return [];
         }
 
-        if (auto)
+        if (minimumSavings > 0)
         {
             long totalSavings = 0;
             foreach (var candidate in planned)
@@ -724,52 +599,23 @@ public sealed partial class ReductionPlanner
                 totalSavings += candidate.TokensBefore - candidate.TokensAfter;
             }
 
-            if (totalSavings < _autoMinSavingsTokens)
+            if (totalSavings < minimumSavings)
             {
-                return ([], []);
+                return [];
             }
-
-            // Rank old messages by lexical overlap with the latest user message + recency; least
-            // relevant / oldest candidates are rewritten first. Manual shake keeps phase order.
-            var userTerms = CollectLatestUserTerms(messages);
-            foreach (var candidate in planned)
-            {
-                candidate.Score = RelevanceScore(messages[candidate.MessageIndex], userTerms, candidate.MessageIndex, count);
-            }
-
-            planned.Sort(static (left, right) =>
-            {
-                var compare = left.Score.CompareTo(right.Score);
-                return compare != 0 ? compare : left.MessageIndex.CompareTo(right.MessageIndex);
-            });
         }
 
         var entries = new List<ReductionEntry>(planned.Count);
-        var overflowContents = new List<string?>(planned.Count);
         foreach (var candidate in planned)
         {
-            string? replacementText = candidate.ReplacementText;
-            string? replacementRef = candidate.ReplacementRef;
-            var tokensAfter = candidate.TokensAfter;
-            string? pendingOverflow = null;
-
+            var replacementText = candidate.ReplacementText;
+            string? replacementRef = null;
             if (candidate.OverflowContent is not null)
             {
-                if (materializeOverflow)
-                {
-                    replacementRef = _overflow.Write(candidate.OverflowContent);
-                    replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
-                    tokensAfter = EstimateAfterToolReplace(messages[candidate.MessageIndex], replacementText);
-                }
-                else
-                {
-                    replacementRef = candidate.PredictedRef ?? OverflowStore.LocalUriFor(baseOverflowNumber);
-                    replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
-                    pendingOverflow = candidate.OverflowContent;
-                }
+                replacementRef = _overflow.Write(candidate.OverflowContent);
+                replacementText = $"[Output stored at {replacementRef} - use read to retrieve]";
             }
 
-            overflowContents.Add(pendingOverflow);
             entries.Add(new ReductionEntry(
                 NewId(),
                 candidate.Kind,
@@ -778,25 +624,21 @@ public sealed partial class ReductionPlanner
                 replacementRef,
                 candidate.DropPartKinds,
                 candidate.TokensBefore,
-                tokensAfter,
+                candidate.TokensAfter,
                 NowMs()));
         }
 
-        return (entries, overflowContents);
+        return entries;
     }
 
     private sealed class PlannedReduction
     {
-        public int MessageIndex { get; init; }
         public string Kind { get; init; } = string.Empty;
         public string TargetId { get; init; } = string.Empty;
         public string? ReplacementText { get; init; }
-        public string? ReplacementRef { get; init; }
-        public string? PredictedRef { get; init; }
         public string? OverflowContent { get; init; }
         public IReadOnlyList<string>? DropPartKinds { get; init; }
         public long TokensBefore { get; init; }
         public long TokensAfter { get; init; }
-        public double Score { get; set; }
     }
 }

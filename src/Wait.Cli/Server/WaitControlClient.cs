@@ -121,6 +121,15 @@ public sealed class WaitControlClient : IDisposable
             RuntimeJsonContext.Default.ActionResultDto,
             ct);
 
+    public Task<ActionResultDto> CloseSessionAsync(string sessionId, CancellationToken ct = default) =>
+        SendJsonAsync(
+            HttpMethod.Post,
+            $"v1/sessions/{Uri.EscapeDataString(sessionId)}/close",
+            new ActionResultDto { Ok = true },
+            RuntimeJsonContext.Default.ActionResultDto,
+            RuntimeJsonContext.Default.ActionResultDto,
+            ct);
+
     /// <summary>
     /// Invokes <c>POST /v1/sessions/{id}/prompt</c> in SSE streaming mode, forwarding every
     /// <see cref="RuntimeEvent"/> to <paramref name="onEvent"/> and resolving interactive permission
@@ -149,6 +158,7 @@ public sealed class WaitControlClient : IDisposable
 
         var text = new StringBuilder();
         var stopReason = "end_turn";
+        var sawTerminal = false;
         string? model = null;
         long? usedTokens = null;
         long? contextWindow = null;
@@ -205,9 +215,14 @@ public sealed class WaitControlClient : IDisposable
                         model = evt.Model ?? model;
                         usedTokens = evt.UsedTokens ?? usedTokens;
                         contextWindow = evt.ContextWindow ?? contextWindow;
+                        sawTerminal = true;
                         goto Done;
                     case "turn_failed":
-                        throw new RuntimeControlException(502, "turn_failed", evt.Error ?? "Turn failed.");
+                        sawTerminal = true;
+                        throw new RuntimeControlException(
+                            502,
+                            string.IsNullOrWhiteSpace(evt.Reason) ? "turn_failed" : evt.Reason,
+                            evt.Error ?? "Turn failed.");
                 }
 
                 continue;
@@ -226,6 +241,15 @@ public sealed class WaitControlClient : IDisposable
         }
 
     Done:
+        ct.ThrowIfCancellationRequested();
+        if (!sawTerminal)
+        {
+            throw new RuntimeControlException(
+                502,
+                "stream_truncated",
+                "Event stream ended before receiving a terminal turn_completed or turn_failed event.");
+        }
+
         return new PromptResponseDto
         {
             SessionId = sessionId,

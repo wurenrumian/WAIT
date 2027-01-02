@@ -31,6 +31,42 @@ public static class ToolActions
     public const string Execute = "execute";
     public const string Mcp = "mcp";
     public const string Compact = "compact";
+    public const string Subagent = "subagent";
+}
+
+/// <summary>Non-blocking progress update reported by a running tool (stage/counters/tail line).</summary>
+public readonly record struct ToolProgressUpdate(
+    string Stage,
+    int? Lines = null,
+    long? Bytes = null,
+    string? PreviewLine = null,
+    double? Progress = null,
+    double? Total = null);
+
+/// <summary>
+/// Call-level, non-blocking progress sink injected into long-running tools. Pipe callbacks may
+/// only update bounded state; the session-side implementation coalesces and emits host updates.
+/// </summary>
+public interface IToolProgress
+{
+    /// <summary>True when the session opted into a redacted bounded tail preview.</summary>
+    bool WantPreview { get; }
+
+    void Report(ToolProgressUpdate update);
+}
+
+/// <summary>
+/// Tools that validate arguments and perform their own per-item authorization (e.g. task checking
+/// every delegated subagent role) before the pipeline transitions the card to running, writes
+/// tool_execution_start, or starts foreground progress reporting.
+/// </summary>
+public interface IAuthorizableTool : ITool
+{
+    Task<(IToolPlan? Plan, ToolResult? Denial)> AuthorizeAsync(
+        string callId,
+        JsonElement arguments,
+        string cwd,
+        CancellationToken ct);
 }
 
 /// <summary>Compact tool arguments handed from the tool layer to the session runtime.</summary>
@@ -69,6 +105,12 @@ public sealed class ToolInvocation
     /// The pipeline passes the same instance to both the preview diff and the execution.
     /// </summary>
     public IToolPlan? Plan { get; init; }
+
+    /// <summary>
+    /// Optional non-blocking foreground progress receiver. Null when the host does not consume
+    /// progress, so tools skip timers and tail buffers entirely.
+    /// </summary>
+    public IToolProgress? Progress { get; init; }
 }
 
 /// <summary>
@@ -168,22 +210,37 @@ public sealed class ToolRegistry
         }
     }
 
-    public bool TryGet(string name, out ITool tool) => _tools.TryGetValue(name, out tool!);
+    public bool TryGet(string name, out ITool tool)
+    {
+        lock (_sync)
+        {
+            return _tools.TryGetValue(name, out tool!);
+        }
+    }
 
     /// <summary>Looks up a tool declared to the model (excludes deferred tools; tool is null on a miss).</summary>
     public bool TryGetVisible(string name, out ITool tool)
     {
-        if (_tools.TryGetValue(name, out var found) && !_deferred.Contains(found.Name))
+        lock (_sync)
         {
-            tool = found;
-            return true;
+            if (_tools.TryGetValue(name, out var found) && !_deferred.Contains(found.Name))
+            {
+                tool = found;
+                return true;
+            }
         }
 
         tool = null!;
         return false;
     }
 
-    public bool IsDeferred(string name) => _deferred.Contains(name);
+    public bool IsDeferred(string name)
+    {
+        lock (_sync)
+        {
+            return _deferred.Contains(name);
+        }
+    }
 
     /// <summary>Top-level tools declared to the model (deferred tools excluded), sorted by name.</summary>
     public IReadOnlyList<ITool> All

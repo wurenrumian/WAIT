@@ -60,6 +60,103 @@ public static class SessionRepair
             : plan.Issues.Select(static issue => issue.Message).ToArray();
     }
 
+    /// <summary>Returns accepted run ids that never received a terminal record.</summary>
+    public static IReadOnlyList<string> FindInterruptedRunIds(IReadOnlyList<SessionLogEntry> entries)
+    {
+        var acceptedOrder = new List<string>();
+        var acceptedSet = new HashSet<string>(StringComparer.Ordinal);
+        var terminated = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            if (entry.Type == SessionEventTypes.RunBatch && entry.Runs is { Count: > 0 } runs)
+            {
+                foreach (var run in runs)
+                {
+                    if (!string.IsNullOrEmpty(run.RunId) && acceptedSet.Add(run.RunId))
+                    {
+                        acceptedOrder.Add(run.RunId);
+                    }
+                }
+            }
+            else if (entry.Type == SessionEventTypes.RunTerminal && !string.IsNullOrEmpty(entry.RunId))
+            {
+                terminated.Add(entry.RunId);
+            }
+        }
+
+        if (acceptedOrder.Count == 0)
+        {
+            return [];
+        }
+
+        var unclosed = new List<string>();
+        foreach (var runId in acceptedOrder)
+        {
+            if (!terminated.Contains(runId))
+            {
+                unclosed.Add(runId);
+            }
+        }
+
+        return unclosed;
+    }
+
+    /// <summary>
+    /// Load-time reconciliation for subagent run facts: an accepted run without a terminal record
+    /// (process died mid-run) is marked interrupted once, without re-dispatching it.
+    /// </summary>
+    public static IReadOnlyList<string> CloseInterruptedRuns(SessionStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        var accepted = new Dictionary<string, (string BatchId, string TurnId, SessionRunRef Run)>(StringComparer.Ordinal);
+        var order = new List<string>();
+        var terminated = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in store.SnapshotEntries())
+        {
+            if (entry.Type == SessionEventTypes.RunBatch && entry.Runs is { Count: > 0 } runs)
+            {
+                foreach (var run in runs)
+                {
+                    if (string.IsNullOrEmpty(run.RunId) || !accepted.TryAdd(run.RunId, (entry.BatchId ?? string.Empty, entry.TurnId ?? string.Empty, run)))
+                    {
+                        continue;
+                    }
+
+                    order.Add(run.RunId);
+                }
+            }
+            else if (entry.Type == SessionEventTypes.RunTerminal && !string.IsNullOrEmpty(entry.RunId))
+            {
+                terminated.Add(entry.RunId);
+            }
+        }
+
+        var appended = new List<string>();
+        foreach (var runId in order)
+        {
+            if (terminated.Contains(runId))
+            {
+                continue;
+            }
+
+            var (batchId, turnId, run) = accepted[runId];
+            store.AppendRunTerminal(new RunSnapshot
+            {
+                RunId = runId,
+                BatchId = batchId,
+                TurnId = turnId,
+                Name = run.Name,
+                Agent = run.Agent,
+                State = RunState.Interrupted,
+                Reason = "process_interrupted",
+                Error = "process exited before the run terminal was recorded",
+            });
+            appended.Add(runId);
+        }
+
+        return appended;
+    }
+
     public static SessionRepairPlan Analyze(IReadOnlyList<SessionLogEntry> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
@@ -164,35 +261,11 @@ public static class SessionRepair
 
         // Active history starts at the latest compaction's kept boundary; compacted-away entries
         // are excluded from pairing analysis.
-        var activeStart = 0;
-        HashSet<string>? compactedIds = null;
-        for (var i = entries.Count - 1; i >= 0; i--)
-        {
-            if (entries[i].Type != SessionEventTypes.Compaction)
-            {
-                continue;
-            }
-
-            var compaction = entries[i];
-            if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
-            {
-                for (var k = 0; k < entries.Count; k++)
-                {
-                    if (string.Equals(entries[k].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
-                    {
-                        activeStart = k;
-                        break;
-                    }
-                }
-            }
-
-            if (compaction.TargetEventIds is { Count: > 0 } targets)
-            {
-                compactedIds = new HashSet<string>(targets, StringComparer.Ordinal);
-            }
-
-            break;
-        }
+        var boundary = SessionCompactionBoundary.Resolve(entries, requireCompactionId: false);
+        var activeStart = boundary.FirstKeptIndex >= 0 ? boundary.FirstKeptIndex : 0;
+        var compactedIds = boundary.Compaction?.TargetEventIds is { Count: > 0 } targets
+            ? new HashSet<string>(targets, StringComparer.Ordinal)
+            : null;
 
         // Precompute tool_result positions once so history scans are O(N) instead of O(N^2).
         var resultIndexes = new Dictionary<string, List<int>>(StringComparer.Ordinal);

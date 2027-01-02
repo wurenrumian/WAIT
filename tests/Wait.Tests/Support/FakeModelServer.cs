@@ -13,7 +13,10 @@ public sealed class FakeModelServer : IAsyncDisposable
 {
     public sealed record RecordedRequest(string Method, string Path, string Body);
 
-    private sealed record SseScript(string[] Chunks, Action<int>? AfterChunk = null);
+    private sealed record SseScript(
+        string[] Chunks,
+        Action<int>? AfterChunk = null,
+        Func<int, CancellationToken, Task>? AfterChunkAsync = null);
 
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
@@ -24,6 +27,13 @@ public sealed class FakeModelServer : IAsyncDisposable
     public int Port { get; }
     public string BaseUrl => $"http://127.0.0.1:{Port}/v1";
     public List<RecordedRequest> Requests { get; } = [];
+
+    /// <summary>
+    /// Optional conditional responder invoked with the request body before the queued SSE scripts;
+    /// returning a non-null SSE body serves that response without consuming the queue (lets
+    /// concurrent subagent requests be matched deterministically by their task text).
+    /// </summary>
+    public Func<string, string?>? BodyResponder { get; set; }
 
     public FakeModelServer()
     {
@@ -41,6 +51,14 @@ public sealed class FakeModelServer : IAsyncDisposable
         }
     }
 
+    public void ClearQueuedSse()
+    {
+        lock (_gate)
+        {
+            _queuedSse.Clear();
+        }
+    }
+
     /// <summary>
     /// Enqueues an SSE response delivered as separate flushed chunks. <paramref name="afterChunk"/>
     /// runs after chunk <c>i</c> is flushed, letting a test advance a manual TimeProvider between
@@ -52,6 +70,20 @@ public sealed class FakeModelServer : IAsyncDisposable
         lock (_gate)
         {
             _queuedSse.Enqueue(new SseScript(chunks, afterChunk));
+        }
+    }
+
+    /// <summary>
+    /// Enqueues chunked SSE frames with an async gate after each flushed chunk so tests can
+    /// hold a response open deterministically without sleeps.
+    /// </summary>
+    public void EnqueueSseChunksAsync(string[] chunks, Func<int, CancellationToken, Task> afterChunkAsync)
+    {
+        ArgumentNullException.ThrowIfNull(chunks);
+        ArgumentNullException.ThrowIfNull(afterChunkAsync);
+        lock (_gate)
+        {
+            _queuedSse.Enqueue(new SseScript(chunks, AfterChunkAsync: afterChunkAsync));
         }
     }
 
@@ -194,10 +226,13 @@ public sealed class FakeModelServer : IAsyncDisposable
 
                 if (method == "POST" && path.EndsWith("/chat/completions", StringComparison.Ordinal))
                 {
+                    var custom = BodyResponder?.Invoke(body);
                     SseScript script;
                     lock (_gate)
                     {
-                        script = _queuedSse.Count > 0 ? _queuedSse.Dequeue() : new SseScript([TextResponse("")]);
+                        script = custom is not null
+                            ? new SseScript([custom])
+                            : _queuedSse.Count > 0 ? _queuedSse.Dequeue() : new SseScript([TextResponse("")]);
                     }
 
                     const string placeholder = "\"prompt_tokens\":-1";
@@ -225,6 +260,10 @@ public sealed class FakeModelServer : IAsyncDisposable
                         await stream.WriteAsync(payloads[i]).ConfigureAwait(false);
                         await stream.FlushAsync().ConfigureAwait(false);
                         script.AfterChunk?.Invoke(i);
+                        if (script.AfterChunkAsync is not null)
+                        {
+                            await script.AfterChunkAsync(i, _cts.Token).ConfigureAwait(false);
+                        }
                     }
                 }
                 else

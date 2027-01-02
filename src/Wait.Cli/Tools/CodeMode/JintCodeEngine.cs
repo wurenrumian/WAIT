@@ -18,15 +18,16 @@ namespace Wait.Cli.Tools.CodeMode;
 /// and every MCP call is synchronous from the script's point of view (the host waits on the task
 /// while forwarding cancellation).
 /// </summary>
-public sealed class JintCodeEngine : ICodeEngine
+public sealed class JintCodeEngine : ICodeEngine, IDisposable
 {
     private const int MaxLineChars = 768;
     private const int MaxConsoleChars = 64 * 1024;
     private const int MaxJsonDepth = 32;
 
     // Script execution is synchronous JS that may block on MCP calls; run it on a dedicated
-    // worker thread so the session loop is never blocked, and bound concurrency to one script.
-    private static readonly SemaphoreSlim ExecutionGate = new(1, 1);
+    // worker thread so the session loop is never blocked, and bound concurrency per engine instance
+    // (avoiding a process-wide static lock that stalls unrelated sessions under w8 serve).
+    private readonly SemaphoreSlim _executionGate = new(1, 1);
 
     public async Task<CodeExecutionResult> ExecuteAsync(
         string script,
@@ -39,7 +40,7 @@ public sealed class JintCodeEngine : ICodeEngine
         ArgumentNullException.ThrowIfNull(limits);
         ct.ThrowIfCancellationRequested();
 
-        await ExecutionGate.WaitAsync(ct).ConfigureAwait(false);
+        await _executionGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             return await Task.Factory.StartNew(
@@ -51,9 +52,11 @@ public sealed class JintCodeEngine : ICodeEngine
         }
         finally
         {
-            ExecutionGate.Release();
+            _executionGate.Release();
         }
     }
+
+    public void Dispose() => _executionGate.Dispose();
 
     private static CodeExecutionResult ExecuteCore(
         string script,
@@ -190,9 +193,6 @@ public sealed class JintCodeEngine : ICodeEngine
             {
                 error = ex.Message;
             }
-        }
-        finally
-        {
         }
 
         return new CodeExecutionResult(

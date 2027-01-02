@@ -1,6 +1,5 @@
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
-using Wait.Cli.Protocol;
 using Wait.Cli.Transport;
 
 namespace Wait.Cli.Tools.Mcp;
@@ -83,7 +82,7 @@ public sealed class McpManager : IAsyncDisposable
     public static Task<McpManager> CreateAsync(
         WaitConfig config,
         OmpCompatSnapshot compat,
-        IReadOnlyList<AcpMcpServer> sessionServers,
+        IReadOnlyList<SessionMcpServerConfig> sessionServers,
         ToolRegistry registry,
         IProcessRunner processRunner,
         TraceLogger trace,
@@ -93,7 +92,7 @@ public sealed class McpManager : IAsyncDisposable
     public static async Task<McpManager> CreateAsync(
         WaitConfig config,
         OmpCompatSnapshot compat,
-        IReadOnlyList<AcpMcpServer> sessionServers,
+        IReadOnlyList<SessionMcpServerConfig> sessionServers,
         ToolRegistry registry,
         IProcessRunner processRunner,
         TraceLogger trace,
@@ -262,7 +261,7 @@ public sealed class McpManager : IAsyncDisposable
     public static IReadOnlyList<McpServerSpec> ResolveServers(
         WaitConfig config,
         OmpCompatSnapshot? compat,
-        IReadOnlyList<AcpMcpServer>? sessionServers) =>
+        IReadOnlyList<SessionMcpServerConfig>? sessionServers) =>
         McpServerConfigResolver.Resolve(config, compat, sessionServers);
 
     /// <summary>Reaps idle stdio servers now; returns how many connections were closed.</summary>

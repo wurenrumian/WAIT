@@ -309,7 +309,7 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
-    public void PlanAuto_ProtectsRecent40k()
+    public void PlanColdResume_ProtectsRecent40k()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
@@ -322,7 +322,7 @@ public sealed class ReductionPlannerTests
             AssistantToolUse("a1", "c1", "shell"),
             ToolMessage("t1", "c1", big),
         };
-        Assert.Empty(planner.PlanAuto(protectedMessages, [], contextWindow: 200_000, nearLimit: true));
+        Assert.Empty(planner.PlanColdResume(protectedMessages, [], TokenEstimator.EstimateMessages(protectedMessages)));
 
         var unprotectedMessages = new List<ChatMessage>
         {
@@ -331,7 +331,7 @@ public sealed class ReductionPlannerTests
             ToolMessage("t1", "c1", big),
             UserMessage("recent", filler),
         };
-        var entries = planner.PlanAuto(unprotectedMessages, [], contextWindow: 200_000, nearLimit: true);
+        var entries = planner.PlanColdResume(unprotectedMessages, [], TokenEstimator.EstimateMessages(unprotectedMessages));
 
         var entry = Assert.Single(entries);
         Assert.Equal("prune", entry.Kind);
@@ -341,7 +341,7 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
-    public void PlanAuto_Uses40kProtectionWhereManualShakeUses20k()
+    public void PlanColdResume_Uses40kProtectionWhereManualShakeUses20k()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
@@ -355,17 +355,17 @@ public sealed class ReductionPlannerTests
             UserMessage("recent", recent),
         };
 
-        Assert.Empty(planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+        Assert.Empty(planner.PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages)));
         var shaken = planner.PlanShake(messages, [], ShakeMode.All, protectRecentTokens: 20000);
         Assert.Single(shaken, e => e.TargetEventIds.Contains("t1"));
     }
 
     [Fact]
-    public void PlanAuto_BelowMinSavings_ReturnsEmptyWithoutSpilling()
+    public void PlanColdResume_BelowMinSavings_ReturnsEmptyWithoutSpilling()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
-        var medium = new string('x', 28_000); // ~7000 tokens; below the 8k savings minimum
+        var medium = new string('x', 28_000); // ~7000 out of ~47000 tokens
         var filler = new string('f', 160_000); // ~40000 tokens
         var messages = new List<ChatMessage>
         {
@@ -375,14 +375,14 @@ public sealed class ReductionPlannerTests
             UserMessage("recent", filler),
         };
 
-        var entries = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+        var entries = planner.PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages));
 
         Assert.Empty(entries);
         Assert.Equal(0, temp.Store.Count);
     }
 
     [Fact]
-    public void PlanAuto_RespectsConfiguredProtectRecentAndMinSavings()
+    public void PlanColdResume_RespectsConfiguredProtectRecent()
     {
         using var temp = new TempOverflow();
         var big = new string('x', 120_000); // ~30000 tokens tool output
@@ -395,28 +395,23 @@ public sealed class ReductionPlannerTests
             UserMessage("recent", filler),
         };
 
-        Assert.Single(CreatePlanner(temp).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+        Assert.Single(CreatePlanner(temp).PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages)));
 
         var protectAll = new WaitConfig
         {
             Context = new ContextConfig { Reduction = new ReductionConfig { ProtectRecentTokens = 1_000_000 } },
         };
-        Assert.Empty(CreatePlanner(temp, protectAll).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
-
-        var highSavings = new WaitConfig
-        {
-            Context = new ContextConfig { Reduction = new ReductionConfig { ProtectRecentTokens = 0, MinSavingTokens = 1_000_000 } },
-        };
-        Assert.Empty(CreatePlanner(temp, highSavings).PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true));
+        Assert.Empty(CreatePlanner(temp, protectAll).PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages)));
     }
 
     [Fact]
-    public void PlanAuto_SkipsProtectedToolsSmallResultsAndUnrelatedToolsWork()
+    public void PlanColdResume_SkipsProtectedToolsSmallResultsAndUnrelatedToolsWork()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
         var filler = new string('f', 160_000); // ~40000 tokens
         var big = new string('A', 90_000); // ~22500 tokens
+        var eligible = new string('z', 400_000);
         var messages = new List<ChatMessage>
         {
             UserMessage("u0", "tasks"),
@@ -431,11 +426,12 @@ public sealed class ReductionPlannerTests
             AssistantToolUse("a5", "c5", "read", """{"path":"src/a.cs"}"""),
             ToolMessage("t5", "c5", "newer read result"),
             AssistantToolUse("a6", "c6", "shell"),
-            ToolMessage("t6", "c6", big),
+            ToolMessage("t6", "c6", eligible),
+            ToolMessage("mixed", "c7", big, false, new ImagePart("image/png", [1])),
             UserMessage("recent", filler),
         };
 
-        var entries = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+        var entries = planner.PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages));
 
         var entry = Assert.Single(entries);
         Assert.Equal("prune", entry.Kind);
@@ -443,7 +439,7 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
-    public void PlanAuto_DropsCompletedThinkingButSkipsToolLoopThinking()
+    public void PlanColdResume_KeepsThinkingAndArguments()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
@@ -453,27 +449,24 @@ public sealed class ReductionPlannerTests
         {
             UserMessage("u0", "go"),
             AssistantText("a1", "answer", thinking),
-            AssistantToolUse("a2", "c1", "shell", thinking: "loop thinking " + new string('l', 50)),
-            ToolMessage("t1", "c1", "ok"),
+            AssistantToolUse("a2", "c1", "shell", new string('a', 8_000), thinking: "loop thinking"),
+            ToolMessage("t1", "c1", new string('x', 2000)),
             UserMessage("recent", filler),
         };
 
-        var entries = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+        var entries = planner.PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages));
 
-        var entry = Assert.Single(entries);
-        Assert.Equal("thinking", entry.Kind);
-        Assert.Equal(["a1"], entry.TargetEventIds);
-        Assert.Equal(["thinking"], entry.DropPartKinds);
-        Assert.Null(entry.ReplacementText);
+        Assert.Empty(entries);
+        Assert.Equal(0, temp.Store.Count);
     }
 
     [Fact]
-    public void PlanAuto_ExistingReductionsPreventOverlap()
+    public void PlanColdResume_ExistingReductionsPreventOverlap()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
         var filler = new string('f', 160_000);
-        var big = new string('A', 90_000);
+        var big = new string('x', 140_000);
         var messages = new List<ChatMessage>
         {
             UserMessage("u0", "go"),
@@ -482,10 +475,10 @@ public sealed class ReductionPlannerTests
             UserMessage("recent", filler),
         };
 
-        var first = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+        var first = planner.PlanColdResume(messages, [], TokenEstimator.EstimateMessages(messages));
         Assert.Single(first);
 
-        var second = planner.PlanAuto(messages, first, contextWindow: 200_000, nearLimit: true);
+        var second = planner.PlanColdResume(messages, first, TokenEstimator.EstimateMessages(messages));
 
         Assert.Empty(second);
         Assert.Equal(1, temp.Store.Count);
@@ -732,30 +725,36 @@ public sealed class ReductionPlannerTests
         Assert.Empty(CreatePlanner(temp).PlanShake(messages, [], ShakeMode.Elide, protectRecentTokens: 0));
     }
 
-    [Fact]
-    public void PlanAuto_OrdersLeastRelevantMessagesFirst()
+    [Theory]
+    [InlineData(200_000, 80_000, true)]
+    [InlineData(200_000, 79_999, false)]
+    [InlineData(200_001, 80_000, false)]
+    [InlineData(200_001, 80_001, true)]
+    public void ColdResume_RequiresFortyPercentNetSavingsBeforeAnySpill(int current, int net, bool expected)
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
-        var related = "database migration " + new string('r', 40_000); // ~10000 tokens
-        var unrelated = new string('u', 36_000); // ~9000 tokens
-        var filler = new string('f', 160_000); // ~40000 tokens recent, carries the user terms
-        var messages = new List<ChatMessage>
+        var placeholder = TokenEstimator.Estimate("[Output stored at local://0.log - use read to retrieve]");
+        var content = new string('x', checked((int)(net + placeholder) * 4));
+        var messages = new[]
         {
-            UserMessage("u0", "help with database migration"),
-            AssistantToolUse("a1", "c1", "read"),
-            ToolMessage("t1", "c1", related),
-            AssistantToolUse("a2", "c2", "shell"),
-            ToolMessage("t2", "c2", unrelated),
-            UserMessage("recent", "database migration " + filler),
+            AssistantToolUse("a", "c", "shell"),
+            ToolMessage("tool", "c", content),
+            UserMessage("recent", new string('r', 160_000)),
         };
 
-        var entries = planner.PlanAuto(messages, [], contextWindow: 200_000, nearLimit: true);
+        var entries = planner.PlanColdResume(messages, [], current);
+        if (!expected)
+        {
+            Assert.Empty(entries);
+            Assert.Equal(0, temp.Store.Count);
+            return;
+        }
 
-        Assert.Equal(2, entries.Count);
-        // The newer unrelated result is less relevant than the older database one, so it is rewritten first.
-        Assert.Equal(["t2"], entries[0].TargetEventIds);
-        Assert.Equal(["t1"], entries[1].TargetEventIds);
+        var entry = Assert.Single(entries);
+        Assert.Equal(net, entry.TokensBefore - entry.TokensAfter);
+        Assert.True(temp.Store.TryRead(entry.ReplacementRef!, out var stored));
+        Assert.Equal(content, stored);
     }
 
     [Fact]
@@ -799,10 +798,10 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
-    public void PlanAuto_ExistingReduction_CoversOnlyItsTargetKind()
+    public void PlanColdResume_ExistingReduction_CoversOnlyItsTargetKind()
     {
         using var temp = new TempOverflow();
-        var big = new string('x', 40_000);
+        var big = new string('x', 140_000);
         var messages = new List<ChatMessage>
         {
             UserMessage("u1", "go", new ImagePart("image/png", [1, 2], "local://u.png")),
@@ -816,7 +815,7 @@ public sealed class ReductionPlannerTests
             new ReductionEntry("red-thinking", "thinking", ["a1"], null, null, ["thinking"], 100, 2, 2),
         };
 
-        var entries = CreatePlanner(temp).PlanAuto(messages, existing, contextWindow: 200_000, nearLimit: true);
+        var entries = CreatePlanner(temp).PlanColdResume(messages, existing, TokenEstimator.EstimateMessages(messages));
 
         // Existing images/thinking reductions must not mask a later prune on the same messages.
         Assert.Contains(entries, e => e.Kind == "prune" && e.TargetEventIds.SequenceEqual(["t1"]));
@@ -837,11 +836,11 @@ public sealed class ReductionPlannerTests
     }
 
     [Fact]
-    public void ComputeAutoPlan_200Messages_LinearAndDeterministic()
+    public void ColdResume_200Messages_LinearAndDeterministic()
     {
         using var temp = new TempOverflow();
         var planner = CreatePlanner(temp);
-        var payload = new string('t', 4000);
+        var payload = new string('t', 10000);
         var messages = new List<ChatMessage>
         {
             UserMessage("u0", "help with database migration"),
@@ -857,18 +856,18 @@ public sealed class ReductionPlannerTests
 
         Assert.Equal(200, messages.Count);
 
-        // Warm up static/JIT paths; then measure and verify repeatable results.
-        _ = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
+        var tokens = TokenEstimator.EstimateMessages(messages);
+        using var secondTemp = new TempOverflow();
+        var first = planner.PlanColdResume(messages, [], tokens);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var first = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
+        var second = CreatePlanner(secondTemp).PlanColdResume(messages, [], tokens);
         stopwatch.Stop();
-        var second = planner.ComputeAutoPlan(messages, [], contextWindow: 200_000, nearLimit: true);
 
-        Assert.NotEmpty(first.Entries);
-        Assert.True(stopwatch.ElapsedMilliseconds < 2000, $"ComputeAutoPlan 200 messages took {stopwatch.ElapsedMilliseconds} ms");
+        Assert.NotEmpty(first);
+        Assert.True(stopwatch.ElapsedMilliseconds < 2000, $"Cold resume took {stopwatch.ElapsedMilliseconds} ms");
         Assert.Equal(
-            first.Entries.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray(),
-            second.Entries.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray());
-        Assert.All(first.Entries, static e => Assert.Single(e.TargetEventIds));
+            first.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray(),
+            second.Select(static e => (e.Kind, e.TargetEventIds[0], e.TokensBefore, e.TokensAfter)).ToArray());
+        Assert.All(first, static e => Assert.Single(e.TargetEventIds));
     }
 }

@@ -136,7 +136,7 @@ public sealed class SessionStorePerfGuardTests : IDisposable
     }
 
     [Fact]
-    public void BuildRawMessages_CachesImageMessages_AndPassesBlobRefToCacheSuffixGuard()
+    public void BuildRawMessages_CachesImageMessagesAndBlobReference()
     {
         var cwd = Cwd("image-cache");
         var sessionsRoot = Path.Combine(_root, "sessions");
@@ -165,20 +165,6 @@ public sealed class SessionStorePerfGuardTests : IDisposable
         var cachedImage = Assert.IsType<ImagePart>(second[0].Parts[1]);
         Assert.Equal(bytes, cachedImage.Data);
         Assert.Equal(storedPart.Blob, cachedImage.Ref);
-
-        // CacheSuffixGuard hashes the content-addressed Ref instead of hashing megabyte payloads.
-        var refKey = new string('a', 64);
-        var sameRefA = new ChatMessage("m", ChatRole.User, [new ImagePart("image/png", [1, 2, 3], Ref: refKey)]);
-        var sameRefB = new ChatMessage("m", ChatRole.User, [new ImagePart("image/png", [9, 9, 9], Ref: refKey)]);
-        Assert.Equal(
-            CacheSuffixGuard.Fingerprint([sameRefA])[0],
-            CacheSuffixGuard.Fingerprint([sameRefB])[0]);
-
-        var noRefA = new ChatMessage("m", ChatRole.User, [new ImagePart("image/png", [1, 2, 3])]);
-        var noRefB = new ChatMessage("m", ChatRole.User, [new ImagePart("image/png", [9, 9, 9])]);
-        Assert.NotEqual(
-            CacheSuffixGuard.Fingerprint([noRefA])[0],
-            CacheSuffixGuard.Fingerprint([noRefB])[0]);
     }
 
     [Fact]

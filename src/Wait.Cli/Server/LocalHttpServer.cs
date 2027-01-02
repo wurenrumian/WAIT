@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -179,8 +180,16 @@ public sealed class LocalHttpContext
     {
         ResponseStarted = true;
         var writer = new SseResponseWriter(_stream);
-        await writer.StartAsync(ct).ConfigureAwait(false);
-        return writer;
+        try
+        {
+            await writer.StartAsync(ct).ConfigureAwait(false);
+            return writer;
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
     }
 
     private static string ReasonPhrase(int code) => code switch
@@ -217,6 +226,8 @@ public sealed class LocalHttpServer : IAsyncDisposable
     private readonly byte[]? _bearerTokenBytes;
     private readonly TraceLogger _trace;
     private readonly CancellationTokenSource _stopCts = new();
+    private readonly ConcurrentDictionary<long, Task> _activeClients = new();
+    private long _clientSeq;
     private Task? _acceptTask;
     private int _disposed;
 
@@ -283,6 +294,18 @@ public sealed class LocalHttpServer : IAsyncDisposable
             }
         }
 
+        var active = _activeClients.Values.ToArray();
+        if (active.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(active).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         _stopCts.Dispose();
     }
 
@@ -313,7 +336,21 @@ public sealed class LocalHttpServer : IAsyncDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+            var id = Interlocked.Increment(ref _clientSeq);
+            var task = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+            _activeClients[id] = task;
+            _ = task.ContinueWith(
+                static (_, state) =>
+                {
+                    if (state is ValueTuple<ConcurrentDictionary<long, Task>, long> item)
+                    {
+                        item.Item1.TryRemove(item.Item2, out Task? _);
+                    }
+                },
+                (_activeClients, id),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -348,7 +385,25 @@ public sealed class LocalHttpServer : IAsyncDisposable
                     return;
                 }
 
-                await _handler(ctx, connCts.Token).ConfigureAwait(false);
+                var handling = _handler(ctx, connCts.Token);
+                if (handling.IsCompleted)
+                {
+                    await handling.ConfigureAwait(false);
+                    return;
+                }
+
+                // One request per connection. Only start reading for EOF after the entire
+                // body (including chunk framing) has been consumed.
+                var disconnect = WatchDisconnectAsync(stream, connCts);
+                try
+                {
+                    await handling.ConfigureAwait(false);
+                }
+                finally
+                {
+                    await connCts.CancelAsync().ConfigureAwait(false);
+                    await disconnect.ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -364,6 +419,28 @@ public sealed class LocalHttpServer : IAsyncDisposable
                 _trace.Log("serve", $"unhandled HTTP connection error: {ex.Message}");
             }
         }
+    }
+
+    private static async Task WatchDisconnectAsync(NetworkStream stream, CancellationTokenSource connection)
+    {
+        try
+        {
+            var buffer = new byte[256];
+            while (await stream.ReadAsync(buffer, connection.Token).ConfigureAwait(false) != 0)
+            {
+                // Pipelining is unsupported; extra input is not a disconnect.
+            }
+        }
+        catch (OperationCanceledException) when (connection.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (IOException)
+        {
+            // A reset has the same lifetime semantics as orderly EOF.
+        }
+
+        await connection.CancelAsync().ConfigureAwait(false);
     }
 
     private static bool IsAuthorized(IReadOnlyDictionary<string, string> headers, byte[] expectedToken)
@@ -431,7 +508,16 @@ public sealed class LocalHttpServer : IAsyncDisposable
 
         var method = requestLine[0].ToUpperInvariant();
         var rawTarget = requestLine[1];
-        ParseTarget(rawTarget, out var path, out var query);
+        string path;
+        Dictionary<string, string> query;
+        try
+        {
+            ParseTarget(rawTarget, out path, out query);
+        }
+        catch (UriFormatException)
+        {
+            return new ParsedRequest(null, 400, "Malformed request target.");
+        }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 1; i < lines.Length; i++)

@@ -402,15 +402,36 @@ public sealed class WaitControlServer : IAsyncDisposable
         PromptRequestDto body,
         CancellationToken ct)
     {
-        // Validate session existence before committing SSE 200 headers.
-        _ = _host.GetSession(sessionId);
-
         using var subscription = _host.Events.Subscribe(sessionId);
-        using var sse = await ctx.StartSseAsync(ct).ConfigureAwait(false);
+        using var owner = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var promptTask = _host.PromptAsync(sessionId, body.Prompt ?? string.Empty, body.Images, owner.Token);
+        // Surface admission errors (including session_busy) before sending SSE headers.
+        if (promptTask.IsFaulted || promptTask.IsCanceled)
+        {
+            await promptTask.ConfigureAwait(false);
+        }
 
-        var promptTask = _host.PromptAsync(sessionId, body.Prompt ?? string.Empty, body.Images, ct);
+        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task? pingTask = null;
         try
         {
+            using var sse = await ctx.StartSseAsync(ct).ConfigureAwait(false);
+            pingTask = Task.Run(async () =>
+            {
+                while (!pingCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(15), pingCts.Token).ConfigureAwait(false);
+                        await sse.WriteCommentAsync("ping", pingCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            }, CancellationToken.None);
+
             await foreach (var evt in subscription.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 var json = JsonSerializer.Serialize(evt, RuntimeJsonContext.Default.RuntimeEvent);
@@ -420,29 +441,50 @@ public sealed class WaitControlServer : IAsyncDisposable
                     break;
                 }
             }
+
+            await pingCts.CancelAsync().ConfigureAwait(false);
+            if (pingTask is not null)
+            {
+                try
+                {
+                    await pingTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            await sse.CompleteAsync(ct).ConfigureAwait(false);
         }
         catch
         {
-            _host.CancelTurn(sessionId);
+            await pingCts.CancelAsync().ConfigureAwait(false);
+            // A failed write can precede the read-side disconnect signal. Never cancel
+            // by session ID: a later turn may already own the same session.
+            await owner.CancelAsync().ConfigureAwait(false);
             throw;
         }
         finally
         {
-            try
+            await pingCts.CancelAsync().ConfigureAwait(false);
+            if (pingTask is not null)
             {
-                await promptTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Error event was already emitted onto the SSE stream.
+                try
+                {
+                    await pingTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
             }
 
             try
             {
-                await sse.CompleteAsync(CancellationToken.None).ConfigureAwait(false);
+                await promptTask.ConfigureAwait(false);
             }
-            catch
+            catch (RuntimeControlException)
             {
+                // turn_failed already carried the error onto the SSE stream.
             }
         }
     }

@@ -101,21 +101,21 @@ public sealed class ProviderAuthTests
     }
 
     [Fact]
-    public void ResolveApi_PrefersProviderApi_ElseModelApi_AndTrims()
+    public void ResolveApi_PrefersModelApi_ElseProviderApi_AndTrims()
     {
-        var withProviderApi = Request("openai-completions") with
-        {
-            Provider = ProviderFixtures.Provider("  anthropic-messages  ", auth: "none"),
-            Model = ProviderFixtures.Model("openai-completions") with { Api = "openai-responses" },
-        };
-        Assert.Equal("anthropic-messages", ProviderAuth.ResolveApi(withProviderApi));
-
         var withModelApi = Request("openai-completions") with
         {
-            Provider = ProviderFixtures.Provider(string.Empty, auth: "none"),
-            Model = ProviderFixtures.Model("openai-responses"),
+            Provider = ProviderFixtures.Provider("anthropic-messages", auth: "none"),
+            Model = ProviderFixtures.Model("openai-completions") with { Api = "  openai-responses  " },
         };
         Assert.Equal("openai-responses", ProviderAuth.ResolveApi(withModelApi));
+
+        var withProviderFallback = Request("openai-completions") with
+        {
+            Provider = ProviderFixtures.Provider("  anthropic-messages  ", auth: "none"),
+            Model = ProviderFixtures.Model(string.Empty),
+        };
+        Assert.Equal("anthropic-messages", ProviderAuth.ResolveApi(withProviderFallback));
     }
 
     [Fact]

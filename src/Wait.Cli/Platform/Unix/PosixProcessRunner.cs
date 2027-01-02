@@ -24,10 +24,6 @@ public sealed partial class PosixProcessRunner : IProcessRunner
     private const int SigKill = 9;
     private const int EIntr = 4;
 
-    private const int OutputLimitChars = 8 * 1024 * 1024;
-    private const int OutputKeepChars = 4 * 1024 * 1024;
-    private const string TruncationMarker = "\n[...output truncated...]";
-
     // Generous opaque buffers covering glibc (336 / 80 bytes), musl, and Darwin (8-byte pointers).
     private const nuint SpawnAttrBufferBytes = 512;
     private const nuint FileActionsBufferBytes = 256;
@@ -67,12 +63,12 @@ public sealed partial class PosixProcessRunner : IProcessRunner
 
         await using (child.ConfigureAwait(false))
         {
-            var stdout = new BoundedOutput(onStdout);
-            var stderr = new BoundedOutput(onStderr);
+            var stdout = new ProcessOutputPump.BoundedOutput(onStdout);
+            var stderr = new ProcessOutputPump.BoundedOutput(onStderr);
             using var stdoutReader = new StreamReader(child.StandardOutput, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
             using var stderrReader = new StreamReader(child.StandardError, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
-            var stdoutTask = PumpAsync(stdoutReader, stdout);
-            var stderrTask = PumpAsync(stderrReader, stderr);
+            var stdoutTask = ProcessOutputPump.PumpAsync(stdoutReader, stdout);
+            var stderrTask = ProcessOutputPump.PumpAsync(stderrReader, stderr);
 
             var effectiveTimeout = timeoutMs ?? shell.TimeoutMs;
             using var timeoutCts = new CancellationTokenSource();
@@ -464,66 +460,6 @@ public sealed partial class PosixProcessRunner : IProcessRunner
         return result;
     }
 
-    private static async Task PumpAsync(StreamReader reader, BoundedOutput output)
-    {
-        var buffer = new char[4096];
-        var line = new StringBuilder(256);
-        var skipLineFeed = false;
-        try
-        {
-            while (true)
-            {
-                var read = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
-                if (read <= 0)
-                {
-                    break;
-                }
-
-                for (var i = 0; i < read; i++)
-                {
-                    var ch = buffer[i];
-                    if (ch == '\r')
-                    {
-                        output.AddLine(line.ToString());
-                        line.Clear();
-                        skipLineFeed = true;
-                        continue;
-                    }
-
-                    if (ch == '\n')
-                    {
-                        if (skipLineFeed)
-                        {
-                            skipLineFeed = false;
-                            continue;
-                        }
-
-                        output.AddLine(line.ToString());
-                        line.Clear();
-                        continue;
-                    }
-
-                    skipLineFeed = false;
-                    if (line.Length < OutputLimitChars)
-                    {
-                        line.Append(ch);
-                    }
-                }
-            }
-
-            if (line.Length > 0)
-            {
-                output.AddLine(line.ToString());
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-    }
-
     private static int DecodeWaitStatus(int status)
     {
         var termSig = status & 0x7F;
@@ -533,50 +469,6 @@ public sealed partial class PosixProcessRunner : IProcessRunner
         }
 
         return 128 + termSig;
-    }
-
-    private sealed class BoundedOutput
-    {
-        private readonly Lock _gate = new();
-        private readonly StringBuilder _builder = new();
-        private readonly Action<string>? _onLine;
-        private bool _truncated;
-
-        public BoundedOutput(Action<string>? onLine)
-        {
-            _onLine = onLine;
-        }
-
-        public void AddLine(string line)
-        {
-            _onLine?.Invoke(line);
-            lock (_gate)
-            {
-                if (_truncated)
-                {
-                    return;
-                }
-
-                if (_builder.Length + line.Length + 1 > OutputLimitChars)
-                {
-                    var keep = Math.Min(OutputKeepChars, _builder.Length);
-                    _builder.Length = keep;
-                    _builder.Append(TruncationMarker);
-                    _truncated = true;
-                    return;
-                }
-
-                _builder.Append(line).Append('\n');
-            }
-        }
-
-        public override string ToString()
-        {
-            lock (_gate)
-            {
-                return _builder.ToString();
-            }
-        }
     }
 
     private sealed class PosixChildProcess : IChildProcess

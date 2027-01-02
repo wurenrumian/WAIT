@@ -669,7 +669,7 @@ public sealed class ConfigLoaderTests
                 "idle": { "thresholdTokens": 150000, "afterSeconds": 120 },
                 "summaryMaxTokens": 4096
               },
-              "context": { "reduction": { "minSavingTokens": 12000, "protectRecentTokens": 30000, "cacheTtlSeconds": 90 } },
+              "context": { "reduction": { "protectRecentTokens": 30000 } },
               "runtime": { "maxToolSteps": 12, "maxRequestImages": 3, "incompleteRecoveries": 2, "shutdownTimeoutMs": 5000 },
               "retry": { "attempts": 2, "maxDelayMs": 5000 },
               "mcp": { "idleTimeoutMs": 0 }
@@ -684,9 +684,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(150000, result.Config.Compaction.IdleThresholdTokens);
         Assert.Equal(120, result.Config.Compaction.IdleAfterSeconds);
         Assert.Equal(4096, result.Config.Compaction.SummaryMaxTokens);
-        Assert.Equal(12000, result.Config.Context!.Reduction!.MinSavingTokens);
-        Assert.Equal(30000, result.Config.Context.Reduction.ProtectRecentTokens);
-        Assert.Equal(90, result.Config.Context.Reduction.CacheTtlSeconds);
+        Assert.Equal(30000, result.Config.Context!.Reduction!.ProtectRecentTokens);
         Assert.Equal(12, result.Config.Runtime!.MaxToolSteps);
         Assert.Equal(3, result.Config.Runtime.MaxRequestImages);
         Assert.Equal(2, result.Config.Runtime.IncompleteRecoveries);
@@ -703,7 +701,7 @@ public sealed class ConfigLoaderTests
         t.WriteProject("", """
             {
               "compaction": { "agentCompactMinRatio": 5, "cooldownSteps": -4, "idle": { "thresholdTokens": -1, "afterSeconds": -2 }, "summaryMaxTokens": 0 },
-              "context": { "reduction": { "minSavingTokens": -9 } },
+              "context": { "reduction": { "protectRecentTokens": -9 } },
               "runtime": { "maxToolSteps": -5, "maxRequestImages": -1, "incompleteRecoveries": -1, "shutdownTimeoutMs": 50 },
               "retry": { "attempts": 99, "maxDelayMs": -5 }
             }
@@ -716,7 +714,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal(0, result.Config.Compaction.IdleThresholdTokens);
         Assert.Equal(0, result.Config.Compaction.IdleAfterSeconds);
         Assert.Equal(1, result.Config.Compaction.SummaryMaxTokens);
-        Assert.Equal(0, result.Config.Context!.Reduction!.MinSavingTokens);
+        Assert.Equal(0, result.Config.Context!.Reduction!.ProtectRecentTokens);
         Assert.Equal(0, result.Config.Runtime!.MaxToolSteps);
         Assert.Equal(0, result.Config.Runtime.MaxRequestImages);
         Assert.Equal(0, result.Config.Runtime.IncompleteRecoveries);
@@ -730,7 +728,7 @@ public sealed class ConfigLoaderTests
               "compaction": { "cooldownSteps": "fast", "idle": "nope" },
               "runtime": { "maxToolSteps": "many" },
               "retry": [],
-              "context": { "reduction": { "cacheTtlSeconds": "long" } }
+              "context": { "reduction": { "protectRecentTokens": "long" } }
             }
             """);
 
@@ -740,12 +738,12 @@ public sealed class ConfigLoaderTests
         Assert.Contains(invalid.Warnings, w => w.Contains("invalid compaction.idle", StringComparison.Ordinal));
         Assert.Contains(invalid.Warnings, w => w.Contains("invalid runtime.maxToolSteps", StringComparison.Ordinal));
         Assert.Contains(invalid.Warnings, w => w.Contains("invalid retry", StringComparison.Ordinal));
-        Assert.Contains(invalid.Warnings, w => w.Contains("invalid context.reduction.cacheTtlSeconds", StringComparison.Ordinal));
+        Assert.Contains(invalid.Warnings, w => w.Contains("invalid context.reduction.protectRecentTokens", StringComparison.Ordinal));
         Assert.Equal(3, invalid.Config.Compaction!.CooldownSteps);
         Assert.Equal(200_000, invalid.Config.Compaction.IdleThresholdTokens);
         Assert.Equal(0, invalid.Config.Runtime!.MaxToolSteps);
         Assert.Equal(3, invalid.Config.Retry!.Attempts);
-        Assert.Equal(300, invalid.Config.Context!.Reduction!.CacheTtlSeconds);
+        Assert.Equal(40000, invalid.Config.Context!.Reduction!.ProtectRecentTokens);
     }
 
     [Fact]

@@ -17,10 +17,6 @@ public sealed record CompactionCut(int FirstKeptIndex, bool IsSplitTurn, int Tur
 /// </summary>
 public static class CompactionPlanner
 {
-    /// <summary>Prompt fragment used when summarizing the earlier part of a split turn.</summary>
-    public const string SplitTurnInstruction =
-        "Summarize the earlier part of the current turn, before the retained tail, so it can be replaced by this summary.";
-
     /// <summary>
     /// Returns every index <c>k</c> in <c>(0, messages.Count)</c> where the conversation may be cut:
     /// <c>messages[k]</c> is a User or Assistant message and the prefix <c>[0..k)</c> ends on a

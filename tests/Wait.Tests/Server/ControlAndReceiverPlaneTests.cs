@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Cli;
@@ -246,6 +247,103 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
         Assert.Null(SessionStore.FindSessionFile(_sessionsRoot, sessionId));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PromptDisconnect_DuringSilentPermissionWait_SealsOnlyOwnerAndAllowsReload(bool stream)
+    {
+        await using var model = new FakeModelServer();
+        var target = Path.Combine(_cwd, "must-not-run.txt");
+        model.EnqueueSse(FakeModelServer.ToolCallResponse("write1", "write",
+            JsonSerializer.Serialize(new { path = target, content = "not approved" })));
+        using var trace = new TraceLogger(null);
+        using var factory = CreateFactory(WriteOverlayConfig(model.BaseUrl), trace);
+        await using var host = new WaitRuntimeHost(factory, defaultCwd: _cwd);
+        await using var server = new WaitControlServer(host, IPAddress.Loopback, 0);
+        server.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = deadline.Token;
+        var session = await host.OpenSessionAsync(new OpenSessionOptions(Mode: "ask"), ct);
+        var id = session.SessionId;
+        var route = $"/v1/sessions/{id}/prompt";
+        using var events = host.Events.Subscribe(id);
+        await using var reader = events.ReadAllAsync(ct).GetAsyncEnumerator();
+        async Task<RuntimeEvent> NextAsync(string type)
+        {
+            while (await reader.MoveNextAsync())
+            {
+                if (reader.Current.Type == type)
+                {
+                    return reader.Current;
+                }
+            }
+
+            throw new InvalidOperationException($"Event stream ended before {type}");
+        }
+
+        using var http = new HttpClient { BaseAddress = new Uri(server.BaseUrl) };
+        using (var owner = new TcpClient())
+        {
+            await owner.ConnectAsync(server.BoundEndPoint, ct);
+            const string body = "{\"prompt\":\"write\"}";
+            var accept = stream ? "text/event-stream" : "application/json";
+            var request = $"POST {route} HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\nContent-Length: {body.Length}\r\n\r\n{body}";
+            await owner.GetStream().WriteAsync(Encoding.ASCII.GetBytes(request), ct);
+            await NextAsync("permission_request");
+
+            // The events connection is only an observer. Wait for the server to close
+            // its side before checking that the original request still owns the turn.
+            using (var observer = new TcpClient())
+            {
+                await observer.ConnectAsync(server.BoundEndPoint, ct);
+                var socket = observer.GetStream();
+                await socket.WriteAsync(Encoding.ASCII.GetBytes($"GET /v1/sessions/{id}/events HTTP/1.1\r\nHost: localhost\r\n\r\n"), ct);
+                using var listener = new StreamReader(socket, Encoding.UTF8, leaveOpen: true);
+                Assert.Equal("HTTP/1.1 200 OK", await listener.ReadLineAsync(ct));
+                observer.Client.Shutdown(SocketShutdown.Send);
+                Assert.Contains(": connected", await listener.ReadToEndAsync(ct));
+            }
+
+            // A competing stream must not observe or cancel this turn.
+            using var competing = await http.PostAsync(route + "?stream=true", new StringContent(body), ct);
+            Assert.Equal(HttpStatusCode.Conflict, competing.StatusCode);
+            Assert.Single(host.Permissions.ListForSession(id));
+            if (stream)
+            {
+                using var sse = new StreamReader(owner.GetStream(), Encoding.UTF8, leaveOpen: true);
+                while (await sse.ReadLineAsync(ct) is { } line && line != "event: permission_request")
+                {
+                }
+
+                // Drain this event so the owner closes on a quiet connection, not a failed write.
+                Assert.StartsWith("data: ", await sse.ReadLineAsync(ct));
+                Assert.Equal("", await sse.ReadLineAsync(ct));
+            }
+        }
+
+        Assert.Equal("cancelled", (await NextAsync("turn_completed")).StopReason);
+        await NextAsync("session_closed");
+        Assert.Empty(host.Permissions.ListForSession(id));
+        Assert.False(SessionLock.IsLocked(_sessionsRoot, id));
+        using (var log = SessionStore.Open(_sessionsRoot, id))
+        {
+            Assert.NotNull(log);
+            var exit = Assert.Single(log.Entries, e => e.Type == SessionEventTypes.SessionExit);
+            Assert.Equal("client_disconnect", exit.Reason);
+            Assert.Equal(exit.Id, log.Entries[^1].Id);
+        }
+
+        model.EnqueueSse(FakeModelServer.TextResponse("resumed"));
+        using var loaded = await http.PostAsync($"/v1/sessions/{id}/load", new StringContent("{}"), ct);
+        Assert.Equal(HttpStatusCode.OK, loaded.StatusCode);
+        using var resumed = await http.PostAsync(route, new StringContent("{\"prompt\":\"continue\"}"), ct);
+        Assert.Equal(HttpStatusCode.OK, resumed.StatusCode);
+        Assert.Contains("resumed", await resumed.Content.ReadAsStringAsync(ct));
+        Assert.Equal(2, model.Requests.Count);
+        Assert.False(File.Exists(target));
+        Assert.Equal(id, host.GetSession(id).SessionId);
+    }
+
     [Fact]
     public async Task ControlServer_PromptStreamSse_AndInteractivePermissionRoundTrip_Work()
     {
@@ -290,6 +388,7 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
         var events = new List<string>();
         var sawResolved = false;
         var sawFinalText = false;
+        var toolStates = new List<string>();
         await using var stream = await streamResp.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(stream, Encoding.UTF8);
 
@@ -312,12 +411,28 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
                 using var doc = JsonDocument.Parse(line["data: ".Length..]);
                 if (eventName == "permission_request")
                 {
+                    Assert.Equal("call_perm_1", doc.RootElement.GetProperty("toolCallId").GetString());
+                    Assert.Equal(["allow_once", "allow_always", "reject_once", "reject_always"],
+                        doc.RootElement.GetProperty("options").EnumerateArray().Select(o => o.GetString()!).ToArray());
                     var reqId = doc.RootElement.GetProperty("requestId").GetString()!;
                     using var approveResp = await http.PostAsync(
                         $"/v1/sessions/{sessionId}/permissions/{reqId}",
                         new StringContent("""{"decision":"allow_once"}""", Encoding.UTF8, "application/json"),
                         cts.Token);
                     Assert.Equal(HttpStatusCode.OK, approveResp.StatusCode);
+                }
+                else if (eventName is "tool_call" or "tool_call_update")
+                {
+                    var update = doc.RootElement;
+                    Assert.Equal("call_perm_1", update.GetProperty("toolCallId").GetString());
+                    Assert.Equal(targetFile, Assert.Single(update.GetProperty("locations").EnumerateArray()).GetString());
+                    var status = update.GetProperty("status").GetString()!;
+                    toolStates.Add(status);
+                    if (status == "completed")
+                    {
+                        Assert.Contains(targetFile, update.GetProperty("text").GetString());
+                        Assert.DoesNotContain("approved content", line, StringComparison.Ordinal);
+                    }
                 }
                 else if (eventName == "permission_resolved")
                 {
@@ -338,6 +453,7 @@ public sealed class ControlAndReceiverPlaneTests : IDisposable
 
         Assert.Contains("permission_request", events);
         Assert.True(sawResolved);
+        Assert.Equal(["pending", "in_progress", "completed"], toolStates);
         Assert.True(sawFinalText);
         Assert.True(File.Exists(targetFile));
         Assert.Equal("approved content", File.ReadAllText(targetFile));

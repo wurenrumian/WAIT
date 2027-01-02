@@ -49,7 +49,7 @@ public sealed class McpResolveTests
                 },
             };
 
-            var session = new List<AcpMcpServer>
+            var session = new List<SessionMcpServerConfig>
             {
                 new("shared", Type: "http", Url: "http://session/shared"),
                 new("disabled-cfg", Type: "http", Url: "http://session/disabled"),
@@ -148,7 +148,7 @@ public sealed class McpStdioTests
             Func<FakeChildProcess, int, Task> script,
             WaitConfig config,
             McpManagerOptions? options = null,
-            IReadOnlyList<AcpMcpServer>? session = null)
+            IReadOnlyList<SessionMcpServerConfig>? session = null)
         {
             var context = new StdioTestContext();
             context.Runner = new FakeProcessRunner(script);

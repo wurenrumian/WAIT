@@ -15,9 +15,10 @@ public interface ICliCommand
 
 public static class CliHelp
 {
-    public static void Print(TextWriter output, IAcpDialect dialect)
+    public static void Print(TextWriter output, IAcpDialect? dialect = null)
     {
-        output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {dialect.AdvertisedVersion})");
+        var version = dialect?.AdvertisedVersion ?? WaitVersion.Current;
+        output.WriteLine($"WAIT (w8) — pure agent runtime (dialect version {version})");
         output.WriteLine("Usage:");
         output.WriteLine("  w8 acp [--config <path>] [--untrusted-project] [--trace-file <path>] [--trace-stderr]");
         output.WriteLine("  w8 serve [--addr 127.0.0.1:8787] [--token <value|env:VAR>] [--allow-remote] [--permission-mode interactive|allow-all|deny-ask]");
@@ -79,7 +80,7 @@ public sealed class MemoryCliCommand : ICliCommand
 
         if (parsed.ShowHelp)
         {
-            CliHelp.Print(stdout, new OrcaAcpDialect());
+            CliHelp.Print(stdout);
             return Task.FromResult(0);
         }
 
@@ -104,7 +105,7 @@ public sealed class DoctorCliCommand : ICliCommand
 
         if (parsed.ShowHelp)
         {
-            CliHelp.Print(stdout, new OrcaAcpDialect());
+            CliHelp.Print(stdout);
             return Task.FromResult(0);
         }
 
@@ -133,11 +134,11 @@ public sealed class VersionCliCommand : ICliCommand
 
         if (parsed.ShowHelp)
         {
-            CliHelp.Print(stdout, new OrcaAcpDialect());
+            CliHelp.Print(stdout);
             return Task.FromResult(0);
         }
 
-        stdout.WriteLine(new OrcaAcpDialect().AdvertisedVersion);
+        stdout.WriteLine(WaitVersion.Current);
         return Task.FromResult(0);
     }
 }
@@ -158,7 +159,7 @@ public sealed class HelpCliCommand : ICliCommand
             return Task.FromResult(2);
         }
 
-        CliHelp.Print(stdout, new OrcaAcpDialect());
+        CliHelp.Print(stdout);
         return Task.FromResult(0);
     }
 }

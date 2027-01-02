@@ -9,14 +9,13 @@ using Wait.Cli.Providers;
 namespace Wait.Cli.Session;
 
 /// <summary>
-/// Context maintenance collaborator: cache-gated automatic reductions, auto/idle/manual/overflow
+/// Context maintenance collaborator: auto/manual/overflow
 /// compaction with background pre-summary, and the overflow/missing-output recovery plans.
 /// </summary>
 public sealed class CompactionCoordinator : ICompactionCoordinator
 {
     private readonly CompactionDependencies _deps;
     private int _autoCompactCooldown;
-    private DateTimeOffset? _lastIdleCompactRequestAt;
 
     private readonly Lock _preSummaryGate = new();
     private int _preSummaryGeneration;
@@ -62,85 +61,6 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0 || _deps.IsDisposed();
 
-    /// <summary>
-    /// Runs the automatic reduction pass for the current step. Returns the fingerprints of the
-    /// inspected view when the view is unchanged (so the caller can reuse them for the request),
-    /// or null once a rewrite changed the view.
-    /// </summary>
-    public async Task<List<MessageFingerprint>?> MaybeAutoReduceAsync(SessionContextState state, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(state);
-        var model = _deps.CurrentModel();
-        if (model is null)
-        {
-            return null;
-        }
-
-        var cfg = Config;
-        var window = model.ContextWindow;
-        var trigger = cfg.TriggerTokens(window);
-        var view = _deps.BuildViewMessages();
-
-        // Prompt-cache suffix guard: pure appends keep the cached prefix hot; only a changed
-        // prefix / context epoch (compaction, reduction, image eviction, model/system switch) allows
-        // an automatic rewrite.
-        var currentFingerprints = CacheSuffixGuard.Fingerprint(view);
-        var contextChanged = state.ModelOrSystemChanged || state.LastRequestEpoch != state.ContextEpoch;
-        if (!CacheSuffixGuard.AllowsAutoReduction(state.LastRequestFingerprints, currentFingerprints, contextChanged))
-        {
-            return currentFingerprints;
-        }
-
-        var currentTokens = ContextTokenEstimator.Estimate(
-            view,
-            _deps.SystemEstimateTokens(),
-            _deps.ToolsEstimateTokens(),
-            state.UsageAnchor,
-            state.ContextEpoch);
-        var nearLimit = currentTokens >= window * CacheAwareGate.NearLimitRatio;
-        // Pure in-memory planning first: overflow logs are only materialized once the cache gate
-        // allows the rewrite, so a hot cache never leaks orphan local://N.log files.
-        var plan = _deps.Planner.ComputeAutoPlan(view, _deps.Store.Reductions, window, nearLimit);
-        if (plan.Entries.Count == 0)
-        {
-            return currentFingerprints;
-        }
-
-        var plannedSavings = plan.TotalSavingsTokens;
-        var gateInput = new CacheGateInput(
-            _deps.Time.GetUtcNow(),
-            state.LastModelRequestAt,
-            state.ModelOrSystemChanged,
-            currentTokens,
-            window,
-            state.LastReductionAt,
-            state.LastAutoReductionSavedTokens,
-            plannedSavings);
-        if (!_deps.Gate.ShouldRunAuto(gateInput))
-        {
-            return currentFingerprints;
-        }
-
-        var planned = _deps.Planner.MaterializeOverflow(plan);
-        foreach (var entry in planned)
-        {
-            _deps.Store.AppendReduction(entry);
-        }
-
-        if (planned.Count > 0)
-        {
-            state.LastReductionAt = _deps.Time.GetUtcNow();
-            state.LastAutoReductionSavedTokens = plannedSavings;
-            state.InvalidateAnchor();
-            _deps.MarkActivity();
-            _deps.Trace.Log("context", $"auto reduction: {planned.Count} entries");
-            await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
-            return null;
-        }
-
-        return currentFingerprints;
-    }
-
     public async Task<bool> TryAutoCompactAsync(ResolvedModel model, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -173,78 +93,6 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         return outcome.Applied;
     }
 
-    public async Task<bool> MaybeRunIdleCompactionAsync(bool ignoreActiveTurn, CancellationToken ct)
-    {
-        if (IsDisposed || (!ignoreActiveTurn && _deps.IsTurnActive()))
-        {
-            return false;
-        }
-
-        var cfg = Config;
-        if (!cfg.Auto)
-        {
-            return false;
-        }
-
-        var idleAfterSeconds = cfg.IdleAfterSeconds;
-        var idleThresholdTokens = cfg.IdleThresholdTokens;
-        if (idleAfterSeconds <= 0 || idleThresholdTokens <= 0)
-        {
-            return false;
-        }
-
-        var model = _deps.CurrentModel();
-        if (model is null || model.ContextWindow <= 0)
-        {
-            return false;
-        }
-
-        if (_autoCompactCooldown > 0)
-        {
-            return false;
-        }
-
-        if (_deps.State.LastModelRequestAt is not { } last)
-        {
-            return false;
-        }
-
-        var now = _deps.Time.GetUtcNow();
-        if (now - last < TimeSpan.FromSeconds(idleAfterSeconds) || _lastIdleCompactRequestAt == last)
-        {
-            return false;
-        }
-
-        var threshold = Math.Min(model.ContextWindow, idleThresholdTokens);
-        if (_deps.EstimateContextTokens() < threshold)
-        {
-            return false;
-        }
-
-        _lastIdleCompactRequestAt = last;
-        try
-        {
-            var outcome = await CompactCoreAsync(
-                manual: false,
-                options: new CompactionOptions(),
-                method: "idle",
-                allowPreSummaryCache: true,
-                ct).ConfigureAwait(false);
-            _deps.Trace.Log("context", $"idle compaction: applied={outcome.Applied}");
-            return outcome.Applied;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _deps.Trace.Log("context", $"idle compaction failed: {ex.Message}");
-            _autoCompactCooldown = CooldownSteps;
-            return false;
-        }
-    }
-
     public Task<CompactionOutcome> CompactAsync(CompactionTrigger trigger, CancellationToken ct) =>
         CompactAsync(trigger, focus: null, ct);
 
@@ -256,7 +104,6 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         var (manual, method, allowPreSummaryCache) = trigger switch
         {
             CompactionTrigger.Auto => (false, "auto", true),
-            CompactionTrigger.Idle => (false, "idle", true),
             CompactionTrigger.Manual => (true, "manual", false),
             CompactionTrigger.Overflow => (false, "overflow", false),
             CompactionTrigger.Incomplete => (false, "incomplete", false),
@@ -906,14 +753,41 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         return true;
     }
 
-    private async Task<CompactionOutcome> ApplyCachedPreSummaryAsync(
+    private Task<CompactionOutcome> ApplyCachedPreSummaryAsync(
         ResolvedModel model,
         CompactionPlan plan,
         PreSummaryCache cache,
         string compactionId,
+        CancellationToken ct) =>
+        CommitCompactionAsync(
+            model,
+            plan,
+            summaryText: cache.SummaryText,
+            notes: null,
+            method: "pre-summary",
+            usageModelId: cache.ModelId,
+            usage: cache.Usage,
+            durationMs: cache.DurationMs,
+            compactionId,
+            manual: false,
+            isPreSummaryCache: true,
+            ct);
+
+    private async Task<CompactionOutcome> CommitCompactionAsync(
+        ResolvedModel model,
+        CompactionPlan plan,
+        string summaryText,
+        string? notes,
+        string method,
+        string usageModelId,
+        SessionUsage usage,
+        long durationMs,
+        string compactionId,
+        bool manual,
+        bool isPreSummaryCache,
         CancellationToken ct)
     {
-        var summaryMessageText = SummaryBuilder.ComposeCompactionMessageText(cache.SummaryText, null);
+        var summaryMessageText = SummaryBuilder.ComposeCompactionMessageText(summaryText, notes);
         var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
         {
             new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
@@ -922,32 +796,62 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         var violations = ReductionReplayer.FindInvariantViolations(preview);
         if (violations.Count > 0)
         {
-            _deps.Trace.Log("context", "pre-summary cache discarded: " + string.Join("; ", violations));
-            return new CompactionOutcome(false, null, "invalid pre-summary");
+            if (isPreSummaryCache)
+            {
+                _deps.Trace.Log("context", "pre-summary cache discarded: " + string.Join("; ", violations));
+                return new CompactionOutcome(false, null, "invalid pre-summary");
+            }
+
+            var reason = "compaction result would break tool pairing: " + string.Join("; ", violations);
+            await TrySendCompactionFailedAsync(compactionId, reason).ConfigureAwait(false);
+            if (manual)
+            {
+                return new CompactionOutcome(false, _deps.Dialect.FormatCompactionFailed(reason), reason);
+            }
+
+            _deps.Trace.Log("context", $"auto compaction rejected: {reason}");
+            _autoCompactCooldown = CooldownSteps;
+            return new CompactionOutcome(false, null, reason);
         }
 
         var beforeTokens = plan.TokensBefore;
         var afterTokens = TokenEstimator.EstimateMessages(preview) + _deps.SystemEstimateTokens();
         _deps.Store.AppendCompaction(
-            cache.SummaryText,
+            summaryText,
             beforeTokens,
             afterTokens,
             plan.SummarizedIds,
             plan.FirstKeptEntryId,
-            "pre-summary");
-        _deps.Store.AppendModelUsage("compaction:pre-summary", cache.ModelId, cache.Usage, cache.DurationMs);
-        _deps.State.LastReductionAt = _deps.Time.GetUtcNow();
+            method,
+            notes);
+        _deps.Store.AppendModelUsage(
+            method == "manual" ? "compaction:manual" : $"compaction:{method}",
+            usageModelId,
+            usage,
+            durationMs);
         _deps.State.InvalidateAnchor();
         _deps.MarkActivity();
-        CheckProgressGate("pre-summary", model, beforeTokens, afterTokens);
-        _deps.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
+        CheckProgressGate(method, model, beforeTokens, afterTokens);
+        if (isPreSummaryCache)
+        {
+            _deps.Trace.Log("context", $"pre-summary applied: {plan.SummarizedIds.Count} events");
+        }
 
         await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
             SessionUpdate: "compaction_update",
             CompactionId: compactionId,
             Status: "completed",
-            Summary: [new AcpCompactionSummaryEntry("text", cache.SummaryText)]), ct).ConfigureAwait(false);
+            Summary: [new AcpCompactionSummaryEntry("text", summaryText)]), ct).ConfigureAwait(false);
         await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
+
+        if (manual)
+        {
+            return new CompactionOutcome(
+                true,
+                _deps.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {plan.SummarizedIds.Count} messages."),
+                null);
+        }
+
         return new CompactionOutcome(true, null, null);
     }
 
@@ -977,11 +881,13 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         var model = _deps.CurrentModel();
         if (model is null)
         {
-            throw _deps.Dialect.CreateNoModelSelectedError();
+            throw new SessionException(SessionErrorKind.NoModelSelected, "No model selected.");
         }
 
         var provider = _deps.Catalog.ProviderFor(model)
-            ?? throw _deps.Dialect.CreateProviderRequestFailedError($"provider '{model.Provider}' is not configured");
+            ?? throw new SessionException(
+                SessionErrorKind.ProviderFailed,
+                $"provider '{model.Provider}' is not configured");
         var plan = BuildCompactionPlan(manual, out var planError);
         if (plan is null)
         {
@@ -1045,63 +951,19 @@ public sealed class CompactionCoordinator : ICompactionCoordinator
         }
 
         var notes = string.IsNullOrWhiteSpace(options.Notes) ? null : options.Notes.Trim();
-        var summaryMessageText = SummaryBuilder.ComposeCompactionMessageText(finalSummary, notes);
-        var preview = new List<ChatMessage>(1 + plan.TailMessages.Count)
-        {
-            new("compaction-preview", ChatRole.User, [new TextPart(summaryMessageText)]),
-        };
-        preview.AddRange(plan.TailMessages);
-        var violations = ReductionReplayer.FindInvariantViolations(preview);
-        if (violations.Count > 0)
-        {
-            var reason = "compaction result would break tool pairing: " + string.Join("; ", violations);
-            await TrySendCompactionFailedAsync(compactionId, reason).ConfigureAwait(false);
-            if (manual)
-            {
-                return new CompactionOutcome(false, _deps.Dialect.FormatCompactionFailed(reason), reason);
-            }
-
-            _deps.Trace.Log("context", $"auto compaction rejected: {reason}");
-            _autoCompactCooldown = CooldownSteps;
-            return new CompactionOutcome(false, null, reason);
-        }
-
-        var beforeTokens = plan.TokensBefore;
-        var afterTokens = TokenEstimator.EstimateMessages(preview) + _deps.SystemEstimateTokens();
-        _deps.Store.AppendCompaction(
-            finalSummary,
-            beforeTokens,
-            afterTokens,
-            plan.SummarizedIds,
-            plan.FirstKeptEntryId,
+        return await CommitCompactionAsync(
+            model,
+            plan,
+            summaryText: finalSummary,
+            notes,
             method,
-            notes);
-        _deps.Store.AppendModelUsage(
-            method == "manual" ? "compaction:manual" : $"compaction:{method}",
-            model.Id,
+            usageModelId: model.Id,
             usage,
-            durationMs);
-        _deps.State.LastReductionAt = _deps.Time.GetUtcNow();
-        _deps.State.InvalidateAnchor();
-        _deps.MarkActivity();
-        CheckProgressGate(method, model, beforeTokens, afterTokens);
-
-        await _deps.Host.SendUpdateAsync(_deps.SessionId, new AcpSessionUpdate(
-            SessionUpdate: "compaction_update",
-            CompactionId: compactionId,
-            Status: "completed",
-            Summary: [new AcpCompactionSummaryEntry("text", finalSummary)]), ct).ConfigureAwait(false);
-        await _deps.SendUsageUpdateAsync(true, ct).ConfigureAwait(false);
-
-        if (manual)
-        {
-            return new CompactionOutcome(
-                true,
-                _deps.Dialect.FormatCompactionComplete(beforeTokens, afterTokens, $"Compacted {plan.SummarizedIds.Count} messages."),
-                null);
-        }
-
-        return new CompactionOutcome(true, null, null);
+            durationMs,
+            compactionId,
+            manual,
+            isPreSummaryCache: false,
+            ct).ConfigureAwait(false);
     }
 
     private async Task RunPreSummaryAsync(

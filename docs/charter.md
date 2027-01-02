@@ -14,7 +14,7 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 
 ## 定位
 
-- **纯运行时**：无 TUI、无 GUI；主入口是 stdio 上的 ACP 服务端（`w8 acp`），后续可另提供本机 HTTP/SSE 入口（`w8 serve`，见路线图），仍不提供 TUI/GUI。
+- **纯运行时**：无 TUI、无 GUI；主入口是 stdio 上的 ACP 服务端（`w8 acp`），另提供本机 HTTP/SSE 入口（`w8 serve`）。
 - **被 Orca chat UI 拉起**：只走「自定义 ACP agent」注册（`command=<w8.exe 绝对路径>, args=["acp"]`，通用 ACP 方言）；不再维护 `omp` 借壳路径。
 - **配置模型**：OpenCode 形状的 `config.jsonc`（JSONC + `$schema` + permissions + `mcp.servers`），分层合并。
 - **扩展能力**：只有 MCP（stdio / HTTP 服务器）。没有插件系统，没有进程内 JS/TS 扩展 API。
@@ -36,7 +36,6 @@ omp（oh-my-pi）大体设计不错，但内存占用太大，且带了很多不
 - omp 借壳兼容（omp 专用 argv/方言特判/omp 会话 JSONL 导出）；仅保留 `~/.omp/agent` 作为 Magpie 配置的只读输入
 - hashline / hash 编辑（omp 的 read/edit 行哈希锚点格式）：不做，`edit` 只做精确字符串替换（OpenCode v2 `oldString/newString/replaceAll`）
 - 把 WAIT 包装成 MCP server（明确不做：agent 宿主已有 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，不再反向套一层）
-- 当前不实现 `w8 serve`（记为后续，见路线图 / T-0020）
 
 ## 成功标准（v0）
 

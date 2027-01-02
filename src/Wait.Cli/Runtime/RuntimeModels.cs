@@ -70,6 +70,24 @@ public sealed class RuntimeEvent
     public IReadOnlyList<string>? Options { get; init; }
     public IReadOnlyList<string>? Locations { get; init; }
     public string? Error { get; init; }
+
+    // Foreground tool progress (tool_call_update with status in_progress; never persisted).
+    public string? Stage { get; init; }
+    public string? Reason { get; init; }
+    public long? ElapsedMs { get; init; }
+    public int? Lines { get; init; }
+    public long? Bytes { get; init; }
+    public string? Preview { get; init; }
+
+    // Subagent run lifecycle (run_started / run_progress / run_finished).
+    public string? RunId { get; init; }
+    public string? BatchId { get; init; }
+    public string? TurnId { get; init; }
+    public string? Agent { get; init; }
+    public long? Revision { get; init; }
+    public string? Name { get; init; }
+    public long? InputTokens { get; init; }
+    public long? OutputTokens { get; init; }
 }
 
 public sealed class PendingPermissionDto

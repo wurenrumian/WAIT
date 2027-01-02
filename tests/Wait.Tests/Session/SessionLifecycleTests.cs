@@ -67,6 +67,40 @@ public sealed class SessionLifecycleTests
         Assert.Equal("Resumed reply.", reply.Text);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionClose_DuringPermissionWait_CancelsAndSealsBeforeReload(bool notification)
+    {
+        await using var h = await RealAcpHarness.StartAsync();
+        var sid = await h.InitializeAndNewSessionAsync();
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse("pending", "shell", """{"command":"echo hi"}"""));
+        await h.SendAsync(PromptJson(3, sid, "run"));
+        using var permission = await h.ReadUntilMethodAsync("session/request_permission");
+        var close = $$$"""{"jsonrpc":"2.0","method":"session/close","params":{"sessionId":"{{{sid}}}"}}""";
+        if (notification)
+        {
+            await h.SendAsync(close);
+            Assert.Equal("cancelled", (await h.ReadPromptResultAsync(3).WaitAsync(TimeSpan.FromSeconds(5))).StopReason);
+            Assert.Null(h.Sessions.GetRuntime(sid));
+            // EOF must join a pending close even though the runtime has already been removed.
+            await h.Sessions.ShutdownAsync(TimeSpan.FromSeconds(3));
+        }
+        else
+        {
+            await h.SendAsync(close.Insert(1, "\"id\":4,"));
+            using var reply = await h.ReadUntilIdAsync(4).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(reply.RootElement.TryGetProperty("error", out _));
+        }
+
+        Assert.False(SessionLock.IsLocked(h.SessionRoot, sid));
+        using var log = SessionStore.Open(h.SessionRoot, sid);
+        Assert.NotNull(log);
+        Assert.Single(log.Entries, e => e.Type == SessionEventTypes.SessionExit);
+        Assert.Contains(log.Entries, e => e.ToolCallId == "pending" && e.Role == "toolResult" && e.IsError == true);
+        Assert.Single(h.ModelServer.Requests);
+    }
+
     [Fact]
     public async Task SessionClose_ConcurrentRequestsShareCompletionAndWriteSingleExit()
     {

@@ -20,7 +20,10 @@ public readonly record struct SseEvent(string? Event, ReadOnlyMemory<byte> DataU
 /// terminates on `data: [DONE]`, bounds line/event size, and treats a truncated final frame as a
 /// retryable provider failure.
 /// </summary>
-public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.DefaultMaxEventBytes)
+public sealed class SseReader(
+    Stream stream,
+    int maxEventBytes = SseReader.DefaultMaxEventBytes,
+    bool flushUnterminatedOnEof = false)
 {
     public const int DefaultMaxEventBytes = 8 * 1024 * 1024;
 
@@ -28,6 +31,7 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
     private readonly int _maxEventBytes = maxEventBytes > 0
         ? maxEventBytes
         : throw new ArgumentOutOfRangeException(nameof(maxEventBytes));
+    private readonly bool _flushUnterminatedOnEof = flushUnterminatedOnEof;
 
     /// <summary>True when the stream ended on an explicit <c>data: [DONE]</c> marker.</summary>
     public bool SawDoneMarker { get; private set; }
@@ -146,7 +150,11 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
                 }
             }
 
-            accumulator.Finish(_maxEventBytes);
+            var trailing = accumulator.Finish(_maxEventBytes, _flushUnterminatedOnEof);
+            if (trailing.Kind == SseLineKind.Event)
+            {
+                yield return new SseEvent(trailing.EventName, trailing.Payload);
+            }
         }
         finally
         {
@@ -263,22 +271,32 @@ public sealed class SseReader(Stream stream, int maxEventBytes = SseReader.Defau
             return new SseLineResult(SseLineKind.Continue);
         }
 
-        public void Finish(int maxEventBytes)
+        public SseLineResult Finish(int maxEventBytes, bool flushUnterminatedOnEof)
         {
             if (!_hasData)
             {
-                return;
+                return new SseLineResult(SseLineKind.Continue);
             }
 
             var payload = TrimBytes(_data.WrittenSpan);
             if (payload.Length == 0 || IsDoneBytes(payload))
             {
-                return;
+                return new SseLineResult(SseLineKind.Continue);
             }
 
             if ((long)_data.WrittenCount > maxEventBytes)
             {
                 throw new ProviderRequestException($"SSE event exceeded maximum size of {maxEventBytes} bytes");
+            }
+
+            if (flushUnterminatedOnEof)
+            {
+                var bytes = _data.WrittenSpan.ToArray();
+                var name = _eventName;
+                _data.Clear();
+                _hasData = false;
+                _eventName = null;
+                return new SseLineResult(SseLineKind.Event, name, bytes);
             }
 
             throw new ProviderRequestException(

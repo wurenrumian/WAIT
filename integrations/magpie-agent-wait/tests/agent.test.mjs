@@ -715,7 +715,14 @@ test("package.json declares the agent plugin and matches the module's icon", () 
   assert.equal(pkg.magpie.agent, "./wait.agent.js");
   assert.equal(pkg.magpie.icon, expectedIcon);
   assert.equal(agent.icon, expectedIcon);
-  assert.ok(iconSvg.includes("<svg") && iconSvg.includes("viewBox=\"0 0 64 64\""));
+  assert.ok(iconSvg.includes("<svg") && iconSvg.includes("viewBox=\"9.15 9.15 45.7 45.7\""));
+  // Transparent cutout: no background tile, so the mark sits directly on the
+  // Agents row / Installed list surface at 16-20px.
+  assert.ok(!iconSvg.includes("<rect"));
+  assert.equal(
+    iconSvg,
+    readFileSync(resolve(PLUGIN_DIR, "icon-orca.svg"), "utf8").replace(/\r\n/g, "\n"),
+  );
 
   for (const lang of ["en", "zh"]) {
     const summary = pkg.magpie.summary[lang];

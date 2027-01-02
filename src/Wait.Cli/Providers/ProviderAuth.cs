@@ -19,9 +19,9 @@ internal static class ProviderAuth
 
     public static string ResolveApi(ModelRequest request)
     {
-        var api = !string.IsNullOrWhiteSpace(request.Provider.Api)
-            ? request.Provider.Api
-            : request.Model.Api;
+        var api = !string.IsNullOrWhiteSpace(request.Model.Api)
+            ? request.Model.Api
+            : request.Provider.Api;
         return api?.Trim() ?? string.Empty;
     }
 

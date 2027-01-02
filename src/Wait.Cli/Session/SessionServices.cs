@@ -48,4 +48,10 @@ public sealed class SessionServices
 
     /// <summary>Optional extra tools registered per session before MCP tools (tests / host extensions).</summary>
     public IReadOnlyList<ITool>? ExtraTools { get; init; }
+
+    /// <summary>Effective read-only subagent authorization snapshot; null unless explicitly enabled.</summary>
+    internal SubagentPolicy? SubagentPolicy { get; init; }
+
+    /// <summary>Per-workspace-factory subagent slot scheduler (defaults to shared when omitted in tests).</summary>
+    internal SubagentScheduler? SubagentScheduler { get; init; }
 }

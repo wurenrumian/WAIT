@@ -431,7 +431,7 @@ public static class BenchCommand
                 }
 
                 var rawMessages = store.BuildRawMessages();
-                var planned = planner.PlanAuto(rawMessages, store.Reductions, contextWindow: 1_000_000, nearLimit: true);
+                var planned = planner.PlanShake(rawMessages, store.Reductions, ShakeMode.All);
                 foreach (var reduction in planned)
                 {
                     store.AppendReduction(reduction);

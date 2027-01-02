@@ -1,6 +1,6 @@
 # Orca 兼容契约
 
-Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad-server.js` 与 `app.asar`，2026-12-30 更新后的包；以下契约来自直接读打包代码）。Orca 是闭源 Electron 应用。
+Orca 版本基线：本机安装 **1.4.329**（`D:\Orca\resources\orcad-template\orcad-server.js` 与 `app.asar`，2026-12-31 更新后的包）；最新 release **v1.4.330**（2027-01-02）。以下契约来自直接读打包代码（1.4.327–1.4.329）与 v1.4.330 上游 PR/compare。Orca 是闭源 Electron 应用。
 
 ## Orca 的 ACP 支持现状（2026-12-30 复核）
 
@@ -108,7 +108,8 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 ## 宿主断开 / 退出 / 恢复语义（T-0035）
 
-- **Orca 后台服务 / relay 存活**：只要 stdin 未 EOF，`w8 acp` 保持服务——无空闲超时退出；后台 idle ticker 仅做 30min flush、300s idle compaction 与会话锁心跳；进行中的 turn 和挂起的 `session/request_permission` 保持等待，UI 重连后由 relay 补发回复。
+- **关会话与停止回合**：`session/close`（请求或无 id 通知）取消在途回合和审批、写入 `session_exit` 并释放锁。要立即重新加载，等待 close 请求成功后再发 `session/load`。`session/cancel` 只停止当前回合。
+- **连接仍在但界面消失**：如果宿主只隐藏 tab、既不发送关闭信号也不关闭管道，WAIT 无法区分这种情况和仍在等待用户审批的正常会话。不会用空闲时间猜测 tab 是否关闭；宿主须显式关闭会话或断开连接。
 - **宿主真正退出（stdin EOF / stdout 断管 EPIPE / Ctrl+C / SIGTERM / SIGHUP）**：
   1. stdout 写失败在 `NdjsonTransport`/`JsonRpcPeer` 内部捕获并升级为 peer closed（不抛未处理异常）；stdin EOF 或信号同样关闭 peer。
   2. 取消所有活动 turn、挂起权限请求与在飞反向请求（不等待模型流完成；语义同 `session/cancel`）。
@@ -135,7 +136,7 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 - **会话模式 `full` / `ask`**：`session/new` 与 `session/load` 响应带 `modes: { currentModeId, availableModes:[{id:"full",name:"Full access"},{id:"ask",name:"Ask"}] }`；Orca 发 `session/set_mode { sessionId, modeId }` 切换，随后收到 `session/update { sessionUpdate:"current_mode_update", currentModeId }`。`ask` 模式下 `read/glob/grep/mcp_search/webfetch/websearch/compact` 自动放行，`edit/shell/execute/MCP/external_directory` 一律弹审批（覆盖规则里的 allow），显式 deny 与 `policies` 硬拒绝仍优先；`ask` 模式不认跨会话持久批准，`allow_always` 只在本会话生效（选项名显示 `Always allow (this session)`）。新会话/加载默认 `full`。
 - **`usage_update` 实时上下文用量**：w8 在 `session/new`/`session/load` 后、每个 prompt 开始、每个模型请求发出前（估算）、模型流式生成期间（每 ≥5s 追加一次在途输出估算）、每次模型流结束（provider usage 归一化为输入总数 + 输出）、每个工具结果落盘后（估算视图 + 工具 schema）、compaction 完成后，以及 `session/set_model`/`session/set_config_option`/`/model` 成功切换模型后（上下文窗口 `size` 可能变化）主动发 `session/update` `{sessionUpdate:"usage_update", used, size}`（值不变不重复）；Orca 后端收到即翻成 `context.usage` 实时刷新，不依赖 `session/prompt` 返回。
 - **`w8` 自身本地斜杠命令**：`/model`、`/context`、`/shake`、`/compact [focus]`（宿主经 `available_commands_update` 展示；斜杠命令只走本地路由，不进模型）。`/skill:<name> [args]`（含 `input.hint` + `_meta{scope,path}`）与自定义 `/<command>` 展开进 prompt。
-- **已知限制：Orca 自定义 ACP agent 不把 `skill:<name>` 当 skill**（2027-01-01 核代码确认）：`wait` 走 `customAcpAgents` → 方言 `GENERIC_ACP_DIALECT`（1.4.328 打包名 `R9e`）未实现 `skillDescription`，`acpSessionSlashCommand`/`kne` 把所有 `availableCommands` 一律标 `kind:"command"`（`_meta.scope/path` 只有内置 x.ai 方言读）。Orca 渲染器只把 `kind==="skill"`（或 `omp` 的 `skill:` 前缀特判）作为可插入的 skill 项，其余斜杠命令在菜单激活时 Enter 直接发送；且自定义 agent 在 `NATIVE_CHAT_AGENT_PROFILES` 无条目、不经 skill 扫描。结果：从 `/` 菜单选中 `/skill:<name>` 立刻发出整个 prompt，不能在后面追加文本；手打 `/skill:<name> 你的文字` 不触发菜单则正常。根治需 Orca 侧改 generic 方言 `skillDescription`（上游 main 已支持无 path 的 reported skill，1.4.328 还不支持）；最新 release/上游 main 均未修，见 tmp/journal/2027-01-01.md；已提上游 issue：https://github.com/stablyai/orca/issues/101625。
+- **上游已修（Orca v1.4.330 起）：自定义 ACP agent 的 `skill:<name>` 当 skill；本机 1.4.329 仍是旧行为**（2027-01-02 核对）：≤1.4.329 的 `GENERIC_ACP_DIALECT` 未实现 `skillDescription`，`acpSessionSlashCommand`/`kne` 把所有 `availableCommands` 一律标 `kind:"command"`，从 `/` 菜单选中 `/skill:<name>` 立刻发出整个 prompt，不能在后面追加文本（手打 `/skill:<name> 你的文字` 不触发菜单则正常），见 tmp/journal/2027-01-01.md。Orca v1.4.330（2027-01-02 发布）随 PR [#101648](https://github.com/stablyai/orca/pull/101648)（issue [#101625](https://github.com/stablyai/orca/issues/101625)）在 `GENERIC_ACP_DIALECT` 增加 `skillDescription`：`skill:` 前缀、`_meta.type=skill`、或已知 scope + `SKILL.md` 路径 → `kind:"skill"`（可插入、补参数），普通命令仍 immediate-send；w8 已广播的 `input.hint` + `_meta{scope,path}` 无需改动；升级后实机验证归 T-0058。
 - **Effort 滑块 `configOptions`**：模型声明 `thinking.efforts` 时，`session/new`/`session/load` 响应与 `config_option_update` 发 `category:"thought_level"` 的 select 配置项（`id:"effort"`，值来自 efforts）；Orca 滑块改动走 `session/set_config_option`，w8 更新会话 effort（持久化到 `model_change`）并回 `config_option_update` + `{ configOptions }`；切换模型后也会刷新该配置项。
 - **Initialize 能力与临时探测会话（首屏 `/` 命令与模型列表）**：`initialize` 广告 `promptCapabilities.image:true`（允许 Orca 发送图片附件）、`sessionCapabilities.delete/close`。Orca 在无 live 会话时（新对话首屏/历史会话未恢复）通过 ACP 命令发现临时 `session/new` 读取 `available_commands_update`，模型列表探测同样临时建会话；两条路径都要求 `sessionCapabilities.delete`（或 Orca 侧 disposableStorage），否则命令发现直接返回 `commands:undefined`，首屏 `/` 菜单只剩 Orca 内置项。w8 实现 `session/delete`（移除 live runtime + 删除该会话 `.jsonl`，不动共享 cwd 目录/logs/blobs）与 `session/close`（释放运行时但保留会话，之后可 `session/load` 恢复）。
 
@@ -143,4 +144,4 @@ Orca 版本基线：本机 **1.4.327**（`D:\Orca\resources\orcad-template\orcad
 
 1. 自定义 ACP 路径：Orca UI 里注册/选择 `wait` 后的真实 argv/env、`session/new.mcpServers`、`session/set_model` 往返、`session/load` 恢复、权限弹窗（含 `ask` 模式 `session/set_mode`）与 Cancel；确认 `usage_update`/`session_info_update`/`available_commands_update` 在通用方言下照常显示；抓脱敏帧固化黄金 fixture。
 2. `session/new` 返回的 `models` 在 Orca 模型下拉框的渲染与切换（自定义 ACP 走 `session/set_model`）。
-3. 自定义 ACP agent 是否可用于子代理/automations（源码提示 non-bot automation 有限制）。
+3. 自定义 ACP agent 用于子代理/automations：v1.4.330 已支持 `worker-start` 监督会话（PR [#99924](https://github.com/stablyai/orca/pull/99924)）与 `orca agent launch`（PR [#99926](https://github.com/stablyai/orca/pull/99926)）；本机 1.4.329 仍拒绝，升级后实机核对。

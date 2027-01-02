@@ -39,9 +39,10 @@ public sealed class SessionWorkspaceFactory : IDisposable
     private readonly ISearchEngine _searchEngine;
     private readonly ModelRouter _router;
     private readonly bool _ownsRouter;
+    private readonly SubagentScheduler _subagentScheduler = new();
 
     public SessionWorkspaceFactory(
-        IAcpDialect dialect,
+        IAcpDialect? dialect,
         TraceLogger trace,
         WorkspaceFactoryOptions? options = null,
         OmpCompatSnapshot? compat = null,
@@ -51,9 +52,8 @@ public sealed class SessionWorkspaceFactory : IDisposable
         IImageCodec? imageCodec = null,
         ISearchEngine? searchEngine = null)
     {
-        ArgumentNullException.ThrowIfNull(dialect);
         ArgumentNullException.ThrowIfNull(trace);
-        _dialect = dialect;
+        _dialect = dialect ?? new OrcaAcpDialect();
         _trace = trace;
         _options = options ?? new WorkspaceFactoryOptions();
         _compat = compat ?? OmpCompatReader.Load(_options.OmpAgentDir);
@@ -70,6 +70,8 @@ public sealed class SessionWorkspaceFactory : IDisposable
     public IAcpDialect Dialect => _dialect;
 
     public TraceLogger Trace => _trace;
+
+    public OmpCompatSnapshot Compat => _compat;
 
     public WorkspaceFactoryOptions Options => _options;
 
@@ -89,7 +91,8 @@ public sealed class SessionWorkspaceFactory : IDisposable
             Cwd: effectiveCwd,
             OverlayPath: _options.OverlayConfigPath,
             OmpAgentDir: _options.OmpAgentDir,
-            UntrustedProject: _options.UntrustedProject));
+            UntrustedProject: _options.UntrustedProject,
+            PreloadedCompat: _compat));
     }
 
     public SessionServices Build(string cwd)
@@ -98,7 +101,12 @@ public sealed class SessionWorkspaceFactory : IDisposable
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(cwd);
 
-        var configResult = LoadConfig(effectiveCwd);
+        var (configResult, trustedResult) = ConfigLoader.LoadWithTrusted(new ConfigLoadOptions(
+            Cwd: effectiveCwd,
+            OverlayPath: _options.OverlayConfigPath,
+            OmpAgentDir: _options.OmpAgentDir,
+            UntrustedProject: _options.UntrustedProject,
+            PreloadedCompat: _compat));
 
         foreach (var warning in configResult.Warnings)
         {
@@ -106,6 +114,12 @@ public sealed class SessionWorkspaceFactory : IDisposable
         }
 
         var config = configResult.Config;
+        SubagentPolicy? subagentPolicy = null;
+        if (trustedResult is not null && config.Runtime?.Subagents is { Enabled: true })
+        {
+            subagentPolicy = SubagentPolicy.Build(configResult, trustedResult);
+        }
+
         var registry = new ToolRegistry();
         BuiltinTools.RegisterAll(
             registry,
@@ -142,6 +156,8 @@ public sealed class SessionWorkspaceFactory : IDisposable
             DisablePersistedApprovals = _options.DisablePersistedApprovals,
             McpOptions = _options.McpOptions,
             TimeProvider = _options.TimeProvider ?? TimeProvider.System,
+            SubagentPolicy = subagentPolicy,
+            SubagentScheduler = _subagentScheduler,
         };
     }
 

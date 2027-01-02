@@ -22,7 +22,7 @@ tags: [feature-matrix, roadmap]
 | 流式 `compaction_update` / `compaction_summary_chunk` | ✅ | 对应 omp `qwC` 回执 | T-0014 |
 | 实时 `usage_update`（回合中按模型 step/流式生成进度(≥5s 估算)/工具结果/compaction/模型切换推送，Orca 即时刷新 `context.usage`） | ✅ | 值不变去重；`used` = 归一化 input + output（cache 明细不重复加）；窗口取 `ContextWindow`；请求发出前补发估算；`/context` 与锚点估算共用 | T-0037/T-0057 |
 | `_session/steering` live steering | ❌ | omp 专用；已删除，未知方法返回 -32601；通用 ACP 用 `session/cancel` + 新 prompt | T-0028 |
-| `w8 serve`（HTTP/SSE 入口：`POST /rpc` + `GET /events`，loopback + bearer） | ⬜ | 已记入后续计划 | T-0020 |
+| `w8 serve` 与 `w8 run --attach` | ✅ | `/v1/*` HTTP/SSE；发起 prompt 的连接断开即取消并封存，独立事件订阅断开不影响任务 | T-0069/T-0070/T-0073 |
 | `w8 mcp`（把 WAIT 套成 MCP server） | ❌ | 用户否决：agent 宿主已有 MCP | — |
 | ACP Registry 打包 / 跨平台入口 | ⬜ | v1 | T-0016 |
 
@@ -56,12 +56,14 @@ tags: [feature-matrix, roadmap]
 | MCP 权限 action `<server>_<tool>` / resource `*` | ✅ | 对齐 OpenCode v2；stdio 启动传 `cwd`；子调用 action 用工具自身 action | T-0030 |
 | code-mode：`mcp_search` + `code_execute`（Jint 4.19.0 沙箱，同步 JS，超时/语句/内存限额） | ✅ | 子调用走权限/ACP 事件、不落盘 tool_result | T-0013 |
 | MCP 工具按需暴露（server 工具数 > `codeMode.maxDirectToolsPerServer`=12 或 schema token 预算 > `maxDirectSchemaTokens`=8000 时只经 `mcp_search`+`code_execute` 暴露；`codeMode.enabled:false` 全直接；`enabled` 三态 auto/true/false） | ✅ | 对齐 omp namespace 折叠 / OpenCode Code Mode；Magpie hub 67 工具实测固定开销 44,591→6,164 tokens（Tools 42,461→4,028）；隐藏工具顶层直调返回 Unknown tool | T-0046 |
-| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（带 `input.hint:"[arguments]"` 与 `_meta{scope,path}`）与自定义命令；已实测确认 Orca 自定义 ACP 方言（GENERIC_ACP_DIALECT）不认 `_meta`/`skill:` 前缀，所有命令一律 kind=command → 菜单选中即发送，无法追加文本（手打 `/skill:<name> 参数` 正常；根治需 Orca 侧改），见 [Orca 兼容](./orca-compat.md)「已知限制」；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；标题取原始输入；`command.agent/model/subtask` 仅元数据 | T-0018/T-0053/T-0054/T-0055 |
+| `skill://` 资源、技能渐进披露、自定义命令（`command` map + 目录，模板优先） | ✅ | `command://` 资源未实现（不需要）；`/skill:<name>` 与自定义 `/<command>` 展开进 prompt，`available_commands_update` 广告 `skill:<name>`（带 `input.hint:"[arguments]"` 与 `_meta{scope,path}`）与自定义命令；Orca ≤1.4.329 的通用方言（GENERIC_ACP_DIALECT）不认 `_meta`/`skill:` 前缀，所有命令一律 kind=command → 菜单选中即发送，无法追加文本（手打 `/skill:<name> 参数` 正常）；v1.4.330（PR #101648，issue #101625）已识别 `skill:` 前缀 / `_meta{scope,path→SKILL.md}` 为 `kind:"skill"`（插入可补参数），w8 无需改，见 [Orca 兼容](./orca-compat.md)「已知限制」；默认技能 roots 含 `~/.agents/skills`、`<cwd>/.wait/skills`、`<cwd>/.agents/skills`（存在时）；标题取原始输入；`command.agent/model/subtask` 仅元数据 | T-0018/T-0053/T-0054/T-0055 |
 | 系统提示（模板化渲染 + cwd/shell/工具说明/技能/命令/MCP/内部 URL；指令文件用户全局 → 项目祖先 `AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md` → `instructions`，`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；尾部 `<project-context>` 块） | ✅ | 对齐 omp 机制（T-0043）；内容按 w8 工具集/能力改写；无 CLAUDE.md/`.agents`/rules/plan 等 omp 扩展 | T-0043 |
 | `webfetch`（OpenCode 兼容：`url`/`format` markdown\|text\|html/`timeout`，HTML→markdown/text、charset 解码、2MiB/100k 字符截断，只读） | ✅ | 权限 action `webfetch`，resource=URL；2MB/100k 上限；仅 http/https | T-0038 |
 | `websearch`（`query`/`numResults`；默认 DuckDuckGo HTML 无 key，可选 Exa/Tavily `websearch.provider/apiKey/endpoint`；`websearch.enabled:false` 不注册） | ✅ | 权限 action `websearch`，resource=query；`{env:}` 注入 key | T-0038 |
 | `compact`（agent 主动请求压缩：`focus`/`keep`/`forNext`/`notes`） | ✅ | 工具只登记请求，下一模型步开头以 `method:"agent"` 执行；`notes` 原样保留在摘要后并可被下次压缩吸收；每 turn 一次；低于自动阈值一半直接跳过并提示继续；工具描述/system prompt 写明何时不要调用 | T-0045 |
-| `todo` 工具 / 后台 task 工具 / `task` 子代理 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉）；网络工具只做 `webfetch`/`websearch` | — |
+| 前台工具运行进度（`ToolUpdate` 进度快照：阶段/耗时/输出量；250 ms 合并、静默 5 s 刷新；终态前停报；不落盘不进模型） | ✅ | `ShellTool` 接 `IProcessRunner` 行回调 → `IToolProgress` → `ToolProgressReporter`；ACP 卡片标题 + `in_progress` 更新，HTTP `RuntimeEvent` 附 `stage/elapsedMs/lines/bytes/preview`；`runtime.toolProgress.preview:true` 才带脱敏尾部预览（≤4 KiB）；无进度宿主不建计时器/缓冲 | T-0081 |
+| 只读 `task` 子代理（`join`：并行、默认等待、聚合结果按输入顺序；每项 2 KiB/整批 8 KiB，大量溢出 `local://N.log`） | ✅ | `runtime.subagents` 显式启用；角色取受信层（项目层只能收窄）；固定只读工具集 `{read,glob,grep}` ∩ 父可见 ∩ 角色允许；独立内存循环、无父历史/技能/MCP/CodeMode/网络/写入/再派发；父子权限分判取更严，`ask` 返回 `approval_required`；`RunSupervisor`+`SubagentScheduler`（全局 4、每会话并发、回合预算、超时、取消/宽限 Interrupted）；根日志 `run_batch`/`run_terminal` 与重载补 `interrupted`；HTTP 发 `run_started/run_progress/run_finished`；`background` 模式未开放 | T-0082 |
+| `todo` 工具 / 后台 task 工具 / `apply_patch` | ❌ | omp 的整套工具不移植（用户指示：没用的 tools 去掉）；网络工具只做 `webfetch`/`websearch`；`task` 仅按上的只读 join 形态提供，不做后台与 `run_wait`/`run_cancel` | — |
 | `wait://session/*` 只读会话选择器 | ✅ | read/grep 读取渲染 transcript（offset/limit/literal/caseSensitive/context/limit），权限 resource 保持原始 URI | T-0029 |
 
 ## 4. 上下文管理（对标 omp）
@@ -70,15 +72,15 @@ tags: [feature-matrix, roadmap]
 |---|---|---|---|
 | L1 工具输出截断与溢出落盘（`local://N.log`、head/tail、行钳制、`max_lines`/`max_bytes`） | ✅ | `Context/ToolOutputTruncator.cs` | T-0011/T-0030 |
 | L2 图片缩放/转 JPEG/字节上限/逐出 | ✅ | WIC codec；超限时按张淘汰（`dropPartKinds: ["image:<n>"]`，原始消息 ID + 原始附件序号，重复 blob 按位置区分，旧整消息 `image` 仍兼容）；逐出时请求视图追加省略数量与保留顺序提示 | T-0011 |
-| L3/L4 `CacheAwareGate` + `ReductionPlanner`（append-only reduction、thinking/tool 输出/图片/elide） | ✅ | | T-0011 |
+| L3 冷恢复 shake（默认 200k、300s 或冷切模，净省 ≥40%）与 L4 手动 `/shake` | ✅ | `ReductionPlanner`、`SessionRuntime` | T-0011/T-0071 |
 | Token 估算（ASCII/非 ASCII 启发式 + framing + provider usage 锚定） | ✅ | `Context/ContextTokenEstimator.cs`；compaction/reduction/system 变化失效回退 | T-0011/T-0025 |
 | 自动阈值压缩 + 手动 `/compact [focus]` + `keepRecentTokens` | ✅ | | T-0014 |
 | agent 主动 `compact` 工具 + 每次请求尾部 `<context-usage>` 提示 + 触发指引 | ✅ | 与手动/自动共用同一压缩管线；`method:"agent"`；`focus`/`keep`/`forNext` 进入摘要提示，`notes` 原样保留在摘要消息后；连续 3 次相同工具调用+结果追加临时 `<tool-loop-hint>`（不落盘、不自动终止） | T-0045/后续 |
 | 后台预摘要（80% 预警、下轮零模型接入） | ✅ | | T-0014 |
 | 压缩切点不拆 `tool_use`/`tool_result` + split-turn 双摘要 + 落盘前配对校验 | ✅ | `Context/CompactionPlanner.cs`；切点/配对/回退测试 | T-0022 |
 | 溢出/length 恢复、压缩进度门与冷却、摘要分窗折叠/`<previous-summary>`/输出上限、`<files>` 段 | ✅ | `Context/SummaryBuilder.cs` + `SessionRuntime` 恢复路径 | T-0026 |
-| provider usage 锚定估算 + 逐轮 supersede/useless 缓存后缀守卫（≤8k）+ 空闲 30min flush | ✅ | `Context/ContextTokenEstimator.cs`、`CacheSuffixGuard`、`CacheAwareGate.MinReductionSavingTokens`、`TimeProvider` 注入 | T-0025 |
-| shake 增强（fence/大入参折叠、相关性评分、16k/4k 预设）、`skill://` 读保护、idle compaction（200k/300s） | ✅ | `ReductionPlanner`、`ReductionReplayer`、`ToolOutputTruncator`、`ReadTool` skill://、`SessionRuntime` idle compaction | T-0027 |
+| provider usage 锚定估算与空闲 30min flush | ✅ | `Context/ContextTokenEstimator.cs`、`TimeProvider` 注入 | T-0025 |
+| 手动 shake（fence/大入参折叠、16k/4k 预设）、`skill://` 读保护 | ✅ | `ReductionPlanner`、`ReductionReplayer`、`ToolOutputTruncator` | T-0027 |
 | omp 专有上下文机制（`context_notes`/`new_context`/`history://full`/snapcompact/spotlight/remote/tree） | ❌ | 只搬机制不搬工具/路由 | — |
 
 ## 5. 会话
@@ -107,7 +109,7 @@ tags: [feature-matrix, roadmap]
 | MCP `disabled` + timeout 对象、`mcp.<name>` 别名 | ✅ | `catalog` timeout 已接入 tools/list（缺省回退 execution）；stdio cwd 已传 | T-0030/T-0050 |
 | compaction 键映射（`auto`/`background`/`buffer`/`keep.tokens`/`reserved`）、tool_output（`max_lines`/`max_bytes`） | ✅ | | T-0030 |
 | 文件搜索顺序（直接文件远→近、`.wait` 目录远→近、用户级、managed） | ✅ | | T-0030 |
-| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/`compact`/MCP `<server>_<tool>`/`external_directory` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定；`ask` 模式 `compact`/`mcp_search` 自动放行 | T-0030/T-0038/T-0045 |
+| 权限动作表：`read`/`edit`/`glob`/`grep`/`shell`/`execute`/`webfetch`/`websearch`/`compact`/MCP `<server>_<tool>`/`external_directory`/`subagent` | ✅ | `external_directory` 已接入 Read/Edit/Write 权限前置检查；MCP 子调用用 `IMcpTool` 判定；`ask` 模式 `compact`/`mcp_search` 自动放行；`subagent` 在 `task` 整批校验后按角色名逐项检查（审批只展示角色/模型/范围/任务摘要） | T-0030/T-0038/T-0045/T-0082 |
 | `codeMode` 配置（`enabled` 三态 null=auto/true/false、`targets`、`timeoutMs`、`memoryLimitMb`、`maxOutputTokens`、`maxDirectToolsPerServer=12`、`maxDirectSchemaTokens=8000`） | ✅ | 负阈值归一化为 0（不限）；`w8 config schema` 暴露全部键 | T-0046 |
 | `w8 acp --untrusted-project`（单次忽略项目配置、指令、技能、命令、MCP；用户/overlay/managed 仍加载） | ✅ | 不保存信任状态；不做首次询问/信任 UI；默认仍信任项目（用户确认） | T-0066 |
 | 审批 `allow_always`/`reject_always` 会话级缓存 | ✅ | full 模式 `allow_always` 同时持久化到用户目录；`ask` 模式强制审批仅当前会话；`reject_always` 仅会话 | T-0010/T-0066 |

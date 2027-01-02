@@ -561,9 +561,9 @@ public sealed class Wave9UrgentFixesTests : IDisposable
     private sealed class NullHostSink : ISessionHostSink
     {
         public ValueTask SendUpdateAsync(string sessionId, AcpSessionUpdate update, CancellationToken ct) => ValueTask.CompletedTask;
-        public ValueTask SendToolUpdateAsync(string sessionId, AcpToolCallUpdate update, CancellationToken ct) => ValueTask.CompletedTask;
-        public Task<RequestPermissionResponse> RequestPermissionAsync(RequestPermissionParams request, CancellationToken ct) =>
-            Task.FromResult(new RequestPermissionResponse(new AcpPermissionOutcome("cancelled", null)));
+        public ValueTask SendToolUpdateAsync(string sessionId, ToolUpdate update, CancellationToken ct) => ValueTask.CompletedTask;
+        public Task<PermissionChoice> RequestPermissionAsync(ToolApprovalRequest request, CancellationToken ct) =>
+            Task.FromResult(PermissionChoice.Cancelled);
     }
 
     private sealed class StubToolSession(string cwd, string logsDirectory, string sessionId = "s-stub") : IToolExecutionSession
@@ -572,14 +572,9 @@ public sealed class Wave9UrgentFixesTests : IDisposable
         public string Cwd { get; } = cwd;
         public string LogsDirectory { get; } = logsDirectory;
         public bool ForceAsk(string action) => false;
-        public void MarkActivity() { }
-        public void AddPendingToolCall(string callId, string name) { }
-        public void RemovePendingToolCall(string callId) { }
-        public void AppendToolExecutionStart(string callId, string name, long startedAt, string? command, string? path) { }
-        public void AppendToolResult(string callId, string name, string output, bool isError, IReadOnlyList<ImagePart>? images) { }
-        public int SnapshotEntryCount() => 0;
+        public void RecordToolStart(SessionToolCall toolCall, string? command, string? path) { }
+        public Task RecordToolResultAsync(SessionToolCall toolCall, ToolResult result, CancellationToken ct) => Task.CompletedTask;
         public IReadOnlyList<string> GetWrittenToolResultCallIds(int fromEntryIndex) => [];
-        public Task SendUsageUpdateAsync(bool useEstimate, CancellationToken ct) => Task.CompletedTask;
         public CompactRequestResult RequestCompact(CompactRequestArgs request) => new(true, "ok");
     }
 

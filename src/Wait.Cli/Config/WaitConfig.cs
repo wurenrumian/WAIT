@@ -316,7 +316,7 @@ public sealed class CompactionConfig
     /// <summary>wait extension: steps to skip automatic compaction after one was attempted (default 3; 0 = no cooldown).</summary>
     public int CooldownSteps { get; set; } = 3;
 
-    /// <summary>wait extension: idle compaction gating (default 200k tokens after 300s without a model request).</summary>
+    /// <summary>wait extension: cold-resume shake (default 200k tokens after 300s or on a cold model switch).</summary>
     public CompactionIdleConfig? Idle { get; set; } = new();
 
     /// <summary>wait extension: cap on summary output tokens (default 16384).</summary>
@@ -338,10 +338,10 @@ public sealed class CompactionIdleConfig
     public const long DefaultThresholdTokens = 200_000;
     public const int DefaultAfterSeconds = 300;
 
-    /// <summary>Idle compaction trigger in tokens (capped by the model window; 0 = disabled).</summary>
+    /// <summary>Minimum context for cold-resume shake (0 = disabled).</summary>
     public long ThresholdTokens { get; set; } = DefaultThresholdTokens;
 
-    /// <summary>Seconds without a model request before idle compaction may run (0 = disabled).</summary>
+    /// <summary>Seconds since a request to the target model before treating it as cold (0 = disabled).</summary>
     public int AfterSeconds { get; set; } = DefaultAfterSeconds;
 }
 
@@ -353,18 +353,10 @@ public sealed class ContextConfig
 
 public sealed class ReductionConfig
 {
-    public const long DefaultMinSavingTokens = 8000;
     public const long DefaultProtectRecentTokens = 40000;
-    public const int DefaultCacheTtlSeconds = 300;
-
-    /// <summary>Minimum tokens an automatic reduction must save to be worth breaking the prompt cache (0 = any saving).</summary>
-    public long MinSavingTokens { get; set; } = DefaultMinSavingTokens;
 
     /// <summary>Most recent tokens automatic reductions must never touch.</summary>
     public long ProtectRecentTokens { get; set; } = DefaultProtectRecentTokens;
-
-    /// <summary>Seconds after which a prior model request counts as a cold prompt cache (0 = always cold).</summary>
-    public int CacheTtlSeconds { get; set; } = DefaultCacheTtlSeconds;
 }
 
 /// <summary>wait extension: runtime bounds (<c>runtime.*</c>).</summary>
@@ -387,6 +379,52 @@ public sealed class RuntimeConfig
 
     /// <summary>Graceful shutdown budget in milliseconds (100..60000).</summary>
     public int ShutdownTimeoutMs { get; set; } = DefaultShutdownTimeoutMs;
+
+    /// <summary>wait extension: foreground tool progress display (throttled coalesced updates).</summary>
+    public ToolProgressConfig ToolProgress { get; set; } = new();
+
+    /// <summary>wait extension: read-only subagent dispatch (<c>task</c> tool); disabled by default.</summary>
+    public SubagentsConfig? Subagents { get; set; }
+}
+
+/// <summary>wait extension: foreground tool progress options (<c>runtime.toolProgress.*</c>).</summary>
+public sealed class ToolProgressConfig
+{
+    public const int DefaultPreviewMaxBytes = 4096;
+    public const int MaxPreviewMaxBytes = 4096;
+
+    /// <summary>Emit a redacted tail preview of shell output; off by default.</summary>
+    public bool Preview { get; set; }
+
+    /// <summary>Upper bound in bytes for the redacted tail preview (0..4096).</summary>
+    public int PreviewMaxBytes { get; set; } = DefaultPreviewMaxBytes;
+}
+
+/// <summary>wait extension: read-only subagent limits (<c>runtime.subagents.*</c>).</summary>
+public sealed class SubagentsConfig
+{
+    public const int DefaultMaxConcurrent = 2;
+    public const int DefaultMaxRunsPerTurn = 4;
+    public const int DefaultMaxStepsPerRun = 12;
+    public const int DefaultTimeoutMs = 180_000;
+
+    /// <summary>Explicit opt-in; when false (default) the task tool is not registered.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>Authorized subagent role names (must also have agent mode subagent/all).</summary>
+    public List<string>? AllowedAgents { get; set; }
+
+    /// <summary>Concurrent subagent runs per root session.</summary>
+    public int MaxConcurrent { get; set; } = DefaultMaxConcurrent;
+
+    /// <summary>Maximum subagent runs accepted per root turn (queued/cancelled runs count).</summary>
+    public int MaxRunsPerTurn { get; set; } = DefaultMaxRunsPerTurn;
+
+    /// <summary>Maximum model steps per subagent run.</summary>
+    public int MaxStepsPerRun { get; set; } = DefaultMaxStepsPerRun;
+
+    /// <summary>Total wall-clock budget per run in milliseconds, including queue wait and tools.</summary>
+    public int TimeoutMs { get; set; } = DefaultTimeoutMs;
 }
 
 /// <summary>wait extension: provider retry policy (<c>retry.*</c>).</summary>
@@ -837,7 +875,8 @@ public sealed record ConfigLoadOptions(
     string? OmpAgentDir = null,
     IReadOnlyDictionary<string, string>? Env = null,
     string? ManagedPath = null,
-    bool UntrustedProject = false);
+    bool UntrustedProject = false,
+    OmpCompatSnapshot? PreloadedCompat = null);
 
 public sealed record ConfigSource(string Layer, string Path);
 

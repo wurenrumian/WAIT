@@ -23,7 +23,8 @@ public sealed class ReadTool : ITool
     private readonly WaitConfig _config;
     private readonly IImageCodec _imageCodec;
     private readonly WaitSessionReader _waitReader;
-    private IReadOnlyList<SkillInfo>? _skills;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<SkillInfo>> _skillsByCwd =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     public ReadTool(WaitConfig config, IImageCodec imageCodec) : this(config, imageCodec, sessionRoot: null)
     {
@@ -110,7 +111,7 @@ public sealed class ReadTool : ITool
 
         if (rawPath.StartsWith("skill://", StringComparison.OrdinalIgnoreCase))
         {
-            return ReadSkill(rawPath, offset, limit, maxPageBytes, maxLineChars);
+            return ReadSkill(invocation, rawPath, offset, limit, maxPageBytes, maxLineChars);
         }
 
         if (rawPath.StartsWith("local://", StringComparison.OrdinalIgnoreCase))
@@ -134,6 +135,7 @@ public sealed class ReadTool : ITool
     }
 
     private ToolResult ReadSkill(
+        ToolInvocation invocation,
         string rawPath,
         int offset,
         int limit,
@@ -145,7 +147,10 @@ public sealed class ReadTool : ITool
             return ToolArguments.Error($"Invalid skill URI: {rawPath}");
         }
 
-        var skills = _skills ??= SkillLoader.DiscoverFromConfig(_config);
+        var cwdKey = string.IsNullOrWhiteSpace(invocation.Cwd) ? string.Empty : Path.GetFullPath(invocation.Cwd);
+        var skills = _skillsByCwd.GetOrAdd(
+            cwdKey,
+            key => SkillLoader.DiscoverFromConfig(_config, string.IsNullOrEmpty(key) ? null : key));
         SkillInfo? match = null;
         foreach (var skill in skills)
         {
@@ -195,8 +200,7 @@ public sealed class ReadTool : ITool
             return ToolArguments.Error($"Invalid local log URI: {rawPath}");
         }
 
-        var store = new OverflowStore(invocation.LogsDirectory);
-        if (!store.TryRead(rawPath, out var content))
+        if (!OverflowStore.TryReadFromDirectory(invocation.LogsDirectory, rawPath, out var content))
         {
             return ToolArguments.Error($"Local log not found: {rawPath}");
         }

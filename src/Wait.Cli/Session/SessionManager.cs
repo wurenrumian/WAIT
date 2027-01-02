@@ -18,19 +18,16 @@ public sealed record SessionLaunchContext(IReadOnlyList<string> RawArgs);
 /// Implements <see cref="ISessionHostSink"/> so <see cref="SessionRuntime"/> never depends on this
 /// concrete type. The M0 probe constructor delegates to <see cref="ProbeSessionManager"/>.
 /// </summary>
-public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
+public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink, IToolProgressHost
 {
     private readonly SessionServices? _svc;
     private readonly Func<string, SessionServices>? _workspaceFactory;
     private readonly IAcpDialect _dialect;
     private readonly TraceLogger _trace;
-    private readonly ConcurrentDictionary<string, SessionRuntime> _runtimes = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task> _disposing = new(StringComparer.Ordinal);
+    private readonly SessionHostCore _hostCore;
     private readonly ConcurrentDictionary<string, PendingPrompt> _pending = new(StringComparer.Ordinal);
-    private readonly Lock _shutdownGate = new();
     private readonly ProbeSessionManager? _probe;
     private JsonRpcPeer? _peer;
-    private int _shuttingDown;
 
     /// <summary>Real runtime constructor (M1+).</summary>
     public SessionManager(SessionServices services) : this(services, null)
@@ -48,6 +45,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         _workspaceFactory = workspaceFactory;
         _dialect = services.Dialect;
         _trace = services.Trace;
+        _hostCore = new SessionHostCore(services.Trace);
     }
 
     /// <summary>M0 probe constructor (no config/model clients); forwards to <see cref="ProbeSessionManager"/>.</summary>
@@ -58,6 +56,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
     {
         _dialect = dialect;
         _trace = trace;
+        _hostCore = new SessionHostCore(trace);
         _probe = new ProbeSessionManager(dialect, compat, trace);
     }
 
@@ -84,39 +83,47 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
 
     private async Task<JsonElement> HandleRealRequestAsync(string method, JsonElement? parameters, CancellationToken ct)
     {
-        if (Volatile.Read(ref _shuttingDown) != 0)
+        if (_hostCore.IsShuttingDown)
         {
             throw new JsonRpcException(-32603, "Server is shutting down.");
         }
 
-        switch (method)
+        try
         {
-            case "initialize":
-                return HandleInitialize(parameters);
-            case "session/new":
-                return await HandleSessionNewAsync(parameters, ct).ConfigureAwait(false);
-            case "session/prompt":
-                return await HandleSessionPromptAsync(parameters, ct).ConfigureAwait(false);
-            case "session/set_model":
-                return await HandleSetModelAsync(parameters, ct).ConfigureAwait(false);
-            case "session/set_config_option":
-                return await HandleSetConfigOptionAsync(parameters, ct).ConfigureAwait(false);
-            case "session/set_mode":
-                return await HandleSetModeAsync(parameters, ct).ConfigureAwait(false);
-            case "session/load":
-                return await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false);
-            case "session/close":
-                return await HandleSessionCloseAsync(parameters, ct).ConfigureAwait(false);
-            case "session/delete":
-                return await HandleSessionDeleteAsync(parameters, ct).ConfigureAwait(false);
-            default:
-                throw new JsonRpcException(-32601, $"Method not found: {method}");
+            return method switch
+            {
+                "initialize" => HandleInitialize(parameters),
+                "session/new" => await HandleSessionNewAsync(parameters, ct).ConfigureAwait(false),
+                "session/prompt" => await HandleSessionPromptAsync(parameters, ct).ConfigureAwait(false),
+                "session/set_model" => await HandleSetModelAsync(parameters, ct).ConfigureAwait(false),
+                "session/set_config_option" => await HandleSetConfigOptionAsync(parameters, ct).ConfigureAwait(false),
+                "session/set_mode" => await HandleSetModeAsync(parameters, ct).ConfigureAwait(false),
+                "session/load" => await HandleSessionLoadAsync(parameters, ct).ConfigureAwait(false),
+                "session/close" => await HandleSessionCloseAsync(parameters, ct).ConfigureAwait(false),
+                "session/delete" => await HandleSessionDeleteAsync(parameters, ct).ConfigureAwait(false),
+                _ => throw new JsonRpcException(-32601, $"Method not found: {method}"),
+            };
+        }
+        catch (SessionException ex)
+        {
+            throw TranslateSessionException(ex);
         }
     }
 
+    private JsonRpcException TranslateSessionException(SessionException ex) => ex.Kind switch
+    {
+        SessionErrorKind.SessionNotFound => _dialect.CreateUnsupportedSessionError(ex.Subject ?? ex.Message),
+        SessionErrorKind.SessionBusy => _dialect.CreateSessionBusyError(),
+        SessionErrorKind.NoModelSelected => _dialect.CreateNoModelSelectedError(),
+        SessionErrorKind.UnknownModel => _dialect.CreateUnknownAcpModelError(ex.Subject ?? ex.Message),
+        SessionErrorKind.InvalidArgument => new JsonRpcException(-32602, ex.Message),
+        SessionErrorKind.ProviderFailed => _dialect.CreateProviderRequestFailedError(ex.Message),
+        _ => new JsonRpcException(-32603, ex.Message),
+    };
+
     /// <summary>Returns the live runtime for a session id (null when unknown or in probe mode).</summary>
     public SessionRuntime? GetRuntime(string sessionId) =>
-        _runtimes.TryGetValue(sessionId, out var runtime) ? runtime : null;
+        _hostCore.TryGet(sessionId, out var runtime) ? runtime : null;
 
     public void HandleNotification(string method, JsonElement? parameters)
     {
@@ -126,12 +133,20 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             return;
         }
 
-        if (Volatile.Read(ref _shuttingDown) != 0)
+        if (_hostCore.IsShuttingDown)
         {
             return;
         }
 
-        if (method == "session/cancel")
+        if (method == "session/close")
+        {
+            var id = parameters?.Deserialize(AcpJsonContext.Default.SessionCloseParams)?.SessionId;
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                _ = StartDisposingRuntimeAsync(id, "normal", "normal");
+            }
+        }
+        else if (method == "session/cancel")
         {
             var sessionId = SessionNotificationParams.TryReadCancelSessionId(parameters);
             if (sessionId is null)
@@ -140,7 +155,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             }
 
             _trace.Log("session", $"Cancelling active turn for {sessionId}");
-            if (_runtimes.TryGetValue(sessionId, out var runtime))
+            if (_hostCore.TryGet(sessionId, out var runtime))
             {
                 runtime.CancelActiveTurn();
             }
@@ -311,7 +326,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionPromptParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/prompt params.");
 
-        if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+        if (!_hostCore.TryGet(req.SessionId, out var runtime))
         {
             throw _dialect.CreateUnsupportedSessionError(req.SessionId);
         }
@@ -326,17 +341,14 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         var turnGateHeld = false;
         try
         {
-            if (Volatile.Read(ref _shuttingDown) != 0)
+            if (_hostCore.IsShuttingDown)
             {
                 turnCts.Cancel();
             }
 
-            // Serialize the whole turn (maintenance + model/tool loop) against idle compaction,
-            // model switches and session dispose.
+            // Serialize maintenance and the model/tool loop against model switches and disposal.
             await runtime.AcquireTurnGateAsync(turnCts.Token).ConfigureAwait(false);
             turnGateHeld = true;
-            // Idle flush / idle compaction run before the new turn's messages and model request.
-            await runtime.RunPreTurnMaintenanceAsync(turnCts.Token).ConfigureAwait(false);
             var stopReason = await runtime.ExecuteTurnAsync(req.Prompt ?? [], turnCts.Token).ConfigureAwait(false);
             return AcpJsonContext.ToElement(
                 new SessionPromptResponse(stopReason),
@@ -425,7 +437,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModeParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/set_mode params.");
 
-        if (_svc is null || !_runtimes.TryGetValue(req.SessionId, out var runtime))
+        if (_svc is null || !_hostCore.TryGet(req.SessionId, out var runtime))
         {
             throw _dialect.CreateUnsupportedSessionError(req.SessionId);
         }
@@ -473,7 +485,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetModelParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/set_model params.");
 
-        if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+        if (!_hostCore.TryGet(req.SessionId, out var runtime))
         {
             throw _dialect.CreateUnsupportedSessionError(req.SessionId);
         }
@@ -508,7 +520,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
         var req = parameters?.Deserialize(AcpJsonContext.Default.SessionSetConfigOptionParams)
             ?? throw new JsonRpcException(-32602, "Invalid session/set_config_option params.");
 
-        if (!_runtimes.TryGetValue(req.SessionId, out var runtime))
+        if (!_hostCore.TryGet(req.SessionId, out var runtime))
         {
             throw _dialect.CreateUnsupportedSessionError(req.SessionId);
         }
@@ -575,14 +587,14 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             ct);
     }
 
-    public ValueTask SendToolUpdateAsync(string sessionId, AcpToolCallUpdate update, CancellationToken ct)
+    public ValueTask SendToolUpdateAsync(string sessionId, ToolUpdate update, CancellationToken ct)
     {
         if (_peer is null)
         {
             throw new InvalidOperationException("Peer not attached.");
         }
 
-        var fitted = ToolDisplayBudget.FitToolUpdate(sessionId, update, _trace);
+        var fitted = ToolDisplayBudget.FitToolUpdate(sessionId, AcpToolDisplay.Update(update, _trace), _trace);
         return _peer.SendNotificationAsync(
             "session/update",
             new ToolSessionUpdateNotification(sessionId, fitted),
@@ -590,28 +602,43 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             ct);
     }
 
-    public Task<RequestPermissionResponse> RequestPermissionAsync(
-        RequestPermissionParams request,
-        CancellationToken ct) =>
-        RequestPermissionAsync(request.SessionId, request, ct);
-
-    private Task<RequestPermissionResponse> RequestPermissionAsync(
-        string sessionId,
-        RequestPermissionParams request,
-        CancellationToken ct)
+    public async Task<PermissionChoice> RequestPermissionAsync(ToolApprovalRequest request, CancellationToken ct)
     {
         if (_peer is null)
         {
             throw new InvalidOperationException("Peer not attached.");
         }
 
-        var withSession = ToolDisplayBudget.FitPermissionRequest(sessionId, request, _trace) with { SessionId = sessionId };
-        return _peer.SendRequestAsync(
-            "session/request_permission",
-            withSession,
-            AcpJsonContext.Default.RequestPermissionParams,
-            AcpJsonContext.Default.RequestPermissionResponse,
-            ct);
+        var prompt = AcpToolDisplay.Approval(request, _trace);
+        var fitted = ToolDisplayBudget.FitPermissionRequest(request.SessionId, prompt, _trace);
+        RequestPermissionResponse response;
+        try
+        {
+            response = await _peer.SendRequestAsync(
+                "session/request_permission",
+                fitted,
+                AcpJsonContext.Default.RequestPermissionParams,
+                AcpJsonContext.Default.RequestPermissionResponse,
+                ct).ConfigureAwait(false);
+        }
+        catch (JsonRpcException)
+        {
+            return PermissionChoice.Cancelled;
+        }
+
+        if (response.Outcome.Outcome != "selected")
+        {
+            return PermissionChoice.Cancelled;
+        }
+
+        return response.Outcome.OptionId switch
+        {
+            "allow_always" => PermissionChoice.AllowAlways,
+            "reject_always" => PermissionChoice.RejectAlways,
+            // Preserve ACP hosts that use custom allow option IDs.
+            { } id when id.StartsWith("allow", StringComparison.OrdinalIgnoreCase) => PermissionChoice.AllowOnce,
+            _ => PermissionChoice.RejectOnce,
+        };
     }
 
     public async ValueTask DisposeAsync()
@@ -636,17 +663,9 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             return;
         }
 
-        SessionRuntime[] runtimes;
-        lock (_shutdownGate)
+        if (!_hostCore.BeginShutdown(out var runtimes, out var closing))
         {
-            if (Volatile.Read(ref _shuttingDown) != 0)
-            {
-                return;
-            }
-
-            Volatile.Write(ref _shuttingDown, 1);
-            runtimes = _runtimes.Values.ToArray();
-            _runtimes.Clear();
+            return;
         }
 
         if (timeout < TimeSpan.Zero)
@@ -685,7 +704,7 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
             }
         }
 
-        if (runtimes.Length > 0)
+        if (runtimes.Length > 0 || closing.Length > 0)
         {
             var remaining = timeout - stopwatch.Elapsed;
             if (remaining < TimeSpan.FromMilliseconds(200))
@@ -693,10 +712,11 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
                 remaining = TimeSpan.FromMilliseconds(200);
             }
 
-            var disposeTasks = new Task[runtimes.Length];
+            var disposeTasks = new Task[runtimes.Length + closing.Length];
+            closing.CopyTo(disposeTasks, runtimes.Length);
             for (var i = 0; i < runtimes.Length; i++)
             {
-                disposeTasks[i] = DisposeRuntimeSafeAsync(runtimes[i], reason, kind);
+                disposeTasks[i] = _hostCore.DisposeSafeAsync(runtimes[i], reason, kind);
             }
 
             try
@@ -708,88 +728,17 @@ public sealed class SessionManager : IAcpSessionDispatcher, ISessionHostSink
                 // Bounded: critical session_exit + lock release happen synchronously in dispose.
             }
         }
-
-        _runtimes.Clear();
     }
 
-    /// <summary>
-    /// Registers a freshly opened runtime unless shutdown raced the open (in which case the runtime
-    /// is disposed immediately instead of leaking). Replacing an existing runtime disposes the old one.
-    /// </summary>
-    private async Task RegisterRuntimeAsync(SessionRuntime runtime)
-    {
-        SessionRuntime? displaced = null;
-        var shuttingDown = false;
-        lock (_shutdownGate)
-        {
-            if (Volatile.Read(ref _shuttingDown) != 0)
-            {
-                shuttingDown = true;
-            }
-            else
-            {
-                if (_runtimes.TryGetValue(runtime.SessionId, out var existing)
-                    && !ReferenceEquals(existing, runtime))
-                {
-                    displaced = existing;
-                }
+    private Task RegisterRuntimeAsync(SessionRuntime runtime) =>
+        _hostCore.RegisterAsync(
+            runtime,
+            displacedReason: "normal",
+            displacedKind: "normal",
+            static () => new JsonRpcException(-32603, "Server is shutting down."));
 
-                _runtimes[runtime.SessionId] = runtime;
-            }
-        }
-
-        if (shuttingDown)
-        {
-            await DisposeRuntimeSafeAsync(runtime, "shutdown", "normal").ConfigureAwait(false);
-            throw new JsonRpcException(-32603, "Server is shutting down.");
-        }
-
-        if (displaced is not null)
-        {
-            await DisposeRuntimeSafeAsync(displaced, "normal", "normal").ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// Removes a live runtime (if any) and returns the shared disposal task. Concurrent callers
-    /// for the same session await the same completion instead of returning before cleanup ends.
-    /// </summary>
-    private Task StartDisposingRuntimeAsync(string sessionId, string reason, string kind)
-    {
-        lock (_shutdownGate)
-        {
-            if (_runtimes.TryRemove(sessionId, out var runtime))
-            {
-                var task = DisposeRuntimeSafeAsync(runtime, reason, kind);
-                _disposing[sessionId] = task;
-                _ = task.ContinueWith(
-                    static (_, state) =>
-                    {
-                        var (map, id, expected) = ((ConcurrentDictionary<string, Task>, string, Task))state!;
-                        ((ICollection<KeyValuePair<string, Task>>)map).Remove(new KeyValuePair<string, Task>(id, expected));
-                    },
-                    (_disposing, sessionId, task),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                return task;
-            }
-
-            return _disposing.TryGetValue(sessionId, out var pending) ? pending : Task.CompletedTask;
-        }
-    }
-
-    private async Task DisposeRuntimeSafeAsync(SessionRuntime runtime, string reason, string kind)
-    {
-        try
-        {
-            await runtime.DisposeAsync(reason, kind).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _trace.Log("warn", $"session dispose failed: {ex.Message}");
-        }
-    }
+    private Task StartDisposingRuntimeAsync(string sessionId, string reason, string kind) =>
+        _hostCore.StartDisposing(sessionId, reason, kind).DisposeTask;
 
     private sealed record PendingPrompt(CancellationTokenSource TurnCts)
     {

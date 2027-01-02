@@ -245,9 +245,9 @@ public sealed class SessionLockTests : IDisposable
             var id = first.SessionId;
             Assert.True(File.Exists(SessionLock.GetLockPath(sessionRoot, id)));
 
-            var busy = await Assert.ThrowsAsync<JsonRpcException>(() =>
+            var busy = await Assert.ThrowsAsync<SessionException>(() =>
                 SessionRuntime.OpenAsync(services, manager, work, id, [], CancellationToken.None));
-            Assert.Equal(-32003, busy.Code);
+            Assert.Equal(SessionErrorKind.SessionBusy, busy.Kind);
 
             await first.DisposeAsync();
             Assert.False(File.Exists(SessionLock.GetLockPath(sessionRoot, id)));

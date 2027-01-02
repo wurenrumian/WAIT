@@ -49,7 +49,10 @@ public sealed class PolicyEngine
     /// Shell commands are additionally checked per compound-command segment and after stripping
     /// leading <c>NAME=value</c> assignments so hard denies cannot be sidestepped.
     /// </summary>
-    public bool IsDenied(string action, string resource)
+    public bool IsDenied(string action, string resource) =>
+        IsDenied(action, resource, parsedShell: null);
+
+    internal bool IsDenied(string action, string resource, ShellCommandPolicy.Parsed? parsedShell)
     {
         if (_rules.Length == 0)
         {
@@ -76,7 +79,7 @@ public sealed class PolicyEngine
             return true;
         }
 
-        var parsed = ShellCommandPolicy.Parse(rawResource);
+        var parsed = parsedShell ?? ShellCommandPolicy.Parse(rawResource);
         foreach (var candidate in parsed.Candidates)
         {
             if (EvaluateResource(normalizedAction, candidate) == PolicyEffect.Deny)
@@ -114,6 +117,7 @@ public sealed class PolicyEngine
     private PolicyEffect EvaluateResource(string action, string resource)
     {
         var candidate = NormalizeSlashes(action) + ":" + NormalizeSlashes(resource);
+        var isShell = IsShell(action);
         var ignoreCase = OperatingSystem.IsWindows();
         for (var i = _rules.Length - 1; i >= 0; i--)
         {
@@ -123,7 +127,7 @@ public sealed class PolicyEngine
                 continue;
             }
 
-            if (ResourceMatches(rule.Resource, candidate, ignoreCase))
+            if (ResourceMatches(rule.Resource, candidate, isShell, ignoreCase))
             {
                 return rule.Effect;
             }
@@ -132,11 +136,16 @@ public sealed class PolicyEngine
         return PolicyEffect.Allow;
     }
 
-    private static bool ResourceMatches(string pattern, string candidate, bool ignoreCase)
+    private static bool ResourceMatches(string pattern, string candidate, bool isShell, bool ignoreCase)
     {
         if (PermissionEngine.WildcardMatch(pattern, candidate, ignoreCase))
         {
             return true;
+        }
+
+        if (!isShell)
+        {
+            return false;
         }
 
         // OpenCode policy short form: "shell:git push *" also matches "shell:git push".

@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
-using Wait.Cli.Dialect;
 using Wait.Cli.Runtime;
 using Wait.Cli.Server;
 using Wait.Cli.Session;
@@ -322,7 +321,7 @@ public static class RunCommand
                 {
                     ownedTrace = new TraceLogger(traceFile, traceStderr);
                     ownedFactory = new SessionWorkspaceFactory(
-                        new OrcaAcpDialect(),
+                        dialect: null,
                         ownedTrace,
                         new WorkspaceFactoryOptions(
                             OverlayConfigPath: configPath,
@@ -353,23 +352,38 @@ public static class RunCommand
             using var client = new WaitControlClient(targetUrl, targetToken);
             using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             string? activeSessionId = null;
+            var openedFreshAttachedSession = false;
+            var cancelRequested = 0;
 
             ConsoleCancelEventHandler cancelHandler = (_, e) =>
             {
                 e.Cancel = true;
                 var sid = activeSessionId;
-                if (!string.IsNullOrEmpty(sid))
+                var isFirstCancel = Interlocked.Increment(ref cancelRequested) == 1;
+                if (isFirstCancel && !string.IsNullOrEmpty(sid))
                 {
+                    // Prefer graceful /cancel so attached servers keep the session open; fall back
+                    // to aborting the HTTP stream if the server does not settle within 2 seconds.
                     _ = Task.Run(async () =>
                     {
                         try
                         {
                             await client.CancelTurnAsync(sid, CancellationToken.None).ConfigureAwait(false);
+                            await Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
                         }
                         catch
                         {
                         }
+
+                        try
+                        {
+                            turnCts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
                     }, CancellationToken.None);
+                    return;
                 }
 
                 try
@@ -417,6 +431,7 @@ public static class RunCommand
                             Effort = effort,
                         },
                         turnCts.Token).ConfigureAwait(false);
+                    openedFreshAttachedSession = !string.IsNullOrWhiteSpace(attachUrl);
                 }
 
                 activeSessionId = snapshot.SessionId;
@@ -464,7 +479,10 @@ public static class RunCommand
                             return Task.FromResult("reject_once");
                         }
 
-                        stderr.Write($"\n[permission] {permEvt.Title ?? permEvt.Kind ?? permEvt.ToolCallId} — allow? [y/N/a]: ");
+                        var detail = string.IsNullOrWhiteSpace(permEvt.Summary)
+                            ? string.Empty
+                            : $" ({permEvt.Summary})";
+                        stderr.Write($"\n[permission] {permEvt.Title ?? permEvt.Kind ?? permEvt.ToolCallId}{detail} — allow? [y/N/a]: ");
                         stderr.Flush();
                         var answer = Console.In.ReadLine()?.Trim().ToLowerInvariant();
                         var decision = answer switch
@@ -495,6 +513,11 @@ public static class RunCommand
 
                 return response.StopReason is "end_turn" ? 0 : 3;
             }
+            catch (OperationCanceledException)
+            {
+                stderr.WriteLine("cancelled.");
+                return 3;
+            }
             catch (RuntimeControlException ex)
             {
                 stderr.WriteLine($"error ({ex.Code}): {ex.Message}");
@@ -508,6 +531,17 @@ public static class RunCommand
             finally
             {
                 Console.CancelKeyPress -= cancelHandler;
+                if (openedFreshAttachedSession && !string.IsNullOrEmpty(activeSessionId))
+                {
+                    try
+                    {
+                        using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await client.CloseSessionAsync(activeSessionId, closeCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
         }
         finally

@@ -83,6 +83,18 @@ public sealed class RealAcpHarness : IAsyncDisposable
                 Env: new Dictionary<string, string>()));
             var registry = new ToolRegistry();
             BuiltinTools.RegisterAll(registry, result.Config, processRunner, fileStore, imageCodec, searchEngine);
+            SubagentPolicy? subagentPolicy = null;
+            if (result.Config.Runtime?.Subagents is { Enabled: true })
+            {
+                var trusted = ConfigLoader.Load(new ConfigLoadOptions(
+                    Cwd: cwd,
+                    OverlayPath: configPath,
+                    OmpAgentDir: agentDir,
+                    Env: new Dictionary<string, string>(),
+                    UntrustedProject: true));
+                subagentPolicy = SubagentPolicy.Build(result, trusted);
+            }
+
             return new SessionServices
             {
                 Dialect = dialect,
@@ -103,6 +115,7 @@ public sealed class RealAcpHarness : IAsyncDisposable
                 SessionRootOverride = sessionRoot,
                 ApprovalsPath = ApprovalsPath,
                 McpOptions = mcpOptions,
+                SubagentPolicy = subagentPolicy,
             };
         }
 

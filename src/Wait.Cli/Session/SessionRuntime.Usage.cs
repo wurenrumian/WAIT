@@ -101,6 +101,7 @@ public sealed partial class SessionRuntime
 
     private async Task SendTextAsync(string text, CancellationToken ct)
     {
+        _activeTurnText?.Append(text);
         await _host.SendUpdateAsync(SessionId, new AcpSessionUpdate(
             SessionUpdate: "agent_message_chunk",
             Content: new AcpContentBlock("text", Text: text)), ct).ConfigureAwait(false);

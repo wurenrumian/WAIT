@@ -102,15 +102,19 @@ public sealed class OverflowStore
         }
     }
 
-    public bool TryRead(string localUri, out string content)
+    public bool TryRead(string localUri, out string content) =>
+        TryReadFromDirectory(LogsDirectory, localUri, out content);
+
+    public static bool TryReadFromDirectory(string logsDirectory, string localUri, out string content)
     {
         content = string.Empty;
-        if (!PermissionEngine.TryParseSafeLocalLog(localUri, out var number))
+        if (string.IsNullOrWhiteSpace(logsDirectory) ||
+            !PermissionEngine.TryParseSafeLocalLog(localUri, out var number))
         {
             return false;
         }
 
-        var path = PathFor(number);
+        var path = Path.Combine(logsDirectory, $"{number}.log");
         if (!File.Exists(path))
         {
             return false;

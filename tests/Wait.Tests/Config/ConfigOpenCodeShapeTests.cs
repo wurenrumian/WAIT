@@ -116,7 +116,7 @@ public sealed class ConfigOpenCodeShapeTests
         Assert.Equal("C:/work", mcp.Servers["github"].Cwd);
         Assert.Contains(result.Warnings, w => w.Contains("enabled is deprecated, use disabled", StringComparison.Ordinal));
 
-        var session = new List<AcpMcpServer> { new("remote", Type: "http", Url: "http://session/mcp") };
+        var session = new List<SessionMcpServerConfig> { new("remote", Type: "http", Url: "http://session/mcp") };
         var specs = McpManager.ResolveServers(result.Config, null, session);
         Assert.Equal(["github", "plain", "timed"], specs.Select(s => s.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
 

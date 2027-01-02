@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
-using Wait.Cli.Protocol;
 using Wait.Cli.Session;
 using Wait.Tests.Platform;
 using Xunit;
@@ -10,11 +9,8 @@ namespace Wait.Tests.Session;
 
 public sealed class PermissionCoordinatorTests
 {
-    private static AcpPermissionToolCall ToolCall() =>
-        new("call_1", "shell", "execute", "pending", null);
-
-    private static Task<RequestPermissionResponse> Select(string optionId) =>
-        Task.FromResult(new RequestPermissionResponse(new AcpPermissionOutcome("selected", optionId)));
+    private static ToolApprovalRequest ToolCall(bool sessionOnly = false) =>
+        new("session", new ToolCallInfo("call_1", "shell", "execute", default), SessionOnly: sessionOnly);
 
     private static PermissionEngine Engine(params PermissionRule[] rules) => new(rules);
 
@@ -38,7 +34,7 @@ public sealed class PermissionCoordinatorTests
 
         var outcome = await first.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcome);
 
         Assert.False(File.Exists(Path.Combine(workspace, ".wait", "always-allow.json")));
@@ -61,7 +57,7 @@ public sealed class PermissionCoordinatorTests
             (_, _) =>
             {
                 asked = true;
-                return Select("allow_once");
+                return Task.FromResult(PermissionChoice.AllowOnce);
             },
             CancellationToken.None);
 
@@ -94,7 +90,7 @@ public sealed class PermissionCoordinatorTests
             (_, _) =>
             {
                 askedA = true;
-                return Select("allow_always");
+                return Task.FromResult(PermissionChoice.AllowAlways);
             },
             CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcomeA);
@@ -110,7 +106,7 @@ public sealed class PermissionCoordinatorTests
             (_, _) =>
             {
                 askedB = true;
-                return Select("allow_once");
+                return Task.FromResult(PermissionChoice.AllowOnce);
             },
             CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcomeB);
@@ -138,7 +134,7 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var denied = await first.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("reject_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.RejectAlways), CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Deny, denied);
         Assert.False(File.Exists(storePath));
 
@@ -151,7 +147,7 @@ public sealed class PermissionCoordinatorTests
             (_, _) =>
             {
                 asked = true;
-                return Select("reject_once");
+                return Task.FromResult(PermissionChoice.RejectOnce);
             },
             CancellationToken.None);
 
@@ -172,18 +168,16 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
 
         var outcome = await first.AuthorizeAsync(
-            "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None,
-            forceAsk: true);
+            "shell", "echo one", "shell", ToolCall(sessionOnly: true),
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcome);
         Assert.False(File.Exists(storePath));
 
         // Same session: the session-scoped grant covers the next ask-mode prompt.
         var repeat = await first.AuthorizeAsync(
-            "shell", "echo two", "shell", ToolCall(),
+            "shell", "echo two", "shell", ToolCall(sessionOnly: true),
             (_, _) => throw new InvalidOperationException("Session grant should cover repeat call."),
-            CancellationToken.None,
-            forceAsk: true);
+            CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, repeat);
 
         // New session: ask mode must prompt again.
@@ -192,14 +186,13 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var asked = false;
         var next = await second.AuthorizeAsync(
-            "shell", "echo three", "shell", ToolCall(),
+            "shell", "echo three", "shell", ToolCall(sessionOnly: true),
             (_, _) =>
             {
                 asked = true;
-                return Select("allow_once");
+                return Task.FromResult(PermissionChoice.AllowOnce);
             },
-            CancellationToken.None,
-            forceAsk: true);
+            CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, next);
         Assert.True(asked);
     }
@@ -217,20 +210,19 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         await fullMode.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
         Assert.True(File.Exists(storePath));
 
         // Even in the same coordinator, a full-mode grant does not silently satisfy ask mode.
         var sameSessionAsked = false;
         var sameSessionOutcome = await fullMode.AuthorizeAsync(
-            "shell", "echo same-session", "shell", ToolCall(),
+            "shell", "echo same-session", "shell", ToolCall(sessionOnly: true),
             (_, _) =>
             {
                 sameSessionAsked = true;
-                return Select("allow_once");
+                return Task.FromResult(PermissionChoice.AllowOnce);
             },
-            CancellationToken.None,
-            forceAsk: true);
+            CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, sameSessionOutcome);
         Assert.True(sameSessionAsked);
 
@@ -239,14 +231,13 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var asked = false;
         var outcome = await askMode.AuthorizeAsync(
-            "shell", "echo two", "shell", ToolCall(),
+            "shell", "echo two", "shell", ToolCall(sessionOnly: true),
             (_, _) =>
             {
                 asked = true;
-                return Select("allow_once");
+                return Task.FromResult(PermissionChoice.AllowOnce);
             },
-            CancellationToken.None,
-            forceAsk: true);
+            CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcome);
         Assert.True(asked);
     }
@@ -268,10 +259,10 @@ public sealed class PermissionCoordinatorTests
 
         await first.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
         await second.AuthorizeAsync(
             "external_directory", @"C:\outside", "read", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
 
         using var doc = JsonDocument.Parse(File.ReadAllText(storePath));
         var entries = doc.RootElement.GetProperty("entries").EnumerateArray()
@@ -296,7 +287,7 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         var outcome = await coordinator.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
         Assert.Equal(PermissionOutcomeKind.Allow, outcome);
 
         using var doc = JsonDocument.Parse(File.ReadAllText(storePath));
@@ -329,7 +320,7 @@ public sealed class PermissionCoordinatorTests
                 trace: null));
         var outcome = await coordinator.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
 
         Assert.Equal(PermissionOutcomeKind.Allow, outcome);
     }
@@ -347,7 +338,7 @@ public sealed class PermissionCoordinatorTests
             new AlwaysAllowStore(workspace, storePath, new AtomicFileStore(), trace: null));
         await fullMode.AuthorizeAsync(
             "shell", "echo one", "shell", ToolCall(),
-            (_, _) => Select("allow_always"), CancellationToken.None);
+            (_, _) => Task.FromResult(PermissionChoice.AllowAlways), CancellationToken.None);
 
         var policies = new PolicyEngine(
         [

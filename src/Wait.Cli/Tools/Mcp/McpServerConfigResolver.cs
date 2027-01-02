@@ -1,8 +1,17 @@
 using System.Text;
 using Wait.Cli.Config;
-using Wait.Cli.Protocol;
 
 namespace Wait.Cli.Tools.Mcp;
+
+/// <summary>Protocol-neutral per-session MCP server override passed into the runtime.</summary>
+public sealed record SessionMcpServerConfig(
+    string Name,
+    string? Type = null,
+    string? Command = null,
+    IReadOnlyList<string>? Args = null,
+    string? Url = null,
+    IReadOnlyDictionary<string, string>? Env = null,
+    IReadOnlyDictionary<string, string>? Headers = null);
 
 /// <summary>Normalized MCP server definition after merging config / session / omp compat sources.</summary>
 public sealed record McpServerSpec(
@@ -39,7 +48,7 @@ public static class McpServerConfigResolver
     public static IReadOnlyList<McpServerSpec> Resolve(
         WaitConfig config,
         OmpCompatSnapshot? compat,
-        IReadOnlyList<AcpMcpServer>? sessionServers)
+        IReadOnlyList<SessionMcpServerConfig>? sessionServers)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -124,7 +133,9 @@ public static class McpServerConfigResolver
                     InterpolateMap(server.Env),
                     InterpolateMap(server.Headers),
                     defaultExecution,
-                    defaultStartup));
+                    defaultStartup,
+                    Cwd: null,
+                    CatalogTimeoutMs: defaultCatalog));
             }
         }
 
@@ -169,7 +180,9 @@ public static class McpServerConfigResolver
                     InterpolateMap(entry.Env),
                     InterpolateMap(entry.Headers),
                     defaultExecution,
-                    defaultStartup));
+                    defaultStartup,
+                    Cwd: null,
+                    CatalogTimeoutMs: defaultCatalog));
             }
         }
 
@@ -192,7 +205,7 @@ public static class McpServerConfigResolver
         return false;
     }
 
-    private static IReadOnlyDictionary<string, string> InterpolateMap(Dictionary<string, string>? source)
+    private static IReadOnlyDictionary<string, string> InterpolateMap(IReadOnlyDictionary<string, string>? source)
     {
         if (source is null || source.Count == 0)
         {

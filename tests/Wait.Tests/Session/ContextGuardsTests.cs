@@ -107,7 +107,7 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
-    public async Task MaybeAutoReduce_WhenCacheHot_DoesNotLeakOverflowLogFiles()
+    public async Task ColdResume_WhenCacheHot_DoesNotLeakOverflowLogFiles()
     {
         var config = RealAcpHarness.DefaultConfig.Replace(
             "\"mcp\": { \"servers\": {} }",
@@ -137,7 +137,7 @@ public sealed class ContextGuardsTests
         await h.SendAsync(PromptJson(5, sid, LargeText("RECENT-MARKER ", 160_000, 'f')));
         Assert.Equal("done-filler", (await h.ReadPromptResultAsync(5)).Text);
 
-        // /shake elide records a fresh reduction (setting the cache gate cooldown) without pruning
+        // /shake elide records a fresh reduction without pruning
         // the big tool result.
         await h.SendAsync(PromptJson(6, sid, "/shake elide"));
         var shake = await h.ReadPromptResultAsync(6);
@@ -151,7 +151,7 @@ public sealed class ContextGuardsTests
         await h.SendAsync(PromptJson(7, sid, "final question"));
         Assert.Equal("done-final", (await h.ReadPromptResultAsync(7)).Text);
 
-        // The cache gate is hot (recent fresh reduction), so the prune plan must be discarded
+        // A subsequent warm turn must leave the remaining large result alone
         // without materializing an orphan local://N.log overflow file.
         Assert.Equal(logsBefore, Directory.GetFiles(logsDir, "*.log").Length);
     }
@@ -420,7 +420,7 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
-    public async Task CacheSuffixGuard_PureAppendSkipsAutoReduction_ButManualShakeRuns()
+    public async Task WarmTurn_PureAppendSkipsAutoReduction_ButManualShakeRuns()
     {
         await using var h = await RealAcpHarness.StartAsync(TwoModelConfig);
         var sid = await h.InitializeAndNewSessionAsync();
@@ -450,38 +450,36 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
-    public async Task AutoReduction_RunsAfterModelSwitchWhenPrefixContextChanged()
+    public async Task ColdResume_NewModelShakesButSwitchingBackToWarmTargetDoesNot()
     {
-        await using var h = await RealAcpHarness.StartAsync(TwoModelConfig);
+        var config = TwoModelConfig.Replace("\"model\": \"fake/a\",", """
+            "model": "fake/a",
+            "compaction": { "idle": { "thresholdTokens": 1000 } },
+            "context": { "reduction": { "protectRecentTokens": 0 } },
+            """, StringComparison.Ordinal);
+        await using var h = await RealAcpHarness.StartAsync(config);
         var sid = await h.InitializeAndNewSessionAsync();
-        var fileName = WriteBigFile(h, "big.txt", 60_000);
-
-        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse(
-            "call_read", "read", JsonSerializer.Serialize(new { path = fileName })));
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done1"));
+        var file = WriteBigFile(h, "big.txt", 48_000);
+        h.ModelServer.EnqueueSse(FakeModelServer.ToolCallResponse("c1", "read", JsonSerializer.Serialize(new { path = file })));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done"));
         await h.SendAsync(PromptJson(3, sid, "read big"));
-        Assert.Equal("done1", (await h.ReadPromptResultAsync(3)).Text);
-
-        var filler = LargeText("RECENT-MARKER ", 160_000, 'f');
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done2"));
-        await h.SendAsync(PromptJson(4, sid, filler));
-        Assert.Equal("done2", (await h.ReadPromptResultAsync(4)).Text);
-
+        Assert.Equal("done", (await h.ReadPromptResultAsync(3)).Text);
+        await h.SendAsync(PromptJson(4, sid, "/model fake/b"));
+        await h.ReadPromptResultAsync(4);
+        await h.SendAsync(PromptJson(5, sid, "/model fake/a"));
+        await h.ReadPromptResultAsync(5);
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("warm"));
+        await h.SendAsync(PromptJson(6, sid, "again"));
+        Assert.Equal("warm", (await h.ReadPromptResultAsync(6)).Text);
+        await h.SendAsync(PromptJson(7, sid, "/model fake/b"));
+        Assert.Equal("Model set to fake/b.", (await h.ReadPromptResultAsync(7)).Text);
         var log = SessionLogPath(h, sid);
         Assert.DoesNotContain(ReadLogEntries(log), e => e.Type == "reduction");
-
-        await h.SendAsync(PromptJson(5, sid, "/model fake/b"));
-        var switched = await h.ReadPromptResultAsync(5);
-        Assert.Equal("Model set to fake/b.", switched.Text);
-
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done3"));
-        await h.SendAsync(PromptJson(6, sid, "final question"));
-        var third = await h.ReadPromptResultAsync(6);
-        Assert.Equal("done3", third.Text);
-
-        var reductions = ReadLogEntries(log).Where(e => e.Type == "reduction").ToList();
-        Assert.Contains(reductions, e => e.Root.GetProperty("kind").GetString() == "prune");
-        Assert.Contains("Output stored at", h.ModelServer.Requests[^1].Body);
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("cold"));
+        await h.SendAsync(PromptJson(8, sid, "continue"));
+        Assert.Equal("cold", (await h.ReadPromptResultAsync(8)).Text);
+        Assert.Contains("Output stored at local://", h.ModelServer.Requests[^1].Body);
+        Assert.Single(ReadLogEntries(log), e => e.Type == "reduction");
     }
 
     [Fact]
@@ -560,90 +558,117 @@ public sealed class ContextGuardsTests
         Assert.NotEqual(anchoredNext, usage[0]);
     }
 
-    [Fact]
-    public async Task IdleCompaction_TriggersAfter300sAbove200kThreshold_Once()
+    private static async Task LoadToolHistoryAsync(RealAcpHarness h, ManualTimeProvider time, string sid, int toolChars)
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
-        var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "reservePercent": 15, "reserveMinTokens": 16384, "maxTokens": 690000, "preSummary": false }""");
+        using (var store = SessionStore.Create(h.SessionRoot, h.WorkDirectory, sessionId: sid, model: "fake/test"))
+        {
+            store.AppendUserMessage("inspect");
+            store.AppendAssistantMessage(null,
+                toolCalls: [new SessionToolCall { CallId = "c1", Name = "shell", ArgumentsJson = "{}" }],
+                stopReason: "toolUse", model: "fake/test");
+            store.AppendToolResult("c1", "shell", LargeText("OLD-OUTPUT", toolChars, 'x'));
+            store.AppendAssistantMessage(LargeText("RECENT-ANSWER", 180_000, 'a'), model: "fake/test");
+            var last = DateTimeOffset.FromUnixTimeMilliseconds(store.Entries[^1].Timestamp);
+            time.Advance(last - time.GetUtcNow());
+        }
+
+        await h.SendAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 50,
+            method = "session/load",
+            @params = new { sessionId = sid, cwd = h.WorkDirectory },
+        }));
+        using var load = await h.ReadUntilIdAsync(50);
+        Assert.True(load.RootElement.TryGetProperty("result", out _));
+    }
+
+    [Theory]
+    [InlineData(299, 680_000, false)]
+    [InlineData(300, 680_000, true)]
+    [InlineData(301, 200_000, false)]
+    public async Task ColdResume_ReloadChecksPriorHistoryOnlyOnRealPrompt(int elapsed, int toolChars, bool reclaim)
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var h = await RealAcpHarness.StartAsync(LargeConfig(1_000_000, """{ "preSummary": false }"""), time);
+        const string sid = "s-resume";
+        await LoadToolHistoryAsync(h, time, sid, toolChars);
+        time.Advance(TimeSpan.FromSeconds(elapsed));
+        var log = SessionLogPath(h, sid);
+        await h.SendAsync(PromptJson(51, sid, "/context"));
+        await h.ReadPromptResultAsync(51);
+        Assert.Empty(h.ModelServer.Requests);
+        Assert.DoesNotContain(ReadLogEntries(log), e => e.Type is "reduction" or "compaction");
+
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done"));
+        await h.SendAsync(PromptJson(52, sid, "continue"));
+        Assert.Equal("done", (await h.ReadPromptResultAsync(52)).Text);
+        var body = Assert.Single(h.ModelServer.Requests).Body;
+        Assert.Contains("RECENT-ANSWER", body);
+        Assert.Contains(reclaim ? "Output stored at local://" : "OLD-OUTPUT", body);
+        var entries = ReadLogEntries(log);
+        Assert.DoesNotContain(entries, e => e.Type == "compaction");
+        if (reclaim)
+        {
+            Assert.DoesNotContain("OLD-OUTPUT", body);
+            var index = entries.FindIndex(e => e.Type == "reduction");
+            Assert.True(index >= 0);
+            Assert.Equal("prune", entries[index].Root.GetProperty("kind").GetString());
+            Assert.Equal("user", entries[index + 1].Root.GetProperty("role").GetString());
+        }
+        else
+        {
+            Assert.DoesNotContain(entries, e => e.Type == "reduction");
+        }
+    }
+
+    [Theory]
+    [InlineData(199_999, false)]
+    [InlineData(200_000, true)]
+    [InlineData(500_000, false)]
+    public async Task ColdResume_UsesAnchoredUsageForBothThresholdAndSavings(int priorTokens, bool reclaim)
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var h = await RealAcpHarness.StartAsync(LargeConfig(1_000_000, """{ "preSummary": false }"""), time);
+        const string sid = "s-anchor";
+        await LoadToolHistoryAsync(h, time, sid, 480_000);
+        var answerTokens = TokenEstimator.EstimateMessage(new ChatMessage("a", ChatRole.Assistant, [new TextPart("ok")]));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok", promptTokens: priorTokens - (int)answerTokens));
+        await h.SendAsync(PromptJson(51, sid, "first"));
+        await h.ReadPromptResultAsync(51);
+        Assert.Equal(priorTokens, h.Sessions.GetRuntime(sid)!.EstimateCurrentContextTokens());
+        time.Advance(TimeSpan.FromSeconds(300));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("next"));
+        await h.SendAsync(PromptJson(52, sid, "continue"));
+        Assert.Equal("next", (await h.ReadPromptResultAsync(52)).Text);
+        Assert.Equal(2, h.ModelServer.Requests.Count);
+        Assert.Contains(reclaim ? "Output stored at local://" : "OLD-OUTPUT", h.ModelServer.Requests[^1].Body);
+    }
+
+    [Theory]
+    [InlineData(true, 30, 1000, true)]
+    [InlineData(false, 30, 1000, false)]
+    [InlineData(true, 0, 1000, false)]
+    [InlineData(true, 30, 0, false)]
+    public async Task ColdResume_HonorsIdleSettings(bool auto, int seconds, int threshold, bool reclaim)
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var config = LargeConfig(500_000, JsonSerializer.Serialize(new
+        {
+            auto, preSummary = false, idle = new { thresholdTokens = threshold, afterSeconds = seconds },
+        }));
         await using var h = await RealAcpHarness.StartAsync(config, time);
-        var sid = await h.InitializeAndNewSessionAsync();
-        var runtime = h.Sessions.GetRuntime(sid)!;
-
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
-        await h.SendAsync(PromptJson(3, sid, LargeText("HUGE ", 900_000, 'h')));
-        var turn = await h.ReadPromptResultAsync(3);
-        Assert.Equal("ok", turn.Text);
-        Assert.True(runtime.EstimateCurrentContextTokens() >= 200_000, $"estimate={runtime.EstimateCurrentContextTokens()}");
-        Assert.Single(h.ModelServer.Requests);
-
-        time.Advance(TimeSpan.FromSeconds(299));
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Single(h.ModelServer.Requests);
-
-        time.Advance(TimeSpan.FromSeconds(1));
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("IDLE-SUMMARY"));
-        Assert.True(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(2, h.ModelServer.Requests.Count);
-
-        var compactions = ReadLogEntries(SessionLogPath(h, sid)).Where(e => e.Type == "compaction").ToList();
-        var comp = Assert.Single(compactions);
-        Assert.Equal("idle", comp.Root.GetProperty("method").GetString());
-        Assert.Equal("IDLE-SUMMARY", comp.Root.GetProperty("summary").GetString());
-
-        // Same idle window does not compact twice.
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(2, h.ModelServer.Requests.Count);
+        const string sid = "s-options";
+        await LoadToolHistoryAsync(h, time, sid, 200_000);
+        time.Advance(TimeSpan.FromSeconds(30));
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("done"));
+        await h.SendAsync(PromptJson(51, sid, "continue"));
+        Assert.Equal("done", (await h.ReadPromptResultAsync(51)).Text);
+        Assert.Contains(reclaim ? "Output stored at local://" : "OLD-OUTPUT", Assert.Single(h.ModelServer.Requests).Body);
     }
 
     [Fact]
-    public async Task IdleCompaction_UsesConfiguredIdleAfterAndThreshold()
-    {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
-        var config = LargeConfig(400_000, """{ "auto": true, "preSummary": false, "idle": { "thresholdTokens": 1000, "afterSeconds": 30 } }""");
-        await using var h = await RealAcpHarness.StartAsync(config, time);
-        var sid = await h.InitializeAndNewSessionAsync();
-        var runtime = h.Sessions.GetRuntime(sid)!;
-
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
-        await h.SendAsync(PromptJson(3, sid, LargeText("HELLO ", 20_000, 'h')));
-        var turn = await h.ReadPromptResultAsync(3);
-        Assert.Equal("ok", turn.Text);
-        Assert.True(runtime.EstimateCurrentContextTokens() >= 1000, $"estimate={runtime.EstimateCurrentContextTokens()}");
-        Assert.Single(h.ModelServer.Requests);
-
-        time.Advance(TimeSpan.FromSeconds(29));
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Single(h.ModelServer.Requests);
-
-        time.Advance(TimeSpan.FromSeconds(1));
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("IDLE-SUMMARY"));
-        Assert.True(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(2, h.ModelServer.Requests.Count);
-
-        var compactions = ReadLogEntries(SessionLogPath(h, sid)).Where(e => e.Type == "compaction").ToList();
-        Assert.Equal("idle", Assert.Single(compactions).Root.GetProperty("method").GetString());
-    }
-
-    [Fact]
-    public async Task IdleCompaction_BelowThreshold_DoesNotTrigger()
-    {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
-        var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
-        await using var h = await RealAcpHarness.StartAsync(config, time);
-        var sid = await h.InitializeAndNewSessionAsync();
-        var runtime = h.Sessions.GetRuntime(sid)!;
-
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
-        await h.SendAsync(PromptJson(3, sid, "small prompt"));
-        Assert.Equal("ok", (await h.ReadPromptResultAsync(3)).Text);
-
-        time.Advance(TimeSpan.FromSeconds(301));
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Single(h.ModelServer.Requests);
-    }
-
-    [Fact]
-    public async Task IdleCompaction_DoesNotRunWhileTurnActive()
+    public async Task ColdResume_DoesNotRunWhileTurnActive()
     {
         var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(400_000, """{ "keepRecentTokens": 10000, "preSummary": false }""");
@@ -662,7 +687,6 @@ public sealed class ContextGuardsTests
 
         time.Advance(TimeSpan.FromSeconds(301));
         Assert.True(runtime.IsTurnActive);
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
         Assert.Equal(2, h.ModelServer.Requests.Count);
 
         await h.SendAsync(CancelJson(sid));
@@ -672,7 +696,7 @@ public sealed class ContextGuardsTests
     }
 
     [Fact]
-    public async Task IdleCompaction_RespectsAutoCompactCooldown()
+    public async Task ColdResume_PreservesAutoCompactCooldown()
     {
         var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         var config = LargeConfig(40_000, """{ "keepRecentTokens": 10000, "reservePercent": 10, "reserveMinTokens": 1000, "maxTokens": 100000, "preSummary": false }""");
@@ -695,8 +719,10 @@ public sealed class ContextGuardsTests
         Assert.DoesNotContain(ReadLogEntries(SessionLogPath(h, sid)), e => e.Type == "compaction");
 
         time.Advance(TimeSpan.FromSeconds(301));
-        Assert.False(await runtime.MaybeRunIdleCompactionAsync());
-        Assert.Equal(requestsAfterTurn, h.ModelServer.Requests.Count);
+        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("third"));
+        await h.SendAsync(PromptJson(5, sid, "continue"));
+        Assert.Equal("third", (await h.ReadPromptResultAsync(5)).Text);
+        Assert.Equal(requestsAfterTurn + 1, h.ModelServer.Requests.Count);
     }
 
     [Fact]

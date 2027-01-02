@@ -391,7 +391,7 @@ public sealed partial class SessionStore : IDisposable
         }
     }
 
-    private static string EncodeCwd(string fullCwd)
+    internal static string EncodeCwd(string fullCwd)
     {
         var root = Path.GetPathRoot(fullCwd) ?? "";
         var normalized = fullCwd.Length > root.Length
@@ -610,14 +610,7 @@ public sealed partial class SessionStore : IDisposable
             SessionLogEntry? entry;
             try
             {
-                if (type is SessionEventTypes.Message
-                    or SessionEventTypes.Reduction
-                    or SessionEventTypes.Compaction
-                    or SessionEventTypes.ModelChange
-                    or SessionEventTypes.TitleChange
-                    or SessionEventTypes.ModelUsage
-                    or SessionEventTypes.ToolExecutionStart
-                    or SessionEventTypes.SessionExit)
+                if (SessionEventTypes.IsV2EntryType(type))
                 {
                     var isLegacyLine = type switch
                     {

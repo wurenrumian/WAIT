@@ -40,39 +40,12 @@ public sealed partial class SessionStore : IDisposable
     private ChatMessage[] BuildRawMessagesCore()
     {
         var messages = new List<ChatMessage>();
-        SessionLogEntry? compaction = null;
-        for (var i = _entries.Count - 1; i >= 0; i--)
-        {
-            if (_entries[i].Type == SessionEventTypes.Compaction && !string.IsNullOrEmpty(_entries[i].Id))
-            {
-                compaction = _entries[i];
-                break;
-            }
-        }
+        var boundary = SessionCompactionBoundary.Resolve(_entries, requireCompactionId: true);
+        var compaction = boundary.Compaction;
+        var firstKeptIndex = boundary.FirstKeptIndex;
+        var targetIds = boundary.TargetIds;
 
-        var firstKeptIndex = -1;
-        HashSet<string>? targetIds = null;
-        if (compaction is not null)
-        {
-            if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
-            {
-                for (var i = 0; i < _entries.Count; i++)
-                {
-                    if (string.Equals(_entries[i].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
-                    {
-                        firstKeptIndex = i;
-                        break;
-                    }
-                }
-            }
-
-            if (firstKeptIndex < 0 && compaction.TargetEventIds is { Count: > 0 })
-            {
-                targetIds = new HashSet<string>(compaction.TargetEventIds, StringComparer.Ordinal);
-            }
-        }
-
-        var applyCompaction = compaction is not null && (firstKeptIndex >= 0 || targetIds is not null);
+        var applyCompaction = boundary.HasActiveCompaction;
         if (applyCompaction)
         {
             var summaryText = SummaryBuilder.ComposeCompactionMessageText(compaction!.Summary ?? "", compaction.Notes);
@@ -172,46 +145,23 @@ public sealed partial class SessionStore : IDisposable
     {
         lock (_gate)
         {
-            SessionLogEntry? compaction = null;
-            for (var i = _entries.Count - 1; i >= 0; i--)
-            {
-                if (_entries[i].Type == SessionEventTypes.Compaction && !string.IsNullOrEmpty(_entries[i].Id))
-                {
-                    compaction = _entries[i];
-                    break;
-                }
-            }
-
-            if (compaction is null)
+            var boundary = SessionCompactionBoundary.Resolve(_entries, requireCompactionId: true);
+            if (boundary.Compaction is null)
             {
                 return;
             }
 
-            if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
+            if (boundary.FirstKeptIndex > 0)
             {
-                var firstKeptIndex = -1;
-                for (var i = 0; i < _entries.Count; i++)
-                {
-                    if (string.Equals(_entries[i].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
-                    {
-                        firstKeptIndex = i;
-                        break;
-                    }
-                }
-
-                if (firstKeptIndex > 0)
-                {
-                    _entries.RemoveRange(0, firstKeptIndex);
-                    _version++;
-                    TrimStaleCachesLocked();
-                }
-
+                _entries.RemoveRange(0, boundary.FirstKeptIndex);
+                _version++;
+                TrimStaleCachesLocked();
                 return;
             }
 
-            if (compaction.TargetEventIds is { Count: > 0 })
+            if (boundary.FirstKeptIndex < 0 && boundary.TargetIds is { Count: > 0 } targets)
             {
-                var targets = new HashSet<string>(compaction.TargetEventIds, StringComparer.Ordinal);
+                var compaction = boundary.Compaction;
                 var removed = _entries.RemoveAll(entry =>
                     !ReferenceEquals(entry, compaction)
                     && entry.Id is not null

@@ -25,12 +25,11 @@ public sealed class SessionContextStateTests
     }
 
     [Fact]
-    public void ClearAnchor_DoesNotBumpEpoch_AndDropsRequestFingerprints()
+    public void ClearAnchor_DoesNotBumpEpoch()
     {
         var state = new SessionContextState
         {
             UsageAnchor = new UsageAnchor(10, "m", 1, 0, 5),
-            LastRequestFingerprints = [new MessageFingerprint("m", 123)],
         };
         state.InvalidateAnchor();
         var epoch = state.ContextEpoch;
@@ -40,7 +39,6 @@ public sealed class SessionContextStateTests
 
         Assert.Equal(epoch, state.ContextEpoch);
         Assert.Null(state.UsageAnchor);
-        Assert.Null(state.LastRequestFingerprints);
     }
 
     [Fact]
@@ -70,25 +68,5 @@ public sealed class SessionContextStateTests
         Assert.False(state.TryMarkUsageSent(100, 200_000));
         Assert.True(state.TryMarkUsageSent(101, 200_000));
         Assert.True(state.TryMarkUsageSent(101, 400_000));
-    }
-
-    [Fact]
-    public void RequestAndReductionMetadata_RoundTrip()
-    {
-        var now = DateTimeOffset.Parse("2026-01-01T00:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
-        var state = new SessionContextState
-        {
-            LastModelRequestAt = now,
-            LastReductionAt = now.AddSeconds(1),
-            LastRequestEpoch = 7,
-            LastAutoReductionSavedTokens = 9000,
-            ModelOrSystemChanged = true,
-        };
-
-        Assert.Equal(now, state.LastModelRequestAt);
-        Assert.Equal(now.AddSeconds(1), state.LastReductionAt);
-        Assert.Equal(7, state.LastRequestEpoch);
-        Assert.Equal(9000, state.LastAutoReductionSavedTokens);
-        Assert.True(state.ModelOrSystemChanged);
     }
 }

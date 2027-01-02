@@ -100,18 +100,6 @@ public static partial class SessionAdmin
     private const string IsoFormat = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
     private static readonly TimeSpan OrphanAge = TimeSpan.FromDays(1);
 
-    private static readonly HashSet<string> ValidV2EntryTypes = new(StringComparer.Ordinal)
-    {
-        SessionEventTypes.Message,
-        SessionEventTypes.Reduction,
-        SessionEventTypes.Compaction,
-        SessionEventTypes.ModelChange,
-        SessionEventTypes.TitleChange,
-        SessionEventTypes.ModelUsage,
-        SessionEventTypes.ToolExecutionStart,
-        SessionEventTypes.SessionExit,
-    };
-
     private static readonly HashSet<string> ValidRoles = new(StringComparer.OrdinalIgnoreCase)
     {
         "user",

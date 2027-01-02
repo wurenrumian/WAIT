@@ -18,10 +18,69 @@ public static class SessionEventTypes
     public const string ModelUsage = "model_usage";
     public const string ToolExecutionStart = "tool_execution_start";
     public const string SessionExit = "session_exit";
+    public const string RunBatch = "run_batch";
+    public const string RunTerminal = "run_terminal";
 
     // Legacy v1 event types (read-only compatibility).
     public const string Meta = "meta";
     public const string ToolResult = "tool_result";
+
+    /// <summary>Single source of truth for recognized v2 JSONL entry types (excluding header).</summary>
+    public static bool IsV2EntryType(string? type) => type is
+        Message or Reduction or Compaction or ModelChange or TitleChange or ModelUsage or
+        ToolExecutionStart or SessionExit or RunBatch or RunTerminal;
+}
+
+/// <summary>
+/// Resolved latest-compaction boundary shared by <see cref="SessionStore"/> and <see cref="SessionRepair"/>
+/// so message views, in-memory trimming, and repair analysis never diverge.
+/// </summary>
+internal readonly record struct SessionCompactionBoundary(
+    SessionLogEntry? Compaction,
+    int FirstKeptIndex,
+    HashSet<string>? TargetIds)
+{
+    public bool HasActiveCompaction => Compaction is not null && (FirstKeptIndex >= 0 || TargetIds is not null);
+
+    public static SessionCompactionBoundary Resolve(IReadOnlyList<SessionLogEntry> entries, bool requireCompactionId = true)
+    {
+        SessionLogEntry? compaction = null;
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            if (entries[i].Type == SessionEventTypes.Compaction &&
+                (!requireCompactionId || !string.IsNullOrEmpty(entries[i].Id)))
+            {
+                compaction = entries[i];
+                break;
+            }
+        }
+
+        if (compaction is null)
+        {
+            return new SessionCompactionBoundary(null, -1, null);
+        }
+
+        var firstKeptIndex = -1;
+        if (!string.IsNullOrEmpty(compaction.FirstKeptEntryId))
+        {
+            for (var i = 0; i < entries.Count; i++)
+            {
+                if (string.Equals(entries[i].Id, compaction.FirstKeptEntryId, StringComparison.Ordinal))
+                {
+                    firstKeptIndex = i;
+                    break;
+                }
+            }
+        }
+
+        HashSet<string>? targetIds = null;
+        if (firstKeptIndex < 0 && compaction.TargetEventIds is { Count: > 0 })
+        {
+            targetIds = new HashSet<string>(compaction.TargetEventIds, StringComparer.Ordinal);
+        }
+
+        return new SessionCompactionBoundary(compaction, firstKeptIndex, targetIds);
+    }
 }
 
 public sealed class SessionImage
@@ -258,6 +317,16 @@ public sealed class SessionLogEntry
     public long RecordedAt { get; set; }
     public List<string>? PendingToolCalls { get; set; }
 
+    // run_batch / run_terminal (bounded subagent lifecycle facts; progress is never persisted)
+    public string? RunId { get; set; }
+    public string? BatchId { get; set; }
+    public string? TurnId { get; set; }
+    public string? Name { get; set; }
+    public string? Agent { get; set; }
+    public string? Status { get; set; }
+    public string? Error { get; set; }
+    public List<SessionRunRef>? Runs { get; set; }
+
     public ReductionEntry ToReductionEntry() => new(
         ReductionId ?? Id,
         Kind ?? "shake",
@@ -268,6 +337,14 @@ public sealed class SessionLogEntry
         TokensBefore ?? 0,
         TokensAfter ?? 0,
         Timestamp);
+}
+
+/// <summary>One accepted run recorded in a run_batch entry.</summary>
+public sealed class SessionRunRef
+{
+    public string RunId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Agent { get; set; } = "";
 }
 
 /// <summary>Legacy v1 log line (flat message/tool_result fields, numeric timestamp). Read-only.</summary>

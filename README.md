@@ -15,7 +15,7 @@ only extension surface, and a small memory budget.
   `permissions`, `mcp.servers`, …)
 - Orca integration: register as a custom ACP agent (`command=<path-to-w8>`, `args=["acp"]`; transparent icon URL `https://raw.githubusercontent.com/wurenrumian/WAIT/main/integrations/magpie-agent-wait/icon-orca.svg`, `iconMonochrome` off);
   the legacy omp shell path is retired
-- Other entry points: local HTTP/SSE mode (`w8 serve`) is planned for later; no TUI, no GUI, no MCP server wrapper
+- Local HTTP/SSE: `w8 serve` and `w8 run --attach`. Disconnecting an active prompt cancels the turn and closes the session for later reload. Disconnecting an event subscriber does not cancel work. No TUI, GUI, or MCP server wrapper.
 - Integrations: Magpie community agent plugin in [`integrations/magpie-agent-wait`](./integrations/magpie-agent-wait/README.md)
 
 ## Install / Release

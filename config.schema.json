@@ -101,10 +101,10 @@
         },
         "idle": {
           "type": "object",
-          "description": "wait extension: idle compaction gating (default 200k tokens after 300s without a model request)",
+          "description": "wait extension: cold-resume shake on the next user prompt; requires at least 40% net context savings",
           "properties": {
-            "thresholdTokens": { "type": "integer", "minimum": 0, "default": 200000, "description": "Context tokens (capped by the model window) that enable idle compaction; 0 = disabled" },
-            "afterSeconds": { "type": "integer", "minimum": 0, "default": 300, "description": "Seconds without a model request before idle compaction may run; 0 = disabled" }
+            "thresholdTokens": { "type": "integer", "minimum": 0, "default": 200000, "description": "Minimum current context tokens for cold-resume shake; 0 = disabled" },
+            "afterSeconds": { "type": "integer", "minimum": 0, "default": 300, "description": "Seconds since a request to the target model before treating it as cold; an unused target is cold immediately; 0 = disabled" }
           }
         },
         "summaryMaxTokens": {
@@ -248,14 +248,12 @@
     },
     "context": {
       "type": "object",
-      "description": "wait extension: context-maintenance tuning (prompt-cache-aware automatic reduction)",
+      "description": "wait extension: context-maintenance tuning (cold-resume shake)",
       "properties": {
         "reduction": {
           "type": "object",
           "properties": {
-            "minSavingTokens": { "type": "integer", "minimum": 0, "default": 8000, "description": "Minimum tokens an automatic reduction must save to break the prompt cache (0 = any saving)" },
-            "protectRecentTokens": { "type": "integer", "minimum": 0, "default": 40000, "description": "Most recent tokens automatic reductions must never touch" },
-            "cacheTtlSeconds": { "type": "integer", "minimum": 0, "default": 300, "description": "Seconds after which a prior model request counts as a cold prompt cache (0 = always cold)" }
+            "protectRecentTokens": { "type": "integer", "minimum": 0, "default": 40000, "description": "Most recent tokens protected from cold-resume shake" }
           }
         }
       }
@@ -267,7 +265,27 @@
         "maxToolSteps": { "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 0, "description": "Maximum model-tool loop steps in one turn; 0 = unlimited, a positive value caps the loop" },
         "maxRequestImages": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 8, "description": "Maximum images attached to one model request; images beyond it are evicted" },
         "incompleteRecoveries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "Compaction retries after an empty/incomplete model response" },
-        "shutdownTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 3000, "description": "Graceful shutdown budget in milliseconds" }
+        "shutdownTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 3000, "description": "Graceful shutdown budget in milliseconds" },
+        "toolProgress": {
+          "type": "object",
+          "description": "wait extension: foreground tool progress updates for long-running tools (throttled to at most one update per 250 ms; silent runs refresh elapsed time every 5 s; updates never enter model context or the session log)",
+          "properties": {
+            "preview": { "type": "boolean", "default": false, "description": "Include a redacted tail preview of shell output in progress updates (off by default)" },
+            "previewMaxBytes": { "type": "integer", "minimum": 0, "maximum": 4096, "default": 4096, "description": "Upper bound in bytes for the redacted progress tail preview (max 4 KiB)" }
+          }
+        },
+        "subagents": {
+          "type": "object",
+          "description": "wait extension: read-only subagent dispatch through the task tool. Disabled unless enabled:true, allowedAgents names an explicit role, and that agent has mode subagent or all. Roles are always read-only (read/glob/grep inside the workspace); writes, shell, MCP, network and delegation are never available. Project config may narrow these values but cannot expand user/managed authorization.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false, "description": "Explicit opt-in; false keeps the task tool unregistered" },
+            "allowedAgents": { "type": "array", "items": { "type": "string" }, "description": "Authorized subagent role names (agents with mode subagent/all); required" },
+            "maxConcurrent": { "type": "integer", "minimum": 1, "maximum": 16, "default": 2, "description": "Maximum concurrent subagent runs per root session (the process-wide limit is 4)" },
+            "maxRunsPerTurn": { "type": "integer", "minimum": 1, "maximum": 32, "default": 4, "description": "Maximum runs accepted per root turn (queued and cancelled runs count)" },
+            "maxStepsPerRun": { "type": "integer", "minimum": 1, "maximum": 100, "default": 12, "description": "Maximum model steps per subagent run" },
+            "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 3600000, "default": 180000, "description": "Total budget per run in milliseconds, including queue wait and tool time" }
+          }
+        }
       }
     },
     "retry": {
@@ -286,8 +304,8 @@
       "properties": {
         "action": {
           "type": "string",
-          "description": "Wildcard or action name: read, edit, glob, grep, shell, execute, external_directory, webfetch, websearch, <server>_<tool> (MCP; non [A-Za-z0-9_-] chars replaced by '_').",
-          "examples": ["read", "edit", "glob", "grep", "shell", "execute", "external_directory", "github_get_issue"]
+          "description": "Wildcard or action name: read, edit, glob, grep, shell, execute, external_directory, webfetch, websearch, subagent (resource = agent role name), <server>_<tool> (MCP; non [A-Za-z0-9_-] chars replaced by '_').",
+          "examples": ["read", "edit", "glob", "grep", "shell", "execute", "external_directory", "subagent", "github_get_issue"]
         },
         "resource": {
           "type": "string",
@@ -311,7 +329,7 @@
       "type": "object",
       "properties": {
         "description": { "type": "string" },
-        "mode": { "type": "string", "enum": ["primary", "subagent", "all"], "default": "primary", "description": "Parsed only (v0 has no subagent dispatch)" },
+        "mode": { "type": "string", "enum": ["primary", "subagent", "all"], "default": "primary", "description": "subagent/all roles are dispatchable by the task tool only when runtime.subagents is explicitly enabled and lists the role in allowedAgents" },
         "model": { "type": "string" },
         "prompt": { "type": "string", "description": "OpenCode agent prompt (wait alias: system)" },
         "system": { "type": "string", "deprecated": true },

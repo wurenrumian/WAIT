@@ -23,7 +23,7 @@
 - 工具 v0/v2：`read`/`write`/`edit`/`glob`/`grep`/`shell`（OpenCode v2 参数与默认值）；Win32 原语（Job Object 进程树、原子写、WIC 缩放、ManagedSearchEngine）。
 - MCP 客户端：stdio + Streamable HTTP；三源合并（`config.jsonc` > `session/new.mcpServers` > `~/.omp/agent/mcp.json`）；lazy 启动 + 空闲回收 + Job Object；权限 action `<server>_<tool>`。
 - 权限：OpenCode v2 last-match-wins、基础 allow 策略、`external_directory`、`full`/`ask` 模式（`session/set_mode` + 强制审批）。
-- 上下文策略：第 1 层截断/溢出落盘、第 2 层图片 1568px/500KiB/25% 淘汰、第 3/4 层 cache-aware prune/shake、跨 provider 合法消息不变量。
+- 上下文策略：第 1 层截断/溢出落盘、第 2 层图片 1568px/500KiB/25% 淘汰、第 3/4 层 冷恢复与手动 shake、跨 provider 合法消息不变量。
 - 系统提示与发现：`AGENTS.md`/`WAIT.md`/`.wait/AGENTS.md`、`instructions`、`@path` 引入；`SYSTEM.md`/`SYSTEM_TEMPLATE.md`/`APPEND_SYSTEM.md` 覆盖；技能/自定义命令（T-0043）。
 - 验收：多轮编辑、MCP stdio/HTTP、带图会话、>50KB 溢出 `local://N.log` 回读；内存四场景达标（EXP-0001：idle 17.57 / text 28.38 / images 61.93 / codemode 增量 23.86 MB）。
 
@@ -36,15 +36,16 @@
 
 ## M4 — soft compaction 与会话恢复（已完成）
 
-- soft compaction：触发阈值 `window − max(16384, 15%)`（封顶 `maxTokens=690000`）、`keepRecentTokens=20000`、后台预摘要、idle compaction、用户 `/compact [focus]`、agent 主动 `compact` 工具（`focus`/`keep`/`forNext`/`notes`，`method:"agent"`，低用量跳过）。
+- soft compaction：触发阈值 `window − max(16384, 15%)`（封顶 `maxTokens=690000`）、`keepRecentTokens=20000`、后台预摘要、用户 `/compact [focus]`、agent 主动 `compact` 工具（`focus`/`keep`/`forNext`/`notes`，`method:"agent"`，低用量跳过）。
 - 会话恢复：`session/load` + reduction 回放 + append-only 崩溃修复；`compaction_update` / `compaction_summary_chunk` / 实时 `usage_update`。
 - 可选未做：文本模型图片描述（原 `images.describeForTextModels`，未实现且不提供配置键）；Orca 实机压缩分隔条验收随 T-0001。
+
+- `w8 serve` / `w8 run --attach`：`/v1/*` HTTP/SSE 控制面与事件订阅，发起 prompt 的客户端断开时取消并封存会话（见[交互入口](./architecture.md#交互入口)）。
 
 ## 后续
 
 - **T-0001** Orca 实机联调与黄金帧固化（`command` 填 `w8.exe` 的绝对路径 + `args=["acp"]`，走通普通对话、`session/set_model`、`session/load`、权限弹窗、Cancel、`/context`；抓脱敏 fixture）。
 - **T-0019** 仓库基线：MIT `LICENSE`、公开 GitHub 仓库 `wurenrumian/WAIT`、CI（`.github/workflows/ci.yml`：`verify.ps1` + 插件 node 测试 + `w8.exe` artifact）已就绪；待办：npm 发布与 community registry PR。
-- **T-0020** `w8 serve`：本机 HTTP/SSE 入口（`POST /rpc` + `GET /events`，loopback + bearer；方案见 `tmp/docs/plans/network-entry-points.md`）。
 - **T-0016** v1：linux-x64 / osx-arm64 原语（setsid/killpg、flock、图片编解码）、`StandardAcpDialect`、ACP Registry 打包。
 - **Magpie 插件**（`integrations/magpie-agent-wait`，T-0044）：上架 npm `@magpie-community/agent-wait` + `magpie-community/plugins` 的 `registry.json`（`"kind":"agent"`）；`library` 已接入（`agent.library`: instructions `~/.config/wait/AGENTS.md`、MCP `config.jsonc` 走 `opencode` 格式、skills `~/.agents/skills`，T-0059）；`own()`/`effort` 待确认；装进本机 Magpie `magpie plugin add ./integrations/magpie-agent-wait`。
 - 小项（按需）：`allow_always` 跨会话持久化、MCP hub 经 Magpie 实机 `tools/call`、`agents.variants` 映射 ACP 模型列表、`mcp.timeout.catalog` 接线。

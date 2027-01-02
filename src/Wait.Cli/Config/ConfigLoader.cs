@@ -31,9 +31,21 @@ public static partial class ConfigLoader
         AllowTrailingCommas = true,
     };
 
-    public static ConfigLoadResult Load(ConfigLoadOptions? options = null)
+    public static ConfigLoadResult Load(ConfigLoadOptions? options = null) =>
+        LoadCore(options ?? new ConfigLoadOptions(), includeTrusted: false).Effective;
+
+    /// <summary>
+    /// Loads effective configuration once and, when subagents are enabled in a trusted-project
+    /// session, derives the project-free trusted snapshot in memory from the already-parsed layers
+    /// without re-reading disk or re-parsing OMP compat files.
+    /// </summary>
+    internal static (ConfigLoadResult Effective, ConfigLoadResult? Trusted) LoadWithTrusted(ConfigLoadOptions? options = null) =>
+        LoadCore(options ?? new ConfigLoadOptions(), includeTrusted: true);
+
+    private static (ConfigLoadResult Effective, ConfigLoadResult? Trusted) LoadCore(
+        ConfigLoadOptions options,
+        bool includeTrusted)
     {
-        options ??= new ConfigLoadOptions();
         var warnings = new List<string>();
         var sources = new List<ConfigSource>();
         var cwd = ResolveCwd(options);
@@ -99,7 +111,56 @@ public static partial class ConfigLoader
         }
 
         // 5. omp compatibility layer (read-only snapshot; never written back).
-        var compat = OmpCompatReader.Load(ResolveCompatAgentDir(options));
+        var compat = options.PreloadedCompat ?? OmpCompatReader.Load(ResolveCompatAgentDir(options));
+        var effective = MaterializeResult(merged, applied, sources, warnings, options, compat, cwd, userHome);
+
+        ConfigLoadResult? trusted = null;
+        if (includeTrusted && effective.Config.Runtime?.Subagents is { Enabled: true })
+        {
+            if (options.UntrustedProject)
+            {
+                trusted = effective;
+            }
+            else
+            {
+                var trustedApplied = applied
+                    .Where(static layer => !string.Equals(layer.Layer, "project", StringComparison.Ordinal))
+                    .ToList();
+                var trustedSources = sources
+                    .Where(static src => !string.Equals(src.Layer, "project", StringComparison.Ordinal))
+                    .ToList();
+                var trustedMerged = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (var layer in trustedApplied)
+                {
+                    MergeInto(trustedMerged, layer.Tree, isMap: false, concatPermissions: false);
+                }
+
+                var trustedOptions = options with { UntrustedProject = true };
+                trusted = MaterializeResult(
+                    trustedMerged,
+                    trustedApplied,
+                    trustedSources,
+                    warnings: [],
+                    trustedOptions,
+                    compat,
+                    cwd,
+                    userHome);
+            }
+        }
+
+        return (effective, trusted);
+    }
+
+    private static ConfigLoadResult MaterializeResult(
+        Dictionary<string, object?> merged,
+        List<AppliedLayer> applied,
+        List<ConfigSource> sources,
+        List<string> warnings,
+        ConfigLoadOptions options,
+        OmpCompatSnapshot compat,
+        string cwd,
+        string? userHome)
+    {
         MergeInto(merged, BuildCompatTree(compat), isMap: false, concatPermissions: false);
 
         // 6. interpolate {env:NAME} in string leaves and expand ~/ in instruction paths.
@@ -687,19 +748,9 @@ public static partial class ConfigLoader
 
         cfg.Context ??= new ContextConfig();
         cfg.Context.Reduction ??= new ReductionConfig();
-        if (cfg.Context.Reduction.MinSavingTokens < 0)
-        {
-            cfg.Context.Reduction.MinSavingTokens = 0;
-        }
-
         if (cfg.Context.Reduction.ProtectRecentTokens < 0)
         {
             cfg.Context.Reduction.ProtectRecentTokens = 0;
-        }
-
-        if (cfg.Context.Reduction.CacheTtlSeconds < 0)
-        {
-            cfg.Context.Reduction.CacheTtlSeconds = 0;
         }
 
         cfg.Runtime ??= new RuntimeConfig();
@@ -721,6 +772,24 @@ public static partial class ConfigLoader
         cfg.Runtime.ShutdownTimeoutMs = cfg.Runtime.ShutdownTimeoutMs <= 0
             ? RuntimeConfig.DefaultShutdownTimeoutMs
             : Math.Clamp(cfg.Runtime.ShutdownTimeoutMs, 100, 60000);
+
+        cfg.Runtime.ToolProgress ??= new ToolProgressConfig();
+        cfg.Runtime.ToolProgress.PreviewMaxBytes = Math.Clamp(
+            cfg.Runtime.ToolProgress.PreviewMaxBytes,
+            0,
+            ToolProgressConfig.MaxPreviewMaxBytes);
+
+        if (cfg.Runtime.Subagents is { } subagents)
+        {
+            subagents.MaxConcurrent = Math.Clamp(
+                subagents.MaxConcurrent <= 0 ? SubagentsConfig.DefaultMaxConcurrent : subagents.MaxConcurrent, 1, 16);
+            subagents.MaxRunsPerTurn = Math.Clamp(
+                subagents.MaxRunsPerTurn <= 0 ? SubagentsConfig.DefaultMaxRunsPerTurn : subagents.MaxRunsPerTurn, 1, 32);
+            subagents.MaxStepsPerRun = Math.Clamp(
+                subagents.MaxStepsPerRun <= 0 ? SubagentsConfig.DefaultMaxStepsPerRun : subagents.MaxStepsPerRun, 1, 100);
+            subagents.TimeoutMs = Math.Clamp(
+                subagents.TimeoutMs <= 0 ? SubagentsConfig.DefaultTimeoutMs : subagents.TimeoutMs, 1000, 3_600_000);
+        }
 
         cfg.Retry ??= new RetryConfig();
         cfg.Retry.Attempts = Math.Clamp(cfg.Retry.Attempts < 1 ? RetryConfig.DefaultAttempts : cfg.Retry.Attempts, 1, 10);

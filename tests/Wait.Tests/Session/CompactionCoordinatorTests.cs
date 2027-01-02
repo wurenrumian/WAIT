@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using Wait.Cli.Config;
-using Wait.Cli.Context;
 using Wait.Cli.Dialect;
 using Wait.Cli.Providers;
 using Wait.Cli.Session;
@@ -60,11 +59,11 @@ public sealed class CompactionCoordinatorTests : IDisposable
             return ValueTask.CompletedTask;
         }
 
-        public ValueTask SendToolUpdateAsync(string sessionId, Wait.Cli.Protocol.AcpToolCallUpdate update, CancellationToken ct) =>
+        public ValueTask SendToolUpdateAsync(string sessionId, ToolUpdate update, CancellationToken ct) =>
             ValueTask.CompletedTask;
 
-        public Task<Wait.Cli.Protocol.RequestPermissionResponse> RequestPermissionAsync(
-            Wait.Cli.Protocol.RequestPermissionParams request,
+        public Task<PermissionChoice> RequestPermissionAsync(
+            ToolApprovalRequest request,
             CancellationToken ct) =>
             throw new NotSupportedException();
     }
@@ -110,7 +109,6 @@ public sealed class CompactionCoordinatorTests : IDisposable
         IModelClient? router = null)
     {
         var compactionConfig = config ?? new CompactionConfig { PreSummary = false };
-        var overflow = new OverflowStore(_store.LogsDirectory);
         var state = new SessionContextState();
         return new CompactionCoordinator(new CompactionDependencies
         {
@@ -119,7 +117,6 @@ public sealed class CompactionCoordinatorTests : IDisposable
             Catalog = _catalog,
             Router = router ?? new EmptyModelClient(),
             Trace = new TraceLogger(null),
-            Time = TimeProvider.System,
             Store = _store,
             Host = _host,
             State = state,
@@ -127,7 +124,6 @@ public sealed class CompactionCoordinatorTests : IDisposable
             CurrentModel = () => hasModel ? _model : null,
             CurrentEffort = () => null,
             SystemEstimateTokens = () => 10,
-            ToolsEstimateTokens = () => 0,
             BuildViewMessages = () => _store.BuildRawMessages(),
             EstimateContextTokens = estimateContext ?? (() => 0),
             SendUsageUpdateAsync = (useEstimate, ct) =>
@@ -136,22 +132,19 @@ public sealed class CompactionCoordinatorTests : IDisposable
                 return Task.CompletedTask;
             },
             MarkActivity = () => _activityMarks++,
-            IsTurnActive = () => false,
             IsDisposed = () => false,
-            Planner = new ReductionPlanner(new WaitConfig { Images = new ImagesConfig() }, overflow),
-            Gate = new CacheAwareGate(),
         });
     }
 
     [Fact]
-    public async Task CompactAsync_WhenNoModelSelected_ThrowsDialectNoModelError()
+    public async Task CompactAsync_WhenNoModelSelected_ThrowsSessionNoModelError()
     {
         await using var coordinator = Build(hasModel: false);
 
-        var ex = await Assert.ThrowsAsync<Wait.Cli.Transport.JsonRpcException>(() =>
+        var ex = await Assert.ThrowsAsync<SessionException>(() =>
             coordinator.CompactAsync(CompactionTrigger.Auto, CancellationToken.None));
 
-        Assert.Equal(-32603, ex.Code);
+        Assert.Equal(SessionErrorKind.NoModelSelected, ex.Kind);
         Assert.Equal("No model selected.", ex.Message);
     }
 
@@ -180,57 +173,6 @@ public sealed class CompactionCoordinatorTests : IDisposable
         Assert.Null(outcome.Reply);
         Assert.Null(outcome.Error);
         Assert.Empty(_host.Updates);
-    }
-
-    [Fact]
-    public async Task MaybeRunIdleCompactionAsync_WhenAutoDisabled_ReturnsFalse()
-    {
-        await using var coordinator = Build(new CompactionConfig { Auto = false, PreSummary = false });
-
-        Assert.False(await coordinator.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, CancellationToken.None));
-        Assert.Empty(_usageUpdates);
-        Assert.Equal(0, _activityMarks);
-    }
-
-    [Fact]
-    public async Task MaybeRunIdleCompactionAsync_WhenIdleDisabledByConfig_ReturnsFalse()
-    {
-        await using var coordinator = Build(
-            new CompactionConfig { PreSummary = false, Idle = new CompactionIdleConfig { AfterSeconds = 0 } },
-            estimateContext: () => 500_000);
-
-        Assert.False(await coordinator.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, CancellationToken.None));
-        Assert.Empty(_usageUpdates);
-    }
-
-    [Fact]
-    public async Task MaybeRunIdleCompactionAsync_BeforeModelRequest_ReturnsFalse()
-    {
-        await using var coordinator = Build(estimateContext: () => 500_000);
-
-        Assert.False(await coordinator.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, CancellationToken.None));
-        Assert.Empty(_usageUpdates);
-    }
-
-    [Fact]
-    public async Task MaybeAutoReduceAsync_WhenCacheHot_ReturnsFingerprintsWithoutWritingReductions()
-    {
-        _store.AppendUserMessage("hello");
-        _store.AppendAssistantMessage("world");
-        await using var coordinator = Build();
-        var state = new SessionContextState();
-        var view = _store.BuildRawMessages();
-        var fingerprints = Wait.Cli.Context.CacheSuffixGuard.Fingerprint(view);
-        state.LastRequestFingerprints = fingerprints;
-        state.LastRequestEpoch = state.ContextEpoch;
-        state.ModelOrSystemChanged = false;
-
-        var result = await coordinator.MaybeAutoReduceAsync(state, CancellationToken.None);
-
-        Assert.NotNull(result);
-        Assert.Equal(fingerprints, result);
-        Assert.Empty(_store.Reductions);
-        Assert.Empty(_usageUpdates);
     }
 
     [Fact]

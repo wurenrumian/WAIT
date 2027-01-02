@@ -51,7 +51,7 @@ public static partial class ConfigLoader
     ];
     private static readonly string[] ModelKnownKeys =
     [
-        "provider", "api", "name", "contextWindow", "maxOutput", "vision", "reasoning", "toolCall",
+        "id", "provider", "api", "name", "contextWindow", "maxOutput", "vision", "reasoning", "toolCall",
         "thinking", "variants", "compatibility", "options",
     ];
     private static readonly string[] ModelThinkingKnownKeys = ["mode", "efforts"];
@@ -69,16 +69,24 @@ public static partial class ConfigLoader
         ["retentionDays", "maxPerDirectory", "maxTotalMB", "trashRetentionDays", "pruneOnStart"];
     private static readonly string[] ContextKnownKeys = ["reduction"];
     private static readonly string[] ReductionKnownKeys =
-        ["minSavingTokens", "protectRecentTokens", "cacheTtlSeconds"];
+        ["protectRecentTokens"];
     private static readonly string[] RuntimeKnownKeys =
-        ["maxToolSteps", "maxRequestImages", "incompleteRecoveries", "shutdownTimeoutMs"];
+    [
+        "maxToolSteps", "maxRequestImages", "incompleteRecoveries", "shutdownTimeoutMs",
+        "toolProgress", "subagents",
+    ];
+    private static readonly string[] SubagentsKnownKeys =
+    [
+        "enabled", "allowedAgents", "maxConcurrent", "maxRunsPerTurn", "maxStepsPerRun", "timeoutMs",
+    ];
+    private static readonly string[] ToolProgressKnownKeys = ["preview", "previewMaxBytes"];
     private static readonly string[] RetryKnownKeys = ["attempts", "maxDelayMs"];
     private static readonly string[] ShellKnownKeys = ["kind", "path", "args", "timeoutMs"];
 
     private static readonly HashSet<string> KnownPermissionActions = new(StringComparer.OrdinalIgnoreCase)
     {
         "read", "edit", "glob", "grep", "shell", "webfetch", "websearch", "execute", "mcp", "compact",
-        "external_directory",
+        "external_directory", "subagent",
     };
 
     private static void ValidateKnownKeys(Dictionary<string, object?> tree, string path, List<string> warnings)
@@ -195,6 +203,15 @@ public static partial class ConfigLoader
         if (TryGetObject(tree, "runtime", out var runtime))
         {
             WarnUnknownKeys(runtime, RuntimeKnownKeys, "runtime", path, warnings);
+            if (TryGetObject(runtime, "subagents", out var subagents))
+            {
+                WarnUnknownKeys(subagents, SubagentsKnownKeys, "runtime.subagents", path, warnings);
+            }
+
+            if (TryGetObject(runtime, "toolProgress", out var toolProgress))
+            {
+                WarnUnknownKeys(toolProgress, ToolProgressKnownKeys, "runtime.toolProgress", path, warnings);
+            }
         }
 
         if (TryGetObject(tree, "retry", out var retry))
@@ -324,7 +341,7 @@ public static partial class ConfigLoader
         AddWarning(
             warnings,
             $"unknown permission action '{action}' in {location}: expected " +
-            "read|edit|glob|grep|shell|webfetch|websearch|execute|mcp|compact|external_directory, " +
+            "read|edit|glob|grep|shell|webfetch|websearch|execute|mcp|compact|external_directory|subagent, " +
             "'*' wildcard, or an MCP '<server>_<tool>' action");
     }
 }

@@ -124,9 +124,13 @@ public sealed partial class PermissionEngine
         action ??= string.Empty;
         resource ??= string.Empty;
 
+        var normalizedAction = NormalizeSlashes(action);
+        var isShell = IsAction(normalizedAction, "shell");
+        ShellCommandPolicy.Parsed? parsedShell = isShell ? ShellCommandPolicy.Parse(resource) : null;
+
         // Hard-deny policies run after permissions and saved approvals: they can turn an allow
         // or ask into deny, and can never grant access on their own.
-        if (_policies is not null && _policies.IsDenied(action, resource))
+        if (_policies is not null && _policies.IsDenied(action, resource, parsedShell))
         {
             return PermissionEffect.Deny;
         }
@@ -158,10 +162,8 @@ public sealed partial class PermissionEngine
             }
         }
 
-        var normalizedAction = NormalizeSlashes(action);
-
-        return IsAction(normalizedAction, "shell")
-            ? EvaluateShell(normalizedAction, resource)
+        return isShell
+            ? EvaluateShell(normalizedAction, resource, parsedShell!.Value)
             : EvaluateRulesOnly(normalizedAction, NormalizeSlashes(resource));
     }
 
@@ -196,9 +198,8 @@ public sealed partial class PermissionEngine
     /// across a control operator; deny/ask rules also see leading NAME=value assignments stripped.
     /// Input that cannot be tokenized never auto-allows.
     /// </summary>
-    private PermissionEffect EvaluateShell(string normalizedAction, string command)
+    private PermissionEffect EvaluateShell(string normalizedAction, string command, ShellCommandPolicy.Parsed parsed)
     {
-        var parsed = ShellCommandPolicy.Parse(command);
         var whole = EvaluateRulesOnly(normalizedAction, command);
 
         if (!parsed.HasControlSyntax)
@@ -386,15 +387,17 @@ public sealed partial class PermissionEngine
 
         while (ti < text.Length)
         {
-            if (pi < pattern.Length && (pattern[pi] == '?' || CharsEqual(pattern[pi], text[ti], ignoreCase)))
-            {
-                pi++;
-                ti++;
-            }
-            else if (pi < pattern.Length && pattern[pi] == '*')
+            // The '*' branch must run before the literal comparison, otherwise a literal '*'
+            // in the text is consumed as if it were the pattern character and the star is lost.
+            if (pi < pattern.Length && pattern[pi] == '*')
             {
                 starIndex = pi++;
                 starMatch = ti;
+            }
+            else if (pi < pattern.Length && (pattern[pi] == '?' || CharsEqual(pattern[pi], text[ti], ignoreCase)))
+            {
+                pi++;
+                ti++;
             }
             else if (starIndex >= 0)
             {

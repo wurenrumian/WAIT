@@ -12,12 +12,9 @@ namespace Wait.Cli.Platform.Unix;
 /// </summary>
 public sealed class StbImageCodec : IImageCodec
 {
-    private const int MinDimension = 256;
-    private static readonly int[] Qualities = { 85, 60, 40 };
-
-    internal static int LastResizeDecodeCount;
-    internal static int LastResizeScaleCount;
-    internal static int LastResizeEncodeCount;
+    [ThreadStatic] internal static int LastResizeDecodeCount;
+    [ThreadStatic] internal static int LastResizeScaleCount;
+    [ThreadStatic] internal static int LastResizeEncodeCount;
 
     public (int Width, int Height) GetDimensions(byte[] source, string sourceMime)
     {
@@ -43,33 +40,18 @@ public sealed class StbImageCodec : IImageCodec
             throw new ArgumentException("Image source is empty.", nameof(source));
         }
 
-        if (maxDimension <= 0)
-        {
-            maxDimension = 1568;
-        }
-
-        if (maxBytes <= 0)
-        {
-            maxBytes = 524288;
-        }
+        (maxDimension, maxBytes) = ImageResizePolicy.NormalizeLimits(maxDimension, maxBytes);
 
         LastResizeDecodeCount = 0;
         LastResizeScaleCount = 0;
         LastResizeEncodeCount = 0;
-
-        const int maxSourceDimension = 32_768;
-        const long maxSourcePixels = 100_000_000L;
         try
         {
             using var probeStream = new MemoryStream(source, writable: false);
             var info = ImageInfo.FromStream(probeStream);
-            if (info is { Width: > 0, Height: > 0 } &&
-                (info.Value.Width > maxSourceDimension ||
-                 info.Value.Height > maxSourceDimension ||
-                 (long)info.Value.Width * info.Value.Height > maxSourcePixels))
+            if (info is { Width: > 0, Height: > 0 })
             {
-                throw new InvalidOperationException(
-                    $"Image dimensions {info.Value.Width}x{info.Value.Height} exceed safety limits.");
+                ImageResizePolicy.ValidateSourceDimensions(info.Value.Width, info.Value.Height);
             }
         }
         catch (InvalidOperationException)
@@ -91,22 +73,16 @@ public sealed class StbImageCodec : IImageCodec
             throw new InvalidOperationException("Failed to decode image.", ex);
         }
 
-        if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0 || decoded.Data is null)
+        if (decoded is null || decoded.Data is null)
         {
             throw new InvalidOperationException("Image has invalid dimensions.");
         }
 
-        if (decoded.Width > maxSourceDimension ||
-            decoded.Height > maxSourceDimension ||
-            (long)decoded.Width * decoded.Height > maxSourcePixels)
-        {
-            throw new InvalidOperationException(
-                $"Image dimensions {decoded.Width}x{decoded.Height} exceed safety limits.");
-        }
+        ImageResizePolicy.ValidateSourceDimensions(decoded.Width, decoded.Height);
 
         LastResizeDecodeCount = 1;
 
-        var (width, height) = FitWithin(decoded.Width, decoded.Height, maxDimension);
+        var (width, height) = ImageResizePolicy.FitWithin(decoded.Width, decoded.Height, maxDimension);
         byte[]? last = null;
         var lastWidth = width;
         var lastHeight = height;
@@ -127,7 +103,7 @@ public sealed class StbImageCodec : IImageCodec
                     height);
                 LastResizeScaleCount++;
 
-                foreach (var quality in Qualities)
+                foreach (var quality in ImageResizePolicy.Qualities)
                 {
                     using var stream = new MemoryStream(Math.Min(maxBytes, Math.Max(4096, rgbLength / 4)));
                     writer.WriteJpg(
@@ -153,28 +129,7 @@ public sealed class StbImageCodec : IImageCodec
                 ArrayPool<byte>.Shared.Return(rgbBuffer);
             }
 
-            if (Math.Max(width, height) <= MinDimension)
-            {
-                break;
-            }
-
-            var nextWidth = Math.Max(1, (int)Math.Round(width * 0.9));
-            var nextHeight = Math.Max(1, (int)Math.Round(height * 0.9));
-            if (Math.Max(nextWidth, nextHeight) < MinDimension)
-            {
-                if (width >= height)
-                {
-                    nextWidth = MinDimension;
-                    nextHeight = Math.Max(1, (int)Math.Round(height * (double)MinDimension / width));
-                }
-                else
-                {
-                    nextHeight = MinDimension;
-                    nextWidth = Math.Max(1, (int)Math.Round(width * (double)MinDimension / height));
-                }
-            }
-
-            if (nextWidth == width && nextHeight == height)
+            if (!ImageResizePolicy.TryStepDown(width, height, out var nextWidth, out var nextHeight))
             {
                 break;
             }
@@ -184,23 +139,6 @@ public sealed class StbImageCodec : IImageCodec
         }
 
         return new ResizedImage("image/jpeg", last ?? Array.Empty<byte>(), lastWidth, lastHeight);
-    }
-
-    private static (int Width, int Height) FitWithin(int width, int height, int maxDimension)
-    {
-        if (width <= maxDimension && height <= maxDimension)
-        {
-            return (width, height);
-        }
-
-        if (width >= height)
-        {
-            var scaled = Math.Max(1, (int)Math.Round(height * (double)maxDimension / width));
-            return (maxDimension, scaled);
-        }
-
-        var scaledWidth = Math.Max(1, (int)Math.Round(width * (double)maxDimension / height));
-        return (scaledWidth, maxDimension);
     }
 
     /// <summary>

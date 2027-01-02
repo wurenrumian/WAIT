@@ -20,7 +20,7 @@
   - `w8 doctor` 打印 `config_warnings: N` 后逐条列出 `config_warning: <text>`。
 - 未知键：顶层 `unknown top-level key: <k>`；嵌套节 `unknown key: <dotted> (in <path>)`（覆盖 `compaction.*`、`runtime.*`、`retry.*`、`context.reduction.*`、`models.<id>.*`、`provider.<id>.*`、`agent.<name>.*`、`mcp.servers.<n>.*`、`command.<n>.*`、`tool_output`、`images`、`codeMode`、`websearch`、`sessions`、`shell`、`permissions[i]`、`policies[i]` 等；`models.<id>.options` 内容不校验）。未知键忽略并 warning（`lsp`/`theme` 等 OpenCode 键也会得到顶层 warning，方便直接复制 opencode 配置）。
 - 数值越界：钳制到文档范围并 warning（`<label> <value> out of range (min..max) in <path>: clamped to <c>`）；非法类型 warning 并以低层/默认值生效。`NaN` 按下限处理并 warning。
-- 权限规则校验：`effect` 非 `allow|ask|deny` → warning（仍按 `ask` 处理）；`action` 为空 → warning；`action` 既非 `*` 通配、也非内置动作（`read|edit|glob|grep|shell|webfetch|websearch|execute|mcp|compact|external_directory`）、也不含 `_`（MCP `<server>_<tool>`）→ warning（该规则不会匹配，基础策略 `*/* allow` 仍生效）。
+- 权限规则校验：`effect` 非 `allow|ask|deny` → warning（仍按 `ask` 处理）；`action` 为空 → warning；`action` 既非 `*` 通配、也非内置动作（`read|edit|glob|grep|shell|webfetch|websearch|execute|mcp|compact|external_directory|subagent`）、也不含 `_`（MCP `<server>_<tool>`）→ warning（该规则不会匹配，基础策略 `*/* allow` 仍生效）。
 - 解析失败 warning：`model`（或 agent 的 `model`、omp 默认模型）匹配不到任何已配置模型 → warning；`default_agent` 指向不存在/hidden/disabled 的 agent → warning；`permissions` 不是数组 → warning。
 - 加载时机：配置在每个 w8 进程启动时读取一次（`w8 acp` 与各 CLI 命令各自加载），修改后需重启 w8（新会话）生效。`w8 acp --config <file>` 与 `WAIT_CONFIG` 均作为 overlay 层；`w8 acp --untrusted-project` 单次忽略项目提供的配置、指令、技能、命令与 MCP（用户配置/overlay/managed 仍加载）；未识别的 flag 仍静默忽略（前向兼容）。
 - 环境变量覆盖：`WAIT_CONFIG`（overlay 路径）、`WAIT_MANAGED_CONFIG`（managed 路径）、`WAIT_MODEL`（默认模型）；字符串值支持 `{env:NAME}` 插值（未设置会 warning 并替换为空串）。
@@ -49,8 +49,8 @@
 | `models` | object | 顶层模型表（wait 扁平字段或 OpenCode `limit/options/variants/compatibility`） |
 | `websearch` | object | 网络搜索配置：`{ enabled?, provider?, apiKey?, endpoint?, maxResults?, timeoutMs? }`；`enabled:false` 时不注册 `websearch` 工具（`webfetch` 仍在） |
 | `sessions` | object | 会话保留/清理策略（`w8 session prune` 与 `pruneOnStart`），见下 |
-| `context` | object | wait 扩展：上下文维护（`reduction.{minSavingTokens,protectRecentTokens,cacheTtlSeconds}`），见下 |
-| `runtime` | object | wait 扩展：运行时边界（`maxToolSteps`/`maxRequestImages`/`incompleteRecoveries`/`shutdownTimeoutMs`），见下 |
+| `context` | object | wait 扩展：上下文维护（`reduction.protectRecentTokens`），见下 |
+| `runtime` | object | wait 扩展：运行时边界（`maxToolSteps`/`maxRequestImages`/`incompleteRecoveries`/`shutdownTimeoutMs` + `toolProgress`/`subagents`），见下 |
 | `retry` | object | wait 扩展：provider 重试策略（`attempts`/`maxDelayMs`），见下 |
 
 ### agents
@@ -61,7 +61,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 "agent": {
   "build": {
     "description": "Default coding agent",
-    "mode": "primary",                 // primary | subagent | all（v0 仅解析）
+    "mode": "primary",                 // primary | subagent | all（subagent/all 仅在 runtime.subagents 显式启用且列入 allowedAgents 时可被 task 派发）
     "model": "magpie/auto/deepseek-v4.1-flash",
     "prompt": "custom system prompt…", // 替换基础 system prompt 模板（skills/MCP/commands 仍附带）；旧别名 system（warning）
     "temperature": 0.2,
@@ -77,7 +77,7 @@ OpenCode `agent` map（旧 `agents` map/数组仍兼容并 warning）：
 - `agent.<name>.permission` 规则进入权限合并的 agent 层（project 之上、managed 之下，见下）。
 - `hidden`/`disable` 的 agent 保留在 `WaitConfig.Agents`（供 dump），`WaitConfig.AvailableAgents()` 过滤掉；ACP 目前没有 agent 列表接口。
 - `tools`：map 归一化为 `agent.<name>.toolSwitches`（`bash` 归一化为 `shell`）；值为 `false` 的工具从会话工具注册表移除——既不出现在模型工具列表，也不能被顶层调用或经 `code_execute` 以 `<server>/<tool>` 调起；未出现的工具默认启用。旧字符串数组 `tools: [...]` 保留为 allow-list（仅列出的工具可用，MCP 工具名用 `<server>/<tool>`）。
-- `temperature`：作为请求 `temperature` 发给 provider（OpenAI Completions / OpenAI Responses / Anthropic / Google）；Anthropic 在 thinking 启用时按 API 约束省略。`mode` 仅解析（v0 无 subagent 分发）。
+- `temperature`：作为请求 `temperature` 发给 provider（OpenAI Completions / OpenAI Responses / Anthropic / Google）；Anthropic 在 thinking 启用时按 API 约束省略。`mode: subagent|all` 的角色可被 `task` 工具派发（需 `runtime.subagents.enabled` 与 `allowedAgents`；所有权只读约束见下文 `runtime.subagents`）。
 - `variant` 选中默认模型上同名且启用的 variant（形如 `<model>:<variant>`，见 providers/models）；不存在或被禁用时忽略，回退到默认模型本身。
 
 ### commands
@@ -238,8 +238,9 @@ OpenCode shape（`provider` 单数键；旧 `providers` 别名仍可用，扁平
 | `code_execute`（CodeMode 外层） | `execute` | `*` |
 | `webfetch` | `webfetch` | URL |
 | `websearch` | `websearch` | 查询串 |
-| `compact`（agent 主动压缩上下文） | `compact` | 空串 |
-| 工作区外路径 | `external_directory` | 完整路径（read/edit 前置检查） |
+ | `compact`（agent 主动压缩上下文） | `compact` | 空串 |
+ | `task`（只读子代理派发，逐项检查） | `subagent` | 角色名（`agent.<name>` 的 name） |
+ | 工作区外路径 | `external_directory` | 完整路径（read/edit 前置检查） |
 
 ### 权限配置示例
 
@@ -397,21 +398,31 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
   "compaction": {
     "agentCompactMinRatio": 0.5,      // agent 调 compact 的门槛 = trigger × ratio（0..1；0 = 永不跳过）
     "cooldownSteps": 3,               // 自动压缩尝试后的冷却步数（0..100；0 = 无冷却）
-    "idle": { "thresholdTokens": 200000, "afterSeconds": 300 }, // 空闲压缩：二者任一为 0 即关闭
+    "idle": { "thresholdTokens": 200000, "afterSeconds": 300 }, // 冷恢复 shake：二者任一为 0 即关闭
     "summaryMaxTokens": 16384         // 摘要输出上限（>=1）
   },
   "context": {
     "reduction": {
-      "minSavingTokens": 8000,        // 自动缩减值得打断 prompt cache 的最小节省
-      "protectRecentTokens": 40000,   // 最近 N token 不被自动缩减触碰
-      "cacheTtlSeconds": 300          // 超过该秒数的上次请求视为冷缓存（0 = 永远冷）
+      "protectRecentTokens": 40000    // 冷恢复时保护最近 N tokens
     }
   },
   "runtime": {
     "maxToolSteps": 0,                // 单 turn 工具循环步数上限（0 = 不限制）
     "maxRequestImages": 8,            // 单请求图片上限（超出逐出）
     "incompleteRecoveries": 3,        // 模型空/未完成响应后的压缩重试次数
-    "shutdownTimeoutMs": 3000         // 有界优雅关闭预算（100..60000）
+    "shutdownTimeoutMs": 3000,        // 有界优雅关闭预算（100..60000）
+    "toolProgress": {
+      "preview": false,               // 显式启用脱敏尾部预览（默认只显示阶段/耗时/行数/字节）
+      "previewMaxBytes": 4096         // 预览上限（0..4096）
+    },
+    "subagents": {                    // 默认关闭；未启用时不注册 task 工具
+      "enabled": false,
+      "allowedAgents": ["scout"],     // 允许派发的角色名（还需 agent mode 为 subagent/all）
+      "maxConcurrent": 2,             // 每根会话并发子代理（1..16；进程级另有 4 上限）
+      "maxRunsPerTurn": 4,            // 每回合受理上限（1..32；排队/取消也计入）
+      "maxStepsPerRun": 12,           // 每项模型步数上限（1..100）
+      "timeoutMs": 180000             // 每项总预算（1000..3600000，含排队与工具时间）
+    }
   },
   "retry": {
     "attempts": 3,                    // provider 请求总尝试次数（1..10）
@@ -424,16 +435,16 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
 | 键 | 默认 | 行为 |
 |---|---|---|
 | `compaction.agentCompactMinRatio` | `0.5` | `compact` 工具的最低上下文门槛 = `trigger × ratio`（`trigger = min(maxTokens, window − max(reserveMinTokens, window × reservePercent/100))`）；低于门槛时返回 tool 文本「Compaction skipped … below {N}% threshold of the auto-compact trigger ({trigger} tokens)」并让模型继续，实际不压缩 |
-| `compaction.cooldownSteps` | `3` | 自动压缩（含失败/进度不足/被拒）后跳过后续自动压缩的步数；idle 压缩同样受冷却限制 |
-| `compaction.idle.thresholdTokens` / `afterSeconds` | `200000` / `300` | 无模型请求超过 `afterSeconds` 且当前估算 ≥ `min(window, thresholdTokens)` 时触发一次 idle 压缩（method `idle`）；任一为 0 关闭 |
+| `compaction.cooldownSteps` | `3` | 自动压缩（含失败/进度不足/被拒）后跳过后续自动压缩的步数 |
+| `compaction.idle.thresholdTokens` / `afterSeconds` | `200000` / `300` | 下一条用户消息前，距目标模型上次请求至少指定秒数或换到未用过的模型，且已有上下文达到阈值、预计净省至少当前用量的 40%，才回收旧工具输出。两项任一为 0 或 `compaction.auto: false` 关闭；不在空闲时发起摘要 |
 | `compaction.summaryMaxTokens` | `16384` | 摘要输出上限；实际值 = `min(floor(0.8 × reserve), summaryMaxTokens)`，并联动 `inputBudget` |
-| `context.reduction.minSavingTokens` | `8000` | 同时用于 `CacheAwareGate`（计划节省/最近一次节省低于它则不为自动缩减打断缓存）与 `ReductionPlanner` 的自动计划总节省门槛 |
-| `context.reduction.protectRecentTokens` | `40000` | `PlanAuto`/`ComputeAutoPlan` 保护最近 N token；`/shake` 仍用命令参数（默认 20000，`16k`/`4k`） |
-| `context.reduction.cacheTtlSeconds` | `300` | `CacheAwareGate` 的冷缓存 TTL；0 表示上次请求立即视为冷 |
+| `context.reduction.protectRecentTokens` | `40000` | 冷恢复保护最近 N tokens；手动 `/shake` 仍按命令参数（默认 20000，`16k`/`4k`） |
 | `runtime.maxToolSteps` | `0`（不限制） | 单 turn 模型↔工具循环上限；`0` 不封顶（长任务可一直跑），正数超过后追加 `[Stopped: maximum tool steps reached.]` 并以 `max_turn_requests` 结束本 turn |
 | `runtime.maxRequestImages` | `8` | 单请求图片计数（含 tool_result 图片）超过时逐出最旧图片并写 reduction |
 | `runtime.incompleteRecoveries` | `3` | 空/未完成响应触发的压缩重试上限，超过报错 |
 | `runtime.shutdownTimeoutMs` | `3000` | ACP 有界关闭、`SessionManager.DisposeAsync` 的等待预算（≤ 该值收敛） |
+| `runtime.toolProgress.preview` / `previewMaxBytes` | `false` / `4096` | 前台工具运行进度（`ToolUpdate` 进度快照，250 ms 合并、静默 5 s 刷新耗时，不落盘不进模型）：默认只显示阶段/耗时/输出量；`preview:true` 才带脱敏尾部预览（最多 4 KiB），`previewMaxBytes` 钳制 0..4096 |
+| `runtime.subagents.*` | `enabled:false`、`allowedAgents:[]`、`maxConcurrent:2`、`maxRunsPerTurn:4`、`maxStepsPerRun:12`、`timeoutMs:180000` | 只读 `task` 子代理（join）：启用/角色清单/模型取受信层（user/overlay/managed），项目层只能收窄不能扩权；子代理最终工具集恒为 `{read,glob,grep}` ∩ 父可见 ∩ 角色允许（空集不回退），禁止写入/shell/MCP/code-mode/网络/再派发/虚拟 URI/工作区外路径/会话存储与凭据目录；每次调用按父子权限分别裁决取更严（`ask` 返回 `approval_required`，不等待宿主） |
 | `retry.attempts` / `maxDelayMs` | `3` / `30000` | provider HTTP 请求尝试次数（含首次）与重试延迟上限（`Retry-After` 也受 `maxDelayMs` 截断） |
 | `mcp.idleTimeoutMs` | `300000` | 空闲 stdio MCP server 进程回收阈值；reaper cadence 取其一半（0 = 停用回收） |
 
@@ -472,7 +483,8 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
 - `codeMode.enabled`: null（auto）；`maxDirectToolsPerServer`: 12；`maxDirectSchemaTokens`: 8000
 - `sessions`: `retentionDays` 0；`maxPerDirectory` 0；`maxTotalMB` 0；`trashRetentionDays` 7；`pruneOnStart` false
 - `permissions`: base policy 见上
-- wait 扩展阈值：`compaction.agentCompactMinRatio` 0.5；`compaction.cooldownSteps` 3；`compaction.idle` 200000/300；`compaction.summaryMaxTokens` 16384；`context.reduction` 8000/40000/300；`runtime` 50/8/3/3000；`retry` 3/30000；`mcp.idleTimeoutMs` 300000
+- 冷恢复配置迁移：移除 `context.reduction.minSavingTokens`（改为当前用量的 40%）和 `context.reduction.cacheTtlSeconds`（改用 `compaction.idle.afterSeconds`，0 关闭）。旧键按未知键提示并忽略。
+- wait 扩展阈值：`compaction.agentCompactMinRatio` 0.5；`compaction.cooldownSteps` 3；`compaction.idle` 200000/300；`compaction.summaryMaxTokens` 16384；`context.reduction.protectRecentTokens` 40000；`runtime` 50/8/3/3000 + `toolProgress` 250ms/5s/4096 字节（内部常量）与 `subagents` 2/4/12/180000（进程级并发 4）；`retry` 3/30000；`mcp.idleTimeoutMs` 300000
 
 ## 会话存储
 
@@ -482,5 +494,5 @@ OpenCode v2 没有对应键；全部经 `ConfigLoader.Normalize` 归一化（越
 
 - 沿用：`$schema`、`model`、`default_agent`、`agent`（旧 `agents`）、`permissions`（last-match-wins + 基础策略）、`policies`（仅 `tool.use` 子集）、`mcp.servers` + `mcp.<name>` + `disabled` + `timeout{startup,catalog,execution}`、`compaction`（`auto/background/buffer/keep/reserved/preserve_recent_tokens`）、`tool_output.max_lines/max_bytes`、`instructions`、`command`（旧 `commands`）、`skills`（object/array）、`shell`、`provider`/`providers` + `models`、`websearch`。
 - OpenCode v2 里已弃用/我们忽略并 warning：`plugin`、`small_model`、`theme`、`keybinds`、`tui`、`formatter`、`lsp`、`share`、`watcher`、`snapshots`、`tail_turns`、`prune`（`provider` 现已支持）。`policies` 中 `tool.use` 之外的 action（`provider.use`/`mcp.use`/`skill.use` 等）仅解析并 warning 忽略。
-- wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions` 与 `compaction.{agentCompactMinRatio,cooldownSteps,idle,summaryMaxTokens}`、`context.reduction.*`、`runtime.*`、`retry.*`、`mcp.idleTimeoutMs`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
+- wait 扩展（OpenCode 没有）：`codeMode`（含 `maxDirectToolsPerServer` / `maxDirectSchemaTokens` 与三态 `enabled`，T-0046）、`runtime.toolProgress`、`runtime.subagents`（只读 `task` 子代理）与 `subagent` 权限动作、`images`（omp 语义照搬）、`tool_output` 的 wait 键、`compaction.maxTokens/preSummaryAtPercent/compactionInstructions` 与 `compaction.{agentCompactMinRatio,cooldownSteps,idle,summaryMaxTokens}`、`context.reduction.*`、`runtime.*`、`retry.*`、`mcp.idleTimeoutMs`、`provider.auth/apiKeyEnv/promptCacheSessionHeader`、`agent.toolSwitches` 落盘键。
 - 已知差异：managed 层同时作为 permissions 最高优先级与 policies 最高层；`policies` 仅实现 `tool.use` 子集（无 Console/system 配置源、无 provider/mcp/skill/plugin 策略）；shell 权限规则与 `tool.use` 策略在复合命令上按段保守求值（OpenCode 的 permissions 无分段语义；policies 逐段检查为 wait 的保守补充）；`allow_always` 写入用户目录 `~/.config/wait/always-allow.json`（按工作区绑定）而不是写回 `config.jsonc` 规则，且 `ask` 模式不读取持久批准；`models.variants` 仅 `effort`/`reasoningEffort` 生效（`verbosity`/`textVerbosity`/`thinkingBudget` 与 `compatibility`/`options` 仍仅解析保存/暴露）；`websearch` 的 API key 仅来自配置/`{env:}`（无 keyring）。

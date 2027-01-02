@@ -19,7 +19,7 @@ public sealed partial class SessionRuntime
         IReadOnlyList<ChatMessage> view = BuildViewMessages();
         if (_model?.Vision == false)
         {
-            view = ProjectUnsupportedImages(view, out _);
+            view = ProjectUnsupportedImages(view);
         }
 
         return ContextTokenEstimator.Estimate(
@@ -36,11 +36,43 @@ public sealed partial class SessionRuntime
     /// </summary>
     public bool MaybeFlushIdle() => FlushIdleCore(ignoreActiveTurn: false);
 
-    /// <summary>Entry-point maintenance run by the manager after taking the turn lock but before the turn starts.</summary>
-    public async Task RunPreTurnMaintenanceAsync(CancellationToken ct)
+    private void ShakeOnColdResume(CancellationToken ct)
     {
-        FlushIdleCore(ignoreActiveTurn: true);
-        await _compaction.MaybeRunIdleCompactionAsync(ignoreActiveTurn: true, ct).ConfigureAwait(false);
+        var config = _svc.Config.Compaction!;
+        if (!config.Auto || config.IdleAfterSeconds <= 0 || config.IdleThresholdTokens <= 0
+            || _model is null || _lastRequestMsByModel.Count == 0)
+        {
+            return;
+        }
+
+        // No provider expiry signal is available. A previously used target can still be warm
+        // after switching away and back; switching to a new target has no reusable prefix.
+        var seen = _lastRequestMsByModel.TryGetValue(_model.Id, out var lastMs);
+        if (seen && _time.GetUtcNow().ToUnixTimeMilliseconds() - lastMs < config.IdleAfterSeconds * 1000L)
+        {
+            return;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        var tokens = EstimateCurrentContextTokens();
+        if (tokens < config.IdleThresholdTokens)
+        {
+            return;
+        }
+
+        var entries = _planner.PlanColdResume(BuildViewMessages(), _store.Reductions, tokens);
+        _svc.Trace.Log("context", $"cold resume ({(seen ? "expired" : "model switch")}): {tokens} tokens, {entries.Count} outputs reclaimed");
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        _compaction.CancelPreSummary(clearCache: true);
+        InvalidateContextAnchor();
+        foreach (var entry in entries)
+        {
+            _store.AppendReduction(entry);
+        }
     }
 
     private bool FlushIdleCore(bool ignoreActiveTurn)
@@ -68,29 +100,6 @@ public sealed partial class SessionRuntime
         return true;
     }
 
-    /// <summary>
-    /// Idle compaction: after 300s without a model request, an idle session whose context is at least
-    /// min(window, 200k) tokens triggers one idle compaction (Auto + cooldown respected).
-    /// </summary>
-    public async Task<bool> MaybeRunIdleCompactionAsync(CancellationToken ct = default)
-    {
-        // Opportunistic maintenance: only run when the turn gate is free right now; never queue
-        // behind a prompt (the prompt itself runs maintenance under its own gate acquisition).
-        if (Volatile.Read(ref _disposed) != 0 || !_turnGate.Wait(0, CancellationToken.None))
-        {
-            return false;
-        }
-
-        try
-        {
-            return await _compaction.MaybeRunIdleCompactionAsync(ignoreActiveTurn: false, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _turnGate.Release();
-        }
-    }
-
     private async Task RunIdleLoopAsync()
     {
         while (!_idleCts.IsCancellationRequested)
@@ -99,7 +108,6 @@ public sealed partial class SessionRuntime
             {
                 await Task.Delay(IdleTickInterval, _time, _idleCts.Token).ConfigureAwait(false);
                 MaybeFlushIdle();
-                await MaybeRunIdleCompactionAsync(_idleCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -113,7 +121,7 @@ public sealed partial class SessionRuntime
     }
 
     /// <summary>
-    /// Dedicated lock heartbeat independent of slow idle compaction; the interval is well below
+    /// Dedicated lock heartbeat independent of the turn loop; the interval is well below
     /// <see cref="SessionLock.DefaultStaleTimeout"/> / 3 so a live session never loses its lock.
     /// </summary>
     private async Task RunLockHeartbeatAsync()
@@ -241,10 +249,9 @@ public sealed partial class SessionRuntime
         return view;
     }
 
-    private List<ChatMessage> BuildViewMessagesWithImages(out bool sameAsBaseView)
+    private List<ChatMessage> BuildViewMessagesWithImages()
     {
         IReadOnlyList<ChatMessage> view = BuildViewMessages();
-        sameAsBaseView = true;
         var supportsImages = _model?.Vision != false;
         // Evict oldest images if a request exceeds the per-request image budget. Count both
         // user ImagePart and images attached to ToolResultPart. Text-only models do not receive
@@ -277,12 +284,10 @@ public sealed partial class SessionRuntime
 
                 if (evictions.Count > 0)
                 {
-                    _context.LastReductionAt = _time.GetUtcNow();
                     InvalidateContextAnchor();
                     MarkActivity();
                     view = ReductionReplayer.Apply(BuildRawMessages(), _store.Reductions);
                     view = AppendImageOmissionNotes(view, evictions);
-                    sameAsBaseView = false;
                 }
             }
         }
@@ -291,7 +296,6 @@ public sealed partial class SessionRuntime
         var cfg = _svc.Config.Images!;
         if (cfg.BlockImages)
         {
-            sameAsBaseView = false;
             return view.Select(m => m with
             {
                 Parts = m.Parts.Select(p => p switch
@@ -312,13 +316,7 @@ public sealed partial class SessionRuntime
 
         if (!supportsImages)
         {
-            var projected = ProjectUnsupportedImages(view, out var changed);
-            if (changed)
-            {
-                sameAsBaseView = false;
-            }
-
-            return projected;
+            return ProjectUnsupportedImages(view);
         }
 
         return view.ToList();
@@ -330,9 +328,8 @@ public sealed partial class SessionRuntime
     /// Sending-view projection for an explicitly non-vision model: images become text markers in
     /// the request copy only; the session store keeps the original attachments.
     /// </summary>
-    private static List<ChatMessage> ProjectUnsupportedImages(IReadOnlyList<ChatMessage> view, out bool changed)
+    private static List<ChatMessage> ProjectUnsupportedImages(IReadOnlyList<ChatMessage> view)
     {
-        changed = false;
         var result = new List<ChatMessage>(view.Count);
         foreach (var message in view)
         {
@@ -362,8 +359,6 @@ public sealed partial class SessionRuntime
                             parts.Add(message.Parts[k]);
                         }
                     }
-
-                    changed = true;
                 }
 
                 parts?.Add(replacement);
@@ -398,7 +393,7 @@ public sealed partial class SessionRuntime
     /// <summary>
     /// Appends a trailing ephemeral user message with the estimated context usage so the model can
     /// decide when to call <c>compact</c> proactively. Not persisted and not part of the usage
-    /// anchor/fingerprint view, keeping prompt-cache prefixes stable.
+    /// anchor, keeping prompt-cache prefixes stable.
     /// </summary>
     private List<ChatMessage> AppendContextUsageHint(List<ChatMessage> view, ResolvedModel model)
     {

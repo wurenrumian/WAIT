@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -42,73 +40,30 @@ public sealed class SessionConcurrencyTests
             StringComparison.Ordinal);
     }
 
-    private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
-    {
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < timeout)
-        {
-            if (condition())
-            {
-                return true;
-            }
-
-            await Task.Yield();
-        }
-
-        return condition();
-    }
-
     [Fact]
-    public async Task IdleCompaction_And_IncomingPrompt_AreMutuallyExclusive()
+    public async Task ManualCompaction_And_IncomingPrompt_AreMutuallyExclusive()
     {
-        var time = new ManualTimeProvider(DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture));
         await using var server = new GatedModelServer();
-        var config = ConfigWith(server.BaseUrl, """{ "keepRecentTokens": 10000, "reservePercent": 15, "reserveMinTokens": 16384, "maxTokens": 690000, "preSummary": false }""");
-        await using var h = await RealAcpHarness.StartAsync(config, time);
+        var config = ConfigWith(server.BaseUrl, """{ "keepRecentTokens": 100, "preSummary": false }""");
+        await using var h = await RealAcpHarness.StartAsync(config);
         var sid = await h.InitializeAndNewSessionAsync();
-        var runtime = h.Sessions.GetRuntime(sid)!;
-
-        h.ModelServer.EnqueueSse(FakeModelServer.TextResponse("ok"));
-        await h.SendAsync(PromptJson(3, sid, new string('h', 900_000)));
+        await h.SendAsync(PromptJson(3, sid, new string('h', 20_000)));
         Assert.Equal("reply", (await h.ReadPromptResultAsync(3)).Text);
-        Assert.True(runtime.EstimateCurrentContextTokens() >= 200_000);
+        await h.SendAsync(PromptJson(4, sid, new string('b', 2000)));
+        Assert.Equal("reply", (await h.ReadPromptResultAsync(4)).Text);
 
-        time.Advance(TimeSpan.FromSeconds(301));
-
-        // Start idle compaction; the gated server holds its summary request open.
-        var idleTask = runtime.MaybeRunIdleCompactionAsync();
+        await h.SendAsync(PromptJson(5, sid, "/compact"));
         await server.SummaryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(server.SummaryStarted.Task.IsCompleted, "idle compaction should issue a summary model request");
-
-        // A prompt arrives while idle compaction is in flight: it must wait for the turn gate, not
-        // mutate the store or issue a concurrent model request.
-        await h.SendAsync(PromptJson(4, sid, "second-prompt"));
-        Assert.True(await WaitUntilAsync(() => runtime.IsTurnActive, TimeSpan.FromSeconds(5)));
-        for (var i = 0; i < 10; i++)
-        {
-            await Task.Yield();
-        }
-
-        var sessionDir = Path.GetDirectoryName(SessionLogPath(h, sid))!;
-        var logBeforeRelease = SessionTestFile.ReadAllLines(SessionLogPath(h, sid));
-        Assert.DoesNotContain(logBeforeRelease, line => line.Contains("second-prompt", StringComparison.Ordinal));
-        Assert.Equal(1, server.RegularRequests);
+        await h.SendAsync(PromptJson(6, sid, "second-prompt"));
+        using var rejected = await h.ReadUntilIdAsync(6);
+        Assert.True(rejected.RootElement.TryGetProperty("error", out _));
+        Assert.DoesNotContain(SessionTestFile.ReadAllLines(SessionLogPath(h, sid)),
+            line => line.Contains("second-prompt", StringComparison.Ordinal));
+        Assert.Equal(2, server.RegularRequests);
 
         server.ReleaseSummary();
-        Assert.True(await idleTask.WaitAsync(TimeSpan.FromSeconds(10)));
-
-        var promptResult = await h.ReadPromptResultAsync(4);
-        Assert.Equal("reply", promptResult.Text);
-
-        var entries = ReadLogEntries(SessionLogPath(h, sid));
-        var compactionIndex = entries.FindIndex(e => e.Type == "compaction");
-        var secondUserIndex = entries.FindIndex(e =>
-            e.Type == "message" &&
-            e.Root.TryGetProperty("content", out var content) &&
-            content.EnumerateArray().Any(p =>
-                p.TryGetProperty("text", out var text) && text.GetString() == "second-prompt"));
-        Assert.True(compactionIndex >= 0, "idle compaction should have been applied");
-        Assert.True(secondUserIndex > compactionIndex, "prompt must not interleave with idle compaction");
+        await h.ReadPromptResultAsync(5);
+        Assert.Contains(ReadLogEntries(SessionLogPath(h, sid)), e => e.Type == "compaction");
     }
 
     [Fact]
@@ -284,7 +239,7 @@ public sealed class SessionConcurrencyTests
                         }
                     }
 
-                    var reply = isSummary ? "IDLE-SUMMARY" : "reply";
+                    var reply = isSummary ? "MANUAL-SUMMARY" : "reply";
                     var payload = Encoding.UTF8.GetBytes(FakeModelServer.TextResponse(reply));
                     var header = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");

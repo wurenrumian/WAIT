@@ -542,9 +542,7 @@ public static partial class ConfigLoader
             return;
         }
 
-        NormalizeRangedLong(reduction, "minSavingTokens", "context.reduction.minSavingTokens", path, warnings, 0, long.MaxValue);
         NormalizeRangedLong(reduction, "protectRecentTokens", "context.reduction.protectRecentTokens", path, warnings, 0, long.MaxValue);
-        NormalizeRangedLong(reduction, "cacheTtlSeconds", "context.reduction.cacheTtlSeconds", path, warnings, 0, int.MaxValue);
     }
 
     private static void NormalizeRuntime(Dictionary<string, object?> runtime, string path, List<string> warnings)
@@ -553,6 +551,81 @@ public static partial class ConfigLoader
         NormalizeRangedLong(runtime, "maxRequestImages", "runtime.maxRequestImages", path, warnings, 0, 1000);
         NormalizeRangedLong(runtime, "incompleteRecoveries", "runtime.incompleteRecoveries", path, warnings, 0, 100);
         NormalizeRangedLong(runtime, "shutdownTimeoutMs", "runtime.shutdownTimeoutMs", path, warnings, 100, 60000);
+
+        if (TryGetKey(runtime, "subagents", out var subagentsKey) && runtime[subagentsKey] is not null)
+        {
+            if (runtime[subagentsKey] is Dictionary<string, object?> subagents)
+            {
+                NormalizeSubagents(subagents, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid runtime.subagents in {path}: expected object");
+                runtime.Remove(subagentsKey);
+            }
+        }
+
+        if (TryGetKey(runtime, "toolProgress", out var progressKey) && runtime[progressKey] is not null)
+        {
+            if (runtime[progressKey] is Dictionary<string, object?> progress)
+            {
+                NormalizeToolProgress(progress, path, warnings);
+            }
+            else
+            {
+                AddWarning(warnings, $"invalid runtime.toolProgress in {path}: expected object");
+                runtime.Remove(progressKey);
+            }
+        }
+    }
+
+    private static void NormalizeSubagents(Dictionary<string, object?> subagents, string path, List<string> warnings)
+    {
+        ValidateBoolField(subagents, "enabled", "runtime.subagents.enabled", path, warnings);
+        NormalizeRangedLong(subagents, "maxConcurrent", "runtime.subagents.maxConcurrent", path, warnings, 1, 16);
+        NormalizeRangedLong(subagents, "maxRunsPerTurn", "runtime.subagents.maxRunsPerTurn", path, warnings, 1, 32);
+        NormalizeRangedLong(subagents, "maxStepsPerRun", "runtime.subagents.maxStepsPerRun", path, warnings, 1, 100);
+        NormalizeRangedLong(subagents, "timeoutMs", "runtime.subagents.timeoutMs", path, warnings, 1000, 3_600_000);
+
+        if (!TryGetKey(subagents, "allowedAgents", out var allowedKey) || subagents[allowedKey] is null)
+        {
+            return;
+        }
+
+        if (subagents[allowedKey] is not List<object?> raw)
+        {
+            AddWarning(warnings, $"invalid runtime.subagents.allowedAgents in {path}: expected array of strings");
+            subagents.Remove(allowedKey);
+            return;
+        }
+
+        var normalized = new List<object?>(raw.Count);
+        foreach (var item in raw)
+        {
+            if (item is string name && !string.IsNullOrWhiteSpace(name))
+            {
+                normalized.Add(name.Trim());
+            }
+            else if (item is not null)
+            {
+                AddWarning(warnings, $"invalid runtime.subagents.allowedAgents entry in {path}: expected non-empty string");
+            }
+        }
+
+        subagents[allowedKey] = normalized;
+    }
+
+    private static void NormalizeToolProgress(Dictionary<string, object?> progress, string path, List<string> warnings)
+    {
+        ValidateBoolField(progress, "preview", "runtime.toolProgress.preview", path, warnings);
+        NormalizeRangedLong(
+            progress,
+            "previewMaxBytes",
+            "runtime.toolProgress.previewMaxBytes",
+            path,
+            warnings,
+            0,
+            ToolProgressConfig.MaxPreviewMaxBytes);
     }
 
     private static void NormalizeRetry(Dictionary<string, object?> retry, string path, List<string> warnings)

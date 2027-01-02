@@ -88,7 +88,8 @@ public static partial class SessionAdmin
         using (store)
         {
             var plan = SessionRepair.Analyze(store);
-            if (!plan.NeedsRepair)
+            var interruptedRuns = SessionRepair.FindInterruptedRunIds(store.SnapshotEntries());
+            if (!plan.NeedsRepair && interruptedRuns.Count == 0)
             {
                 foreach (var issue in plan.Issues)
                 {
@@ -101,6 +102,15 @@ public static partial class SessionAdmin
             foreach (var issue in plan.Issues)
             {
                 issues.Add(new SessionCheckIssue(sessionId, file, null, issue.Message));
+            }
+
+            if (interruptedRuns.Count > 0)
+            {
+                issues.Add(new SessionCheckIssue(
+                    sessionId,
+                    file,
+                    null,
+                    $"interrupted subagent run(s) without terminal record: {string.Join(", ", interruptedRuns)}"));
             }
 
             if (!fix)
@@ -120,16 +130,28 @@ public static partial class SessionAdmin
 
             try
             {
-                var result = SessionRepair.RepairIfNeeded(store);
-                if (!result.Repaired)
+                if (plan.NeedsRepair)
                 {
-                    return;
+                    var result = SessionRepair.RepairIfNeeded(store);
+                    if (result.Repaired)
+                    {
+                        foreach (var action in result.Actions)
+                        {
+                            repaired.Add($"{sessionId}: {action}");
+                            issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                        }
+                    }
                 }
 
-                foreach (var action in result.Actions)
+                if (interruptedRuns.Count > 0)
                 {
-                    repaired.Add($"{sessionId}: {action}");
-                    issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {action}"));
+                    var closed = SessionRepair.CloseInterruptedRuns(store);
+                    if (closed.Count > 0)
+                    {
+                        var summary = $"closed {closed.Count} interrupted run(s): {string.Join(", ", closed)}";
+                        repaired.Add($"{sessionId}: {summary}");
+                        issues.Add(new SessionCheckIssue(sessionId, file, null, $"repaired: {summary}"));
+                    }
                 }
             }
             finally
@@ -288,6 +310,12 @@ public static partial class SessionAdmin
                     var type = typeProp.GetString() ?? string.Empty;
                     if (!headerSeen)
                     {
+                        // Legacy v1 sessions start with type:"meta" and are supported read-only.
+                        if (type == SessionEventTypes.Meta)
+                        {
+                            return issues;
+                        }
+
                         if (type != SessionEventTypes.Session)
                         {
                             issues.Add(new SessionCheckIssue(
@@ -331,7 +359,7 @@ public static partial class SessionAdmin
                         continue;
                     }
 
-                    if (!ValidV2EntryTypes.Contains(type))
+                    if (!SessionEventTypes.IsV2EntryType(type))
                     {
                         issues.Add(new SessionCheckIssue(sessionId, file, lineNo, $"unknown entry type '{type}'"));
                     }

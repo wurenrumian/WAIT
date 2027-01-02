@@ -140,14 +140,15 @@ public sealed class GrepTool : ITool
                 }
                 else
                 {
-                    matches = GrepSingleFile(
+                    matches = ManagedSearchEngine.GrepSingleFile(
                         root,
                         rawPath ?? root,
                         pattern,
-                        literal,
-                        caseSensitiveOpt ?? true,
+                        isRegex: !literal,
+                        caseSensitive: caseSensitiveOpt ?? true,
                         context,
-                        maxResults);
+                        maxResults,
+                        ct);
                 }
             }
             else
@@ -204,56 +205,6 @@ public sealed class GrepTool : ITool
         }
 
         return Task.FromResult(new ToolResult(builder.ToString(), IsError: false, Kind: "search"));
-    }
-
-    private static List<GrepMatch> GrepSingleFile(
-        string fullPath,
-        string displayPath,
-        string pattern,
-        bool literal,
-        bool caseSensitive,
-        int contextLines,
-        int maxResults)
-    {
-        string[] lines;
-        try
-        {
-            lines = File.ReadAllLines(fullPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            throw new IOException($"Failed to read '{displayPath}': {ex.Message}", ex);
-        }
-
-        var regexPattern = literal ? Regex.Escape(pattern) : pattern;
-        var options = RegexOptions.CultureInvariant |
-                      (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
-        var matcher = new Regex(regexPattern, options, TimeSpan.FromSeconds(2));
-        var matches = new List<GrepMatch>();
-        var lastEmitted = 0;
-        for (var i = 0; i < lines.Length && matches.Count < maxResults; i++)
-        {
-            if (!matcher.IsMatch(lines[i]))
-            {
-                continue;
-            }
-
-            var start = Math.Max(0, i - contextLines);
-            var end = Math.Min(lines.Length - 1, i + contextLines);
-            for (var k = start; k <= end && matches.Count < maxResults; k++)
-            {
-                var lineNumber = k + 1;
-                if (lineNumber <= lastEmitted)
-                {
-                    continue;
-                }
-
-                matches.Add(new GrepMatch(displayPath, lineNumber, lines[k]));
-                lastEmitted = lineNumber;
-            }
-        }
-
-        return matches;
     }
 
     private ToolResult GrepWaitSession(

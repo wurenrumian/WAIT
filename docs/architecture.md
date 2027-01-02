@@ -14,14 +14,14 @@
 ## 崩溃恢复（T-0035）
 
 - 追加型 v2 条目：`tool_execution_start`（工具执行前写入，含 `toolCallId`/`toolName`/`startedAt` 与脱敏 `args:{command?,path?}`）与 `session_exit`（`reason`/`kind`/`recordedAt`/`pendingToolCalls?`，关闭时写入并 flush 到磁盘）。两类条目只作审计/恢复，`BuildRawMessages` 忽略，不进入模型历史。
-- 加载修复：`SessionStore.Open` 保持只读容忍（未知条目/缺失字段/半行跳过）；`SessionRuntime.OpenAsync`（`session/load` 路径）获取锁后调用 `SessionRepair.RepairIfNeeded`：若尾部存在未完成 tool call、未回答的 user 或 toolResult，则 append-only 补合成 `toolResult`（`isError:true`，`[Tool execution interrupted by process exit]`）与 `stopReason:"aborted"` 的合成 assistant 消息（`[Previous w8 process exited before completing the turn.]`），保证 `ReductionReplayer.ValidateInvariants` 通过且不重放已中断工具；修复幂等（完成尾部不再触发）。
+- 加载修复：`SessionStore.Open` 保持只读容忍（未知条目/缺失字段/半行跳过）；`SessionRuntime.OpenAsync`（`session/load` 路径）获取锁后调用 `SessionRepair.RepairIfNeeded`：若尾部存在未完成 tool call、未回答的 user 或 toolResult，则 append-only 补合成 `toolResult`（`isError:true`，`[Tool execution interrupted by process exit]`）与 `stopReason:"aborted"` 的合成 assistant 消息（`[Previous w8 process exited before completing the turn.]`），保证 `ReductionReplayer.ValidateInvariants` 通过且不重放已中断工具；修复幂等（完成尾部不再触发）。随后 `SessionRepair.CloseInterruptedRuns` 对已受理（`run_batch`）但无终态（`run_terminal`）的子代理 Run 补一条 `interrupted`/`process_interrupted` 终态，只记录事实、不重派执行。
 - 锁与检查：`w8 session check` 报告未完成 turn 与 stale 锁；`check --fix` 调用同一修复逻辑并清理 stale 锁（保留活跃锁）；`prune` 清理 stale 锁；崩溃后死 pid/过期锁由 `session/load` 自动接管。
 
 ## 分层
 
 | 层 | 语言 | 职责 |
 |---|---|---|
-| 协议 / 编排 / v0 系统原语 | C# (.NET 10, NativeAOT) | ACP 全双工 JSON-RPC 帧层与状态机；配置加载（JSONC、分层合并、`$schema` 校验）；模型客户端（HttpClient + SSE 流式：OpenAI Completions / OpenAI Responses / Anthropic / Google）；上下文策略（截断、cache-aware prune/shake、compaction、token 预算）；MCP 客户端（stdio + Streamable HTTP，lazy）；权限规则引擎；会话 JSONL + reduction 条目；Orca 方言层与 Magpie 只读兼容导入；v0 系统原语（Win32 `LibraryImport`：Job Object、原子替换、WIC 图片缩放、`SearchValues`/正则 grep）；code-mode（Jint） |
+| 协议 / 编排 / v0 系统原语 | C# (.NET 10, NativeAOT) | ACP 全双工 JSON-RPC 帧层与状态机；配置加载（JSONC、分层合并、`$schema` 校验）；模型客户端（HttpClient + SSE 流式：OpenAI Completions / OpenAI Responses / Anthropic / Google）；上下文策略（截断、冷恢复与手动 shake、compaction、token 预算）；MCP 客户端（stdio + Streamable HTTP，lazy）；权限规则引擎；会话 JSONL + reduction 条目；Orca 方言层与 Magpie 只读兼容导入；v0 系统原语（Win32 `LibraryImport`：Job Object、原子替换、WIC 图片缩放、`SearchValues`/正则 grep）；code-mode（Jint） |
 | 可选原生热点（按需下沉） | C++（C ABI 库，按基准触发） | 当四场景内存或延迟压测证明 C# 实现不达标时，再通过既定接口下沉 grep/PCRE2 JIT 或跨平台图片编解码（macOS ImageIO / Linux libjpeg-turbo）；Windows 侧强制使用 MSVC / `clang-cl`，**禁止混用 MSYS2 MinGW 工具链与 NativeAOT MSVC CRT** |
 
 边界规则：若引入 C++ 核心库，只暴露纯 C ABI（UTF-8 `char*` + 长度 + 回调表），不跨层传协议对象；输出走回调/句柄流式回传；C++ 线程回调 C# 经 pinned delegate/GCHandle；每平台按 RID 打包。NativeAOT 不支持 C++/CLI，只走纯 C ABI + `LibraryImport`。
@@ -70,6 +70,22 @@
 - 配置：`codeMode: { enabled, engine: "jint", targets: "mcp", timeoutMs: 30000, memoryLimitMb: 64, maxOutputTokens: 4000, maxDirectToolsPerServer: 12, maxDirectSchemaTokens: 8000 }`；`enabled` 三态（`null`=auto：仅当有 MCP 工具被延迟时注册 code-mode 工具；`false`=从不延迟）。
 - 按需暴露（T-0046）：超过工具数阈值或 schema token 预算的 MCP server 用 `ToolRegistry.RegisterDeferred` 注册——`TryGet` / code-mode 可调用，但不出现在模型顶层工具列表（`All`/`ToSpecs`）；`ToolExecutionPipeline` 顶层调用只认可见工具，`ExecuteSubToolAsync` 仍走全量注册表并经权限检查。
 
+## 前台工具进度（T-0081）
+
+- `ToolUpdate` 在 Running/Finished 之外新增 `Progress` 快照（`Stage`/`ElapsedMs`/`Lines`/`Bytes`/`Preview`）与标题覆盖；`ToolUpdate.RunningProgress` 只发 `tool_call_update` + `status:"in_progress"`，不伪造 `ToolResult`。
+- `ShellTool` 把 `IProcessRunner` 已有的行回调接到 `IToolProgress`：回调只更新计数/有界尾部并调用非阻塞 `Report`；无消费者（宿主未实现 `IToolProgressHost`）时不创建计时器或尾部缓冲，`ToolInvocation.Progress` 为 null。
+- `ToolProgressReporter` 在会话侧合并：每 250 ms 最多发一次变化快照，静默 5 s 后只刷新耗时；终态前先停止计时器并丢弃过期快照，保证同一工具卡片的终态是最后一帧。进度不进入模型上下文、不追加 JSONL、不触发用量估算。
+- 投影：ACP `AcpToolDisplay` 优先用进度标题（阶段/耗时/行数/字节）并可按 `runtime.toolProgress.preview:true` 带脱敏尾部预览（`ToolProgressRedactor` 处理 Bearer/key=value/常见 token；最多 4 KiB，默认关闭）；HTTP `RuntimeEvent` 在 `tool_call_update` 上附带 `stage/elapsedMs/lines/bytes/preview`。`runtime.toolProgress.previewMaxBytes` 钳制 0..4096。
+
+## 只读子代理（task，T-0082）
+
+- 配置：`runtime.subagents`（默认关闭）显式启用并给出 `allowedAgents`；只有 `mode: subagent|all` 的可用角色可派发。启用/角色清单/角色定义/模型与上限取受信层（user/overlay/managed，项目层被排除后加载的受信快照），有效配置只能收窄（更小的 allowedAgents/上限/禁用）；项目层无法启用、改写角色提示/工具/模型或切换数据接收方。未指定模型的角色继承父当前模型；显式模型不可用则派发失败，不静默换供应商。
+- 固定只读边界：子代理最终工具集 = `{read,glob,grep}` ∩ 父当前可见 ∩ 角色允许（空集不回退，不因写入工具参数或角色列出写入而放宽）。独立 `SubagentSandboxTool` 拒绝虚拟 URI（`wait://`/`local://`/`skill://` 等）、工作区外路径（含链接解析后越界）、会话存储/审批文件/`~/.config/wait`/`~/.omp`/`~/.ssh`/`~/.aws`/`~/.gnupg` 与工作区 `.wait`、不安全 search 模式；未知工具名（含 write/edit/shell/MCP/task）在派发前与每次调用前都被拒绝，不进入审批。子代理没有进程启动、Code Mode、MCP 延迟绑定、网络请求、持久授权或再派发能力；只有父代理可以写入。
+- 上下文隔离：子代理是自己的独立内存模型循环（不建会话文件/锁/顶层会话记录），系统提示只有固定只读约束 + 角色 `prompt`，用户消息只含共享 `context` 与本项 `task`；不复制父历史/思考/图片/凭据/技能目录；工具结果截断到有界长度，图片丢弃并注明；独立压缩不适用（步骤/超时封顶）。
+- 两道权限门：`task` 工具在整批校验通过后按 `subagent` 动作 + 角色名逐项请求父权限（`task: <role> (<name>) · model=<id> · read-only workspace`，审批参数只含 name/agent/model/scope/任务摘要），被拒或预算不足时零启动。每个实际工具调用分别按父权限引擎与角色权限引擎裁决后取更严（deny > ask > allow）；`ask` 直接返回 `approval_required` 错误结果，不等待宿主或父模型。
+- 调度与等待：`RunSupervisor` 每回合一个作用域（新 turnId），`StartBatch` 先写 `run_batch` 受理记录再登记并启动；`SubagentScheduler` 同时授予进程级（4）与每会话（`maxConcurrent`）名额，等待者不占名额并按会话轮转；`maxRunsPerTurn` 计数包含排队/取消。终态只提交一次：取消先到则迟到成功仍记 `cancelled`，完成先到则取消返回原终态；取消宽限期仍未退出记 `interrupted` 且继续占用名额直至执行体真正结束。`join` 模式并行执行，父调用等待全部并在输入顺序返回聚合结果（单项 2 KiB、整批 8 KiB；超出把完整结果写入父溢出 `local://N.log`，始终保留每项身份/状态/用量/错误）。`mode:"background"` 尚未开放。
+- 日志与事件：根会话 JSONL 追加 `run_batch`（批次/回合/run 身份）与 `run_terminal`（状态/原因/错误/有界摘要/用量）；进度不落盘。`SessionStore.Open`/`SessionAdmin` 识别这两类条目，加载时未终态 Run 补 `interrupted`。HTTP 宿主通过 `ISessionRunEventSink` 发布 `run_started`/`run_progress`/`run_finished`（`runId/batchId/turnId/agent/status/revision/stage/error/reason/usage`），ACP 通过父 `task` 工具卡片的进度标题显示聚合进度，不发子代理独立卡片（join 首版）。
+
 ## 模型与 HTTP
 
 - `HttpClient` / `SocketsHttpHandler`（TLS 用系统 Schannel），SSE 逐段解析，流式映射到 ACP `session/update`。
@@ -113,7 +129,9 @@
   - Orca「自定义 ACP agent」注册（`customAcpAgents`: `command=<w8.exe 绝对路径>`、`args=["acp"]`，Orca 用通用 ACP 方言 `WIt`；不注入任何额外 argv/env）。
   - 方言实现：`Dialect/OrcaAcpDialect.cs`。不再提供 omp 借壳专用 argv（`--plugin-dir`/`--append-system-prompt`/`--session-dir`/`--model`）、`_meta.steering` / `_session/steering` 或 `planEndsReply` 等分支；`~/.omp/agent` 仅作为 Magpie 模型/MCP 配置的只读兼容输入保留。
 - **可选入口（不提供 TUI/GUI；MCP 套壳明确不做）**：
-  - 本机 HTTP/SSE 入口（`w8 serve`，后续实现）：把同一套 ACP JSON-RPC 帧暴露在 `POST /rpc` + `GET /events`（SSE），或等价 REST+SSE 外观；默认仅绑定 loopback，支持 bearer token；供脚本/其他 agent 发 prompt 与订阅 `session/update`。
+  - `w8 serve` 提供 `/v1/*` HTTP/SSE 接口，默认仅绑定 loopback，支持 bearer token。`w8 run --attach` 连接已有服务；不指定时使用进程内临时服务。
+  - `POST /v1/sessions/{id}/prompt` 的发起连接持有本轮任务。无论 JSON 还是 SSE，在途断连（含 TCP 写端 EOF 或连接重置）都会取消任务和待审批请求、封存会话并释放锁。客户端应保持连接双向打开直到回合结束。收到 `session_closed` 后可 `POST /v1/sessions/{id}/load` 恢复，不重放中断的工具。
+  - 只想停止当前回合、保留已打开的会话，用 `POST /v1/sessions/{id}/cancel`。关闭独立的 `GET /v1/events` 或 `GET /v1/sessions/{id}/events` 订阅不会停止任务。并发提交同一会话的 prompt 返回 `409 session_busy`。
   - 不把自身包装成 MCP server（不做的原因：agent 宿主本身已具备 MCP 能力，w8 已作为 MCP 客户端消费外部 MCP 工具，无需再反向套一层）。
   - 方案见 `./tmp/docs/plans/network-entry-points.md`；仍遵守「stdout 仅 ACP 帧、日志只走 stderr/文件」。
 - 具体 Orca 契约见 [Orca 兼容](./orca-compat.md)。

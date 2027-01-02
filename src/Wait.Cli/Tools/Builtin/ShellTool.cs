@@ -2,8 +2,6 @@ using System.Text;
 using System.Text.Json;
 using Wait.Cli.Config;
 using Wait.Cli.Platform;
-using Wait.Cli.Platform.Windows;
-using ProcessRunResult = Wait.Cli.Platform.ProcessRunResult;
 
 namespace Wait.Cli.Tools.Builtin;
 
@@ -89,12 +87,50 @@ public sealed class ShellTool : ITool
         ProcessRunResult result;
         try
         {
-            result = await _processRunner.RunShellAsync(
-                shell,
-                command,
-                workingDirectory,
-                ct,
-                timeoutMs).ConfigureAwait(false);
+            var progress = invocation.Progress;
+            if (progress is null)
+            {
+                result = await _processRunner.RunShellAsync(
+                    shell,
+                    command,
+                    workingDirectory,
+                    ct,
+                    timeoutMs).ConfigureAwait(false);
+            }
+            else
+            {
+                var gate = new Lock();
+                var lineCount = 0;
+                long byteCount = 0;
+                void OnLine(string line)
+                {
+                    int lines;
+                    long bytes;
+                    lock (gate)
+                    {
+                        lineCount++;
+                        byteCount += Encoding.UTF8.GetByteCount(line) + 1;
+                        lines = lineCount;
+                        bytes = byteCount;
+                    }
+
+                    progress.Report(new ToolProgressUpdate(
+                        "running",
+                        lines,
+                        bytes,
+                        progress.WantPreview ? line : null));
+                }
+
+                progress.Report(new ToolProgressUpdate("running", 0, 0));
+                result = await _processRunner.RunShellAsync(
+                    shell,
+                    command,
+                    workingDirectory,
+                    ct,
+                    timeoutMs,
+                    OnLine,
+                    OnLine).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

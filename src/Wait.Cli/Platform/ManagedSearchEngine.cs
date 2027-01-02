@@ -172,6 +172,36 @@ public sealed class ManagedSearchEngine : ISearchEngine
         return results;
     }
 
+    /// <summary>Streams a single file with the same size cap, binary probe, BOM detection and cancellation as directory Grep.</summary>
+    public static IReadOnlyList<GrepMatch> GrepSingleFile(
+        string fullPath,
+        string displayPath,
+        string pattern,
+        bool isRegex,
+        bool caseSensitive,
+        int contextLines,
+        int maxResults = 300,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || string.IsNullOrEmpty(pattern) || maxResults <= 0)
+        {
+            return Array.Empty<GrepMatch>();
+        }
+
+        if (contextLines < 0)
+        {
+            contextLines = 0;
+        }
+
+        var regexPattern = isRegex ? pattern : Regex.Escape(pattern);
+        var options = RegexOptions.CultureInvariant |
+                      (caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase);
+        var matcher = new Regex(regexPattern, options, TimeSpan.FromSeconds(2));
+        var results = new List<GrepMatch>();
+        GrepFile(fullPath, displayPath, matcher, contextLines, maxResults, results, ct);
+        return results;
+    }
+
     private static void GrepFile(
         string fullPath,
         string relativePath,

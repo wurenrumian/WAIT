@@ -38,25 +38,8 @@ public interface IAcpDialect
 /// </summary>
 public sealed class OrcaAcpDialect : IAcpDialect
 {
-    private static readonly string ResolvedVersion = ResolveAssemblyVersion();
-
     public int ProtocolVersion => 1;
-    public string AdvertisedVersion => ResolvedVersion;
-
-    private static string ResolveAssemblyVersion()
-    {
-        var raw = typeof(OrcaAcpDialect).Assembly
-            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion;
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return "1.0.0";
-        }
-
-        var plus = raw.IndexOf('+');
-        var trimmed = plus >= 0 ? raw[..plus] : raw;
-        return string.IsNullOrWhiteSpace(trimmed) ? "1.0.0" : trimmed.Trim();
-    }
+    public string AdvertisedVersion => WaitVersion.Current;
 
     public JsonRpcException CreateSessionBusyError()
     {

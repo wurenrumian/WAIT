@@ -1,5 +1,4 @@
 using Wait.Cli.Context;
-using Wait.Cli.Providers;
 using Wait.Cli.Tools;
 
 namespace Wait.Cli.Session;
@@ -18,37 +17,22 @@ public sealed partial class SessionRuntime
 
     bool IToolExecutionSession.ForceAsk(string action) => ForceAsk(action);
 
-    void IToolExecutionSession.MarkActivity() => MarkActivity();
+    void IToolExecutionSession.RecordToolStart(SessionToolCall toolCall, string? command, string? path)
+    {
+        _pendingToolCalls[toolCall.CallId] = toolCall.Name;
+        _store.AppendToolExecutionStart(toolCall.CallId, toolCall.Name, _time.GetUtcNow().ToUnixTimeMilliseconds(), command, path);
+    }
 
-    void IToolExecutionSession.AddPendingToolCall(string callId, string toolName) =>
-        _pendingToolCalls[callId] = toolName;
-
-    void IToolExecutionSession.RemovePendingToolCall(string callId) =>
-        _pendingToolCalls.TryRemove(callId, out _);
-
-    void IToolExecutionSession.AppendToolExecutionStart(
-        string callId,
-        string toolName,
-        long startedAt,
-        string? command,
-        string? path) =>
-        _store.AppendToolExecutionStart(callId, toolName, startedAt, command, path);
-
-    void IToolExecutionSession.AppendToolResult(
-        string callId,
-        string toolName,
-        string output,
-        bool isError,
-        IReadOnlyList<ImagePart>? images) =>
-        _store.AppendToolResult(callId, toolName, output, isError, images);
-
-    int IToolExecutionSession.SnapshotEntryCount() => _store.EntryCount;
+    Task IToolExecutionSession.RecordToolResultAsync(SessionToolCall toolCall, ToolResult result, CancellationToken ct)
+    {
+        _store.AppendToolResult(toolCall.CallId, toolCall.Name, result.Output, result.IsError, result.Images);
+        _pendingToolCalls.TryRemove(toolCall.CallId, out _);
+        MarkActivity();
+        return SendUsageUpdateAsync(ct, useEstimate: true);
+    }
 
     IReadOnlyList<string> IToolExecutionSession.GetWrittenToolResultCallIds(int entriesBefore) =>
         _store.ToolResultCallIdsSince(entriesBefore);
-
-    Task IToolExecutionSession.SendUsageUpdateAsync(bool useEstimate, CancellationToken ct) =>
-        SendUsageUpdateAsync(ct, useEstimate);
 
     CompactRequestResult IToolExecutionSession.RequestCompact(CompactRequestArgs request)
     {
@@ -99,25 +83,5 @@ public sealed partial class SessionRuntime
             "Compaction requested: earlier turns will be summarized before your next model step; recent messages stay intact." + notesHint);
     }
 
-    private static PendingToolCall EnsureCall(List<PendingToolCall> calls, int index)
-    {
-        while (calls.Count <= index)
-        {
-            calls.Add(new PendingToolCall { Index = calls.Count });
-        }
-
-        return calls[index];
-    }
-
-    private static string TruncateTitle(string text, int max)
-    {
-        if (text.Length <= max)
-        {
-            return text;
-        }
-
-        return max <= 1
-            ? SessionFormat.SafePrefix(text, max)
-            : SessionFormat.SafePrefix(text, max - 1) + "…";
-    }
+    private static string TruncateTitle(string text, int max) => ToolCallInfo.TruncateText(text, max);
 }

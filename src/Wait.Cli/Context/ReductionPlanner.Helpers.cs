@@ -298,19 +298,6 @@ public sealed partial class ReductionPlanner
             || trimmed.StartsWith("skill", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsAutoSkippedTool(
-        ChatMessage message,
-        Dictionary<string, ToolUsePart>? usesByCallId,
-        Dictionary<string, string?>? pathByCallId)
-    {
-        if (IsProtectedToolMessage(message, usesByCallId, pathByCallId))
-        {
-            return true;
-        }
-
-        return ToolContentTokens(message) < AutoMinToolResultTokens;
-    }
-
     private static bool IsDeadWeight(ChatMessage message)
     {
         var hasResult = false;
@@ -622,105 +609,6 @@ public sealed partial class ReductionPlanner
         }
 
         return total;
-    }
-
-    private static HashSet<string>? CollectLatestUserTerms(IReadOnlyList<ChatMessage> messages)
-    {
-        for (var i = messages.Count - 1; i >= 0; i--)
-        {
-            if (messages[i].Role == ChatRole.User)
-            {
-                var terms = ExtractTerms(messages[i]);
-                return terms.Count == 0 ? null : terms;
-            }
-        }
-
-        return null;
-    }
-
-    private static HashSet<string> ExtractTerms(ChatMessage message)
-    {
-        var terms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in message.Parts)
-        {
-            if (part is TextPart text)
-            {
-                AddTerms(terms, text.Text);
-            }
-        }
-
-        return terms;
-    }
-
-    private static void AddTerms(HashSet<string> terms, string? text)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return;
-        }
-
-        var start = -1;
-        for (var i = 0; i <= text.Length; i++)
-        {
-            var isWord = i < text.Length && char.IsLetterOrDigit(text[i]);
-            if (isWord)
-            {
-                if (start < 0)
-                {
-                    start = i;
-                }
-            }
-            else if (start >= 0)
-            {
-                if (i - start >= 2)
-                {
-                    terms.Add(text[start..i]);
-                }
-
-                start = -1;
-            }
-        }
-    }
-
-    private static double RelevanceScore(
-        ChatMessage message,
-        HashSet<string>? userTerms,
-        int index,
-        int count)
-    {
-        double recency = count <= 1 ? 1.0 : index / (double)(count - 1);
-        if (userTerms is null || userTerms.Count == 0)
-        {
-            return recency;
-        }
-
-        var messageTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in message.Parts)
-        {
-            switch (part)
-            {
-                case TextPart text:
-                    AddTerms(messageTerms, text.Text);
-                    break;
-                case ToolResultPart result:
-                    AddTerms(messageTerms, result.Content);
-                    break;
-                case ToolUsePart use:
-                    AddTerms(messageTerms, use.ArgumentsJson);
-                    break;
-            }
-        }
-
-        var overlap = 0;
-        foreach (var term in messageTerms)
-        {
-            if (userTerms.Contains(term))
-            {
-                overlap++;
-            }
-        }
-
-        return overlap * 2.0 + recency;
     }
 
     private static string NewId() => "red-" + Guid.NewGuid().ToString("N")[..8];

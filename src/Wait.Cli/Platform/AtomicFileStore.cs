@@ -13,77 +13,21 @@ public sealed class AtomicFileStore : IAtomicFileStore
 
     public void WriteAllText(string path, string content)
     {
-        WriteAtomic(path, stream =>
+        WriteAtomic(path, content, static (stream, text) =>
         {
             using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 4096, leaveOpen: true);
-            writer.Write(content);
+            writer.Write(text);
             writer.Flush();
         });
-    }
-
-    private static void WriteAtomic(string path, Action<FileStream> write)
-    {
-        var fullPath = Path.GetFullPath(path);
-        var directory = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var tempPath = $"{fullPath}.tmp-{Guid.NewGuid():N}";
-        try
-        {
-            using (var stream = new FileStream(
-                       tempPath,
-                       FileMode.CreateNew,
-                       FileAccess.Write,
-                       FileShare.None,
-                       bufferSize: 4096,
-                       FileOptions.WriteThrough))
-            {
-                write(stream);
-                stream.Flush(flushToDisk: true);
-            }
-
-            MoveWithRetry(tempPath, fullPath);
-        }
-        catch
-        {
-            try
-            {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-            }
-            catch
-            {
-                // Best effort cleanup of temp file.
-            }
-
-            throw;
-        }
     }
 
     public void WriteAllBytes(string path, ReadOnlySpan<byte> content)
     {
         var fullPath = Path.GetFullPath(path);
-        var directory = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var tempPath = $"{fullPath}.tmp-{Guid.NewGuid():N}";
+        PrepareTempFile(fullPath, out var tempPath);
         try
         {
-            using (var stream = new FileStream(
-                       tempPath,
-                       FileMode.CreateNew,
-                       FileAccess.Write,
-                       FileShare.None,
-                       bufferSize: 4096,
-                       FileOptions.WriteThrough))
+            using (var stream = OpenTempStream(tempPath))
             {
                 stream.Write(content);
                 stream.Flush(flushToDisk: true);
@@ -93,19 +37,64 @@ public sealed class AtomicFileStore : IAtomicFileStore
         }
         catch
         {
-            try
+            CleanupTempFile(tempPath);
+            throw;
+        }
+    }
+
+    private static void WriteAtomic<TState>(string path, TState state, Action<FileStream, TState> write)
+    {
+        var fullPath = Path.GetFullPath(path);
+        PrepareTempFile(fullPath, out var tempPath);
+        try
+        {
+            using (var stream = OpenTempStream(tempPath))
             {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-            }
-            catch
-            {
-                // Best effort cleanup of temp file.
+                write(stream, state);
+                stream.Flush(flushToDisk: true);
             }
 
+            MoveWithRetry(tempPath, fullPath);
+        }
+        catch
+        {
+            CleanupTempFile(tempPath);
             throw;
+        }
+    }
+
+    private static void PrepareTempFile(string fullPath, out string tempPath)
+    {
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        tempPath = $"{fullPath}.tmp-{Guid.NewGuid():N}";
+    }
+
+    private static FileStream OpenTempStream(string tempPath) =>
+        new(
+            tempPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4096,
+            FileOptions.WriteThrough);
+
+    private static void CleanupTempFile(string tempPath)
+    {
+        try
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
+        catch
+        {
+            // Best effort cleanup of temp file.
         }
     }
 

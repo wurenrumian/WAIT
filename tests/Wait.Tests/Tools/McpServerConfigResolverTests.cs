@@ -78,7 +78,7 @@ public sealed class McpServerConfigResolverTests
                     },
                 },
             };
-            var session = new List<AcpMcpServer>
+            var session = new List<SessionMcpServerConfig>
             {
                 new("shared", Type: "http", Url: "http://session/mcp"),
                 new("from-session", Type: "http", Url: "http://session-only/mcp"),
